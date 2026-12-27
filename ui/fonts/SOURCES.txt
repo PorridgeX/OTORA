@@ -1,0 +1,17 @@
+Outfit from @fontsource-variable/outfit@5.3.1, Latin variable font
+  outfit-latin-wght-normal.woff2 and outfit-OFL.txt
+  Bundled unmodified from OrbitLab/player/fonts (SIL OFL 1.1).
+
+Noto Sans SC, full variable font
+https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf
+https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/OFL.txt
+
+Previous font assets (not loaded by the interface)
+
+Montserrat from @fontsource-variable/montserrat@6.0.0
+https://registry.npmjs.org/@fontsource-variable/montserrat/-/montserrat-6.0.0.tgz
+  package/files/montserrat-latin-wght-normal.woff2
+
+ChakraPetch from @fontsource/chakra-petch@6.0.0
+https://registry.npmjs.org/@fontsource/chakra-petch/-/chakra-petch-6.0.0.tgz
+  package/files/chakra-petch-latin-700-normal.woff2

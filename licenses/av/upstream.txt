@@ -1,0 +1,15 @@
+Upstream reference texts for the associated native projects. Verify exact builds before distribution.
+dav1d https://raw.githubusercontent.com/videolan/dav1d/master/COPYING
+libvpx https://raw.githubusercontent.com/webmproject/libvpx/main/LICENSE
+webp https://raw.githubusercontent.com/webmproject/libwebp/main/COPYING
+vmaf https://raw.githubusercontent.com/Netflix/vmaf/master/LICENSE
+opus https://raw.githubusercontent.com/xiph/opus/main/COPYING
+vpl https://raw.githubusercontent.com/intel/libvpl/main/LICENSE
+svt-av1 https://raw.githubusercontent.com/BlueSwordM/SVT-AV1/master/LICENSE.md
+zlib https://raw.githubusercontent.com/madler/zlib/develop/LICENSE
+x265 https://raw.githubusercontent.com/videolan/x265/master/COPYING
+x264 https://raw.githubusercontent.com/mirror/x264/master/COPYING
+ffmpeg https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.1.3/LICENSE.md
+libiconv https://raw.githubusercontent.com/arthenica/libiconv/master/COPYING.LIB
+libwinpthread https://raw.githubusercontent.com/mingw-w64/mingw-w64/master/mingw-w64-libraries/winpthreads/COPYING
+GCC-exception https://raw.githubusercontent.com/gcc-mirror/gcc/master/COPYING.RUNTIME

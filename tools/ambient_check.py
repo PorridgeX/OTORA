@@ -1,0 +1,350 @@
+"""Offline visualizer checks with generated meter readings and no audio stream."""
+
+from colorsys import rgb_to_hsv
+from io import BytesIO
+from itertools import pairwise
+
+from lyrics_check import BRIDGE, ROOT, fixture, point, sync_playwright
+from PIL import Image
+
+# Only the test bridge provides the meter. The app runs its own animation frame,
+# including the pause decay. Capture after that frame, before WebGL discards it.
+METERS = """fallback => {
+  if (fallback) {
+    const get = lightCanvas.getContext.bind(lightCanvas);
+    lightCanvas.getContext = (type, ...args) => type === 'webgl2' ? null : get(type, ...args);
+  }
+  const api = window.pywebview.api, invoke = api.invoke;
+  let meter = {};
+  api.invoke = async (op, args) => {
+    const result = await invoke(op, args);
+    if (op === 'status') Object.assign(result.data, meter);
+    return result;
+  };
+  window.drive = band => {
+    const spectrum = Array(64).fill(0);
+    if (band === 'bass') spectrum.fill(.85, 0, 16);
+    if (band === 'air') spectrum.fill(.85, 40);
+    meter = {spectrum, peak:band ? .6 : 0};
+    lyricTest.set(36, !!band);
+    Object.assign(state, meter);
+    return visual.light.phase;
+  };
+  const image = document.createElement('canvas');
+  image.width = 20;
+  image.height = 12;
+  const ctx = image.getContext('2d', {willReadFrequently:true});
+  ctx.globalCompositeOperation = 'copy';
+  window.readLight = () => {
+    ctx.drawImage(lightCanvas, 0, 0, 20, 12);
+    const pixels = ctx.getImageData(0, 0, 20, 12).data;
+    return Array.from(pixels).filter((_, i) => i % 4 !== 3);
+  };
+  window.sampleLight = () => new Promise(resolve => {
+    canvasDirty = true;
+    requestAnimationFrame(() => resolve(readLight()));
+  });
+  window.coverTone = async (id, color) => {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await Artwork.select(id, async () => canvas.toDataURL());
+  };
+}"""
+
+
+def verify_entry(page):
+    # Pause with a known colour. Only the whole page should fade; never
+    # reveal a second, delayed brightness change after the cover has landed.
+    page.evaluate("configure({autoHideLyrics:false, spectrum:true})")
+    for source in ("coverTone(101, '#135682')", "coverTone(102, '#f75c45')", "Artwork.select(103, () => null)"):
+        page.evaluate(source)
+        result = page.evaluate("""async () => {
+          go('immersive');
+          const light = visual.light;
+          if (!transition || !light || light.samples !== Artwork.pixels)
+            throw Error('Missing current artwork during opening');
+          const reads = [];
+          do {
+            reads.push(+getComputedStyle(lightCanvas).opacity);
+            if (light.colors.some((v,i) => Math.abs(v - light.target[i]) > .001))
+              throw Error('Stale canvas colour during opening');
+            await new Promise(requestAnimationFrame);
+          } while (transition || flight);
+          reads.push(+getComputedStyle(lightCanvas).opacity);
+          return {min:Math.min(...reads), max:Math.max(...reads), frames:reads.length};
+        }""")
+        assert result["frames"] > 2 and .89 <= result["min"] <= result["max"] <= .91, result
+        if source.startswith("coverTone"):
+            page.evaluate("back()")
+            page.wait_for_function("view==='home' && !transition && !flight && !lightCanvas.isConnected")
+
+
+def verify_cover_palette(page):
+    # Use the active renderer with motion disabled. A yellow UI accent should
+    # never supply missing colours in these synthetic 48 × 48 cover samples.
+    palettes = page.evaluate("""() => {
+      const light = visual.light;
+      const {samples} = light;
+      function sample(...stripes) {
+        const pixels = stripes.length ? new Uint8ClampedArray(48 * 48 * 4) : null;
+        let pos = 0;
+        for (const [rows, r, g, b] of stripes) {
+          for (let i = 0; i < rows * 48; i++, pos += 4) pixels.set([r, g, b, 255], pos);
+        }
+        light.render(0, null, 0, pixels);
+        return Array.from(light.target);
+      }
+      try {
+        return {
+          absent: sample(),
+          gray: sample([16, 31, 31, 31], [20, 134, 134, 134], [12, 244, 244, 244]),
+          sky: sample([23, 169, 211, 239], [14, 138, 181, 220], [11, 238, 244, 248]),
+          night: sample([26, 17, 29, 51], [16, 39, 64, 98], [4, 79, 110, 146], [2, 225, 80, 58]),
+        };
+      } finally {
+        light.render(0, null, 0, samples);
+      }
+    }""")
+    swatches = {}
+    for name, channels in palettes.items():
+        assert channels and len(channels) % 3 == 0 and all(0 <= v <= 1 for v in channels), (name, channels)
+        swatches[name] = [channels[i:i+3] for i in range(0, len(channels), 3)]
+    assert max(palettes["absent"]) < .3, palettes["absent"]
+    for name in ("absent", "gray"):
+        assert all(max(rgb) - min(rgb) < .10 for rgb in swatches[name]), (name, swatches[name])
+
+    # Ignore nearly neutral highlights. Do not depend on swatch order or
+    # exact RGB values after lightness adjustment and colour blending.
+    def blue_share(name):
+        hues = [rgb_to_hsv(*rgb)[0] * 360 for rgb in swatches[name] if max(rgb) - min(rgb) > .065]
+        assert hues, (name, swatches[name])
+        return sum(176 <= hue <= 243 for hue in hues) / len(hues)
+
+    assert blue_share("sky") == 1, swatches["sky"]
+    assert blue_share("night") > .5, swatches["night"]
+    assert sum(palettes["night"]) < sum(palettes["sky"]), swatches
+
+
+def verify_envelope(page):
+    # Drive the common WebGL/2D envelope on a fixed clock. No audio, drawing
+    # or wall-clock waits, even on slow software renderers.
+    readings = page.evaluate("""() => [24, 30, 60].map(hz => {
+      const light = new window.AmbientLight({getContext: type => type === '2d' ? {} : null});
+      const loud = Array(64).fill(.85), quiet = Array(64).fill(0);
+      function step(hit) {
+        light.advance(1 / hz, hit ? loud : quiet, hit ? .6 : 0, 1);
+        return light.energy[0];
+      }
+      let attack = 0, release = 0;
+      for (let i = 0; i < hz; ++i) if (step(true) < .9) ++attack;
+      for (let i = 0; i < 2 * hz; ++i) if (step(false) > .5) ++release;
+      // Alternate strong and weak meter reports, then return to 120 BPM.
+      function excursion(hit) {
+        let min = Infinity, max = -Infinity;
+        for (let i = 0; i < 5 * hz; ++i) {
+          step(hit(i));
+          if (i < hz) continue;
+          const swell = .32 * light.energy[0] + .68 * light.energy[3];
+          min = Math.min(swell, min);
+          max = Math.max(swell, max);
+        }
+        return max - min;
+      }
+      return {hz, attack:(attack + 1) / hz, release:(release + 1) / hz,
+              dense:excursion(i => Math.floor((i + .5) / (.075 * hz)) % 2),
+              beats:excursion(i => i % (hz / 2) < .075 * hz)};
+    })""")
+    for result in readings:
+        assert result["attack"] <= .2 and .32 <= result["release"] < .6, result
+        assert result["dense"] < .13 and result["beats"] > .3, result
+
+
+def verify_pulse(page):
+    # Compare the rendered pixels for the same attack, starting each run at
+    # the same phase and with the same cover. Read before WebGL discards it.
+    result = page.evaluate("""async () => {
+      await coverTone(106, '#4572c1');
+      if (!Artwork.pixels) throw Error('Missing synthetic pulse cover');
+      await configure({motion:true});
+      lyricTest.set(36, true);
+      state.spectrum = Array(64).fill(.11).fill(.06, 0, 16).fill(.19, 16, 40);
+      state.peak = .018;
+      const light = visual.light;
+      const difference = (a, b) => a.reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0) / a.length;
+      const changes = [];
+      for (const ambientPulse of [0, 100, 200]) {
+        await configure({ambientPulse});
+        light.phase = 0;
+        light.render(0, null, 0, Artwork.pixels, true);
+        const base = readLight();
+        visual.primeLight = true;
+        for (let t = 1000; t <= 1200; t += 50) visual.settled = paintLight(t);
+        changes.push(difference(base, readLight()));
+      }
+      // Disable the effect mid-beat. Even a forced repaint with a much
+      // louder spectrum should preserve the new static background.
+      await configure({ambientPulse:0});
+      const stopped = paintLight(1300);
+      const phase = light.phase, still = readLight();
+      state.spectrum = Array(64).fill(.9);
+      state.peak = 1;
+      canvasDirty = true;
+      const settled = paintLight(1600);
+      return {changes, staticDelta:difference(still, readLight()),
+              stopped:stopped && settled && light.phase === phase && light.energy.every(v => v === 0)};
+    }""")
+    off, normal, strong = result["changes"]
+    assert off < .1 and normal > 1 and strong > normal + .5, result
+    assert result["stopped"] and result["staticDelta"] < .1, result
+    return f"0/100/200% pulse RGB deltas {off:.2f}/{normal:.2f}/{strong:.2f}"
+
+
+def verify_brightness(page, level, ink):
+    # Leave the actual glass and backdrop visible, sampling behind their text.
+    page.add_style_tag(content=".listenBody, #bar > *, #deck > * {visibility: hidden !important}")
+    height = page.viewport_size["height"]
+    strip = {"x": int(page.viewport_size["width"] * .85), "y": 0, "width": 1, "height": height}
+    rows = (20, height // 2, height * 3 // 4, height - 20)
+
+    def sample(n):
+        level.fill(str(n))
+        pixels = Image.open(BytesIO(page.screenshot(clip=strip))).convert("L")
+        return [pixels.getpixel((0, y)) for y in rows]
+
+    for color in ("auto", "white", "black"):
+        ink.select_option(color)
+        # Exercise the wash midpoint and both the old and current auto-ink thresholds.
+        for levels in (range(43, 46), range(61, 72)):
+            samples = [sample(n) for n in levels]
+            if color == "auto":
+                assert samples[-1][1] > samples[0][1], f"Background stayed fixed at {levels}"
+            for n, (before, after) in enumerate(pairwise(samples), levels.start):
+                # Allow for rounding when multiple translucent layers are composited.
+                assert all(-2 <= b - a <= 8 for a, b in zip(before, after)), (
+                    f"{color} brightness {n}→{n+1}: {before}→{after}"
+                )
+
+
+def verify(page, fallback):
+    wait, evaluate = page.wait_for_function, page.evaluate
+    page.set_default_timeout(8000)
+    page.goto((ROOT / "ui/index.html").as_uri())
+    evaluate(BRIDGE, {"lyrics": fixture(), "initial": point(12), "duration": 400})
+    evaluate(METERS, fallback)
+    evaluate("boot()")
+    wait("window.otoraReady && lyrics.synced")
+    verify_envelope(page)
+    flat_deck = """() => {
+      const style = selector => getComputedStyle(document.querySelector(selector));
+      return style('#deck').backgroundImage === 'none' &&
+        style('#transport').backgroundImage === 'none' &&
+        style('#transport .primary').backgroundImage === 'none' &&
+        style('#transport .primary').boxShadow === 'none' &&
+        style('#elapsed').textShadow === 'none';
+    }"""
+    assert evaluate(flat_deck)
+    verify_entry(page)
+    field = page.locator("#field")
+    toggle = page.locator('#listenTools [data-act="spectrum"]')
+    assert field.is_hidden()
+    wait("visual.light && !visual.fault && +getComputedStyle(lightCanvas).opacity > .5")
+    assert evaluate("!!visual.light.gl") is not fallback
+    assert evaluate("!!visual.light.ctx") is fallback
+    idle = evaluate("sampleLight()")
+    assert evaluate("listening.classList.contains('noCover')")
+    assert max(idle) < 100
+    start = evaluate("drive('bass')")
+    wait("visual.light.energy[0] > .65 && visual.light.energy[3] > .25")
+    assert evaluate("visual.light.phase") > start
+    live = evaluate("sampleLight()")
+    assert max(idle) > 0 and max(live) > 0
+    assert max(live) < 120
+    assert max(max(live[i:i+3]) - min(live[i:i+3]) for i in range(0, len(live), 3)) < 26
+    delta = sum(abs(a - b) for a, b in zip(idle, live)) / len(live)
+    assert delta > 1, f"Canvas did not respond to bass ({delta:.2f})"
+    evaluate("drive('air')")
+    wait("visual.light.energy[2] > .65 && visual.light.energy[0] < .3")
+    paused = evaluate("drive(null)")
+    wait("visual.light.energy[2] < .55 && visual.light.energy[2] > .05")
+    assert not evaluate("visual.settled")
+    wait("visual.settled && visual.light.energy.every(v => v < .01)")
+    assert evaluate("visual.light.phase") == paused
+
+    toggle.click()
+    wait("!cfg.spectrum && +getComputedStyle(lightCanvas).opacity === 0")
+    evaluate("drive('bass')")
+    page.wait_for_timeout(220)
+    assert evaluate("visual.light.phase") == paused
+    toggle.click()
+    wait("cfg.spectrum && visual.light.energy[0] > .4")
+    evaluate("configure({motion:false})")
+    wait("visual.light.energy.every(v => v === 0)")
+    stopped = evaluate("visual.light.phase")
+    evaluate("drive('air')")
+    page.wait_for_timeout(220)
+    assert evaluate("visual.light.phase") == stopped
+    assert evaluate("visual.light.energy.every(v => v === 0)")
+    page.locator('[data-act="lyricStyle.classic"]').click()
+    assert field.is_visible()
+    assert page.locator("#light").is_hidden()
+    assert evaluate(flat_deck)
+    page.locator('[data-act="lyricStyle.ambient"]').click()
+    assert field.is_hidden()
+    wait("+getComputedStyle(lightCanvas).opacity > .5")
+    assert not evaluate(flat_deck)
+    verify_cover_palette(page)
+    evaluate("configure({autoBrightness:true, lyricInk:'auto'})")
+    evaluate("coverTone(101, '#17202a')")
+    assert not evaluate("listening.classList.contains('noCover')")
+    assert not evaluate("listening.classList.contains('darkInk')")
+    evaluate("coverTone(103, '#fa267a')")
+    wait("visual.light.samples === Artwork.pixels && Math.max(...visual.light.colors) > .8")
+    evaluate("Artwork.select(104, () => null)")
+    wait("listening.classList.contains('noCover') && !visual.light.samples")
+    assert evaluate("Math.max(...visual.light.colors) < .25")
+    assert max(evaluate("sampleLight()")) < 100
+    evaluate("coverTone(102, '#fff9f3')")
+    assert not evaluate("listening.classList.contains('noCover')")
+    assert evaluate("listening.classList.contains('darkInk')")
+    page.locator('#listenTools [data-act="lyricOptions"]').click()
+    level = page.locator("#lyricBrightness")
+    ink = page.locator('[name="lyricInk"]')
+    level.press("Home")
+    wait("!cfg.autoBrightness && cfg.lyricBrightness===0 && !listening.classList.contains('darkInk')")
+    ink.select_option("black")
+    wait("listening.classList.contains('darkInk')")
+    level.press("End")
+    wait("cfg.lyricBrightness===100")
+    ink.select_option("white")
+    wait("!listening.classList.contains('darkInk')")
+    evaluate("Artwork.select(105, () => null)")
+    wait("listening.classList.contains('noCover') && !visual.light.samples")
+    verify_brightness(page, level, ink)
+    pulse = verify_pulse(page)
+    assert not evaluate("!!visual.fault")
+    print("Canvas 2D" if fallback else "WebGL 2",
+          f"passed: audio response (mean RGB change {delta:.2f}), {pulse}, pause, styles, cover colours, brightness and ink")
+
+
+if __name__ == "__main__":
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            channel="msedge", headless=True,
+            args=["--allow-file-access-from-files", "--disable-background-networking",
+                  "--enable-unsafe-swiftshader", "--mute-audio"],
+        )
+        try:
+            for fallback in (False, True):
+                errors = []
+                tab = browser.new_page(offline=True, viewport={"width": 1120, "height": 710})
+                tab.on("pageerror", lambda e, errors=errors: errors.append(str(e)))
+                try:
+                    verify(tab, fallback)
+                finally:
+                    tab.close()
+                    if errors:
+                        raise AssertionError(errors)
+        finally:
+            browser.close()

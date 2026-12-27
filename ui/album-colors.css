@@ -1,0 +1,64 @@
+#albumPalette {
+  display: flex;
+  gap: 15px;
+  align-items: center;
+  padding: 14px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--border);
+}
+#albumPalette .art { height: 68px; }
+.paletteDetails { flex: 1; min-width: 0; }
+.paletteName, .paletteRow { display: flex; gap: 10px; align-items: center; }
+.paletteName { justify-content: space-between; margin-bottom: 9px; }
+.paletteName strong { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.paletteName small { white-space: nowrap; color: var(--sub); font-weight: 600; }
+.paletteRow { gap: 7px; }
+.paletteRow button {
+  height: 33px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+.paletteRow [data-color=auto] {
+  padding: 0 12px;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.paletteRow [data-color=auto][aria-pressed=true] {
+  background: var(--ink);
+  color: var(--panel);
+  border-color: var(--ink);
+}
+.paletteRow .swatch {
+  position: relative;
+  flex: 1 1 0;
+  max-width: 60px;
+  background: var(--swatch);
+  color: #141619;
+  border-color: #15181916;
+  clip-path: polygon(0 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%);
+}
+.paletteRow .swatch svg { stroke-width: 3px; opacity: 0; transition: opacity .14s; }
+.paletteRow .swatch[aria-pressed=true] svg { opacity: 1; }
+.paletteRow .swatch.recommended::after {
+  content: '';
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #17191a;
+}
+.paletteRow .swatch:hover { transform: translateY(-2px); }
+.paletteRow .swatch:is(:focus-visible,[aria-pressed=true]) { box-shadow: inset 0 0 0 2px #131617; }
+.paletteRow button:focus-visible { outline: 2px dashed var(--ink); outline-offset: 2px; }
+#modal.albumColors { width: min(92vw, 495px); }
+.albumColors #fields { padding: 20px 22px 14px; }
+.albumColors #albumPalette { padding: 0 0 18px; background: none; }
+.albumColors .switch { border: none; padding: 13px 0 0; }
+@media (width < 550px) {
+  #albumPalette { gap: 10px; padding-inline: 8px; }
+  #albumPalette .art { height: 58px; }
+  .paletteRow { gap: 5px; }
+  .paletteRow [data-color=auto] { padding-inline: 7px; gap: 3px; }
+}

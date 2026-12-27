@@ -1,0 +1,45 @@
+/* The desktop strip and its scaled settings preview share one cover wash.
+   Paint the control row in advance so expanding reveals more of the same
+   image instead of stretching the colours behind the title. */
+.miniWash {
+  position: absolute;
+  inset: 0 0 auto;
+  height: calc(var(--height, 100%) + 42 * var(--unit));
+  overflow: hidden;
+  pointer-events: none;
+  background: linear-gradient(122deg, color-mix(in srgb, var(--signal) 40%, #212735), #232b40);
+  opacity: 0;
+  transition: opacity .36s ease;
+}
+.miniWash img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+}
+.miniWash > :is(img, .art) {
+  transform: scale(1.16, 1.44);
+  filter: blur(calc(18 * var(--unit))) saturate(1.22);
+}
+.miniWash::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(106deg, #0b0d182b, #0b0d187d 36%, #0c0e1a5c),
+    linear-gradient(transparent 48%, #090c2036);
+}
+.ambient .miniWash, #miniSample.glass .miniWash { opacity: 1; }
+.ambient #mini, #miniSample.glass {
+  border-radius: calc(8 * var(--unit));
+  text-shadow: 0 1px 5px #0809138c;
+}
+.ambient #mini::after, #miniSample.glass::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow: inset 0 1px 0 #ffffff25, inset 0 0 0 1px #ffffff10, inset 0 -4px 14px #06091812;
+}

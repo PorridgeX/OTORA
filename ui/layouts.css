@@ -1,0 +1,243 @@
+/* Segmented switch shares the transport's rectangular controls and cut corner. */
+.layoutSwitch {
+  display: inline-flex;
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
+  background: var(--panel);
+  padding: 2px;
+  height: 32px;
+}
+.layoutSwitch button {
+  width: 32px;
+  height: 100%;
+  color: var(--sub);
+}
+.layoutSwitch button:hover { background: var(--shade); color: var(--ink); }
+.layoutSwitch button[aria-pressed=true] {
+  color: #17191a;
+  background: var(--signal);
+  clip-path: polygon(0 0,100% 0,100% calc(100% - 5px),calc(100% - 5px) 100%,0 100%);
+}
+.layoutSwitch button:focus-visible { outline-offset: -2px; }
+.bar2:has(.layoutSwitch) #num { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar2:has([data-act='layout.grid'][aria-pressed=true]) + .columns { display: none; }
+
+#groups {
+  flex: 1;
+  display: block;
+  padding: 0;
+  outline: none;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+#groups, #results { overflow-anchor: none; }
+#space > .groupItem {
+  position: absolute;
+  width: 100%;
+  display: flex;
+  align-items: center;
+}
+#groups[data-layout=list] .groupItem {
+  height: var(--row);
+  border-bottom: 1px solid var(--border);
+  transition: background .16s;
+}
+#groups[data-layout=list] .groupItem:is(:hover, .selected) { background: var(--shade); }
+.groupRow {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  gap: 16px;
+  color: var(--sub);
+  text-align: left;
+  font-size: 13px;
+  padding-right: 10px;
+}
+.groupRow small { width: 5%; text-align: center; }
+.groupRow .art { height: calc(var(--row) - 16px); }
+.art.favoriteArt {
+  color: #fffaf6;
+  background:
+    linear-gradient(115deg, transparent 63%, #7e122425 63% 64%, transparent 64% 66%, #84122833 66%),
+    linear-gradient(145deg, #ff766e, #df364e 78%);
+}
+.favoriteArt::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle, #66162755 .65px, transparent .9px) 0 0 / 3px 3px;
+  mask-image: linear-gradient(25deg, black, transparent 55%);
+}
+.favoriteArt > svg {
+  position: absolute;
+  width: 43%;
+  height: 43%;
+  stroke-width: 1;
+  transition: transform .35s var(--ease);
+}
+.tile:hover .favoriteArt > svg { transform: scale(1.075); }
+.groupRow strong, .groupType {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.groupRow strong { color: var(--ink); font-size: 15px; font-weight: 720; }
+.groupType { flex: .65; }
+.groupTotal { min-width: 64px; text-align: right; }
+.groupItem.artistTile .artistHeart { position: static; margin-right: 4px; }
+.bar2 [data-act=excludedFolders] { padding-inline: 11px; white-space: nowrap; }
+.bar2 [data-act=excludedFolders] b { font-variant-numeric: tabular-nums; }
+.excludeFolder {
+  color: var(--sub);
+  height: 32px;
+  padding: 0 10px;
+  font-weight: 600;
+  font-size: 12px;
+  gap: 6px;
+}
+.excludeFolder:hover { background: var(--ink); color: var(--panel); }
+#groups[data-layout=list] .excludeFolder { margin-left: 8px; border-left: 1px solid var(--border); }
+#groups[data-layout=grid] .folderItem .tile :is(strong,small) { padding-right: 33px; }
+#groups[data-layout=grid] .excludeFolder { position: absolute; bottom: 4px; right: 0; padding: 0 7px; }
+#groups[data-layout=grid] .excludeFolder span { display: none; }
+.folderPath { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.folderPath strong { flex: 1; overflow-wrap: anywhere; }
+.folderPath > svg { color: var(--sub); flex: none; }
+#excludedList .folderPath { padding: 10px 0; border-bottom: 1px solid var(--border); }
+#excludedList .action { height: 32px; padding-inline: 12px; }
+@media (width < 720px) {
+  .excludeFolder span { display: none; }
+  #groups[data-layout=list] .excludeFolder { margin-left: 0; padding-inline: 7px; }
+}
+
+/* Position only mounted items. The virtual row pitch includes the caption and gap. */
+[data-layout=grid] #space > [data-row] {
+  display: block;
+  width: var(--cover-size);
+  height: auto;
+  padding-top: 10px;
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+[data-layout=grid] #space > .selected { outline: 2px solid var(--ink); outline-offset: -2px; }
+[data-layout=grid] .tile { width: 100%; animation: none; }
+[data-layout=grid] .tile strong { margin-top: 8px; }
+.cardCover {
+  display: block;
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  margin-top: 3px;
+  background: var(--shade);
+  box-shadow: 0 6px 16px #0001;
+}
+.cardCover .art { display: grid; width: 100%; height: auto; }
+.cardCover::before {
+  content: '';
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  width: 0;
+  height: 3px;
+  background: var(--signal);
+  transition: width .3s var(--ease);
+}
+.song:is(.current, :hover, :focus-within) .cardCover::before { width: 100%; }
+.cardCover:is(:hover, :focus-visible) img { transform: scale(1.055); }
+.cardCover time, .playCard, .cardCover .levels {
+  position: absolute;
+  bottom: 8px;
+  right: 8px;
+  transition: opacity .16s, transform .25s var(--ease);
+}
+.cardCover time {
+  padding: 3px 6px;
+  font-size: 12px;
+  color: white;
+  background: #111315df;
+}
+.playCard {
+  display: grid;
+  place-items: center;
+  background: var(--signal);
+  color: #17191a;
+  width: 38px;
+  height: 38px;
+  transform: translateY(5px);
+  opacity: 0;
+}
+.cardCover:is(:hover, :focus-visible) .playCard { opacity: 1; transform: none; }
+.cardCover:is(:hover, :focus-visible) time { opacity: 0; }
+.cardDetails {
+  position: absolute;
+  top: 21px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  justify-content: space-between;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .16s;
+}
+.song:is(:hover, :focus-within) .cardDetails { opacity: 1; }
+.cardDetails button {
+  height: 27px;
+  padding: 0 6px;
+  background: #111315df;
+  color: white;
+  font-size: 12px;
+  font-weight: 650;
+}
+.song:is(:hover, :focus-within) .cardDetails button { pointer-events: auto; }
+.cardDetails button:hover { background: var(--signal); color: #17191a; }
+.song.current .cardCover .levels {
+  display: flex;
+  right: auto;
+  left: 8px;
+  height: 24px;
+  padding: 4px 6px;
+  color: var(--signal);
+  background: #111315df;
+}
+.cardCaption {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) 24px;
+  align-items: center;
+  column-gap: 4px;
+  margin-top: 5px;
+}
+.cardTitle {
+  display: block;
+  text-align: left;
+  font-size: 15px;
+  font-weight: 750;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cardCaption .jump { grid-column: 1; }
+.cardCaption .ib { min-width: 24px; height: 24px; }
+.cardCaption [data-act=fav] { grid-area: 1 / 2; }
+.cardCaption [data-act=more] { grid-area: 2 / 2; }
+@media (width < 810px) {
+  .layoutSwitch button { width: 27px; }
+  .groupRow { gap: 9px; }
+  .groupRow small { min-width: 30px; }
+  .groupRow strong, .cardTitle, [data-layout=grid] .tile strong { font-size: 14px; }
+}
+@media (width < 680px) {
+  .groupType { display: none; }
+  .bar2:has(.tab) #num { display: none; }
+  .bar2:has(.tab) [data-act=playAll] { font-size: 0; padding-inline: 7px; gap: 0; }
+  .layoutSwitch button { width: 24px; }
+  .playlists .heading b { display: none; }
+}
+@media (width < 570px) {
+  .bar2:has(.tab) { gap: 3px; }
+  .bar2:has(.tab) .tab { margin-right: 1px; }
+  .collection + .bar2 [data-act=playAll] { padding: 0; gap: 0; font-size: 0; }
+  .groupRow small { display: none; }
+}

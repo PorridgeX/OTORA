@@ -1,0 +1,154 @@
+"""Offline tests for peak-preserving overview generation and its file cache."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import wave
+
+import av
+import numpy as np
+
+from resonance.waveform import waveform
+
+
+class WaveformTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.file = self.folder / "波形.wav"
+        self.cache = self.folder / "cache"
+
+    def write(self, data, rate=8000):
+        with wave.open(str(self.file), "wb") as stream:
+            stream.setparams((data.shape[1], 2, rate, 0, "NONE", ""))
+            stream.writeframes(data.astype("<i2").tobytes())
+
+    def read(self):
+        return waveform(str(self.file), str(self.cache))
+
+    def rms(self):
+        return waveform(str(self.file), str(self.cache), rms=True)
+
+    def test_rms_preserves_energy_and_independent_disk_cache(self):
+        data = np.zeros((64000, 2))
+        data[:100] = (16384, -16384)  # Opposite phases do not cancel.
+        data[100:200] = (16384, 0)  # Half of the channels contain energy.
+        data[200:225] = (16384, 16384)  # Same peak, one quarter of the time.
+        self.write(data)
+        peaks = self.read()
+        with patch("resonance.waveform.av.open", wraps=av.open) as decode:
+            values = self.rms()
+            self.assertEqual(1, decode.call_count)
+        self.assertEqual([0.5, 0.5, 0.5], peaks[:3])
+        self.assertEqual(640, len(values))
+        self.assertEqual(1, values[0])
+        self.assertAlmostEqual(2**-0.5, values[1])
+        self.assertEqual(0.5, values[2])
+        self.assertEqual([0.0] * 637, values[3:])
+        self.assertEqual(2, len(list(self.cache.glob("*.wfp"))))
+        with patch("resonance.waveform._overview", side_effect=AssertionError("cache miss")):
+            self.assertEqual(values, self.rms())
+            self.assertEqual(peaks, self.read())
+        self.write(np.zeros((8000, 1)))
+        self.assertEqual([0.0] * 640, self.rms())
+        self.assertEqual([0.0] * 640, self.read())
+
+    def test_rms_compaction_and_partial_tail(self):
+        # A constant level stays constant even when the last reduction group
+        # contains just a few samples rather than a complete decoder block.
+        self.write(np.full((1_000_007, 1), 8192), rate=44100)
+        self.assertEqual([1.0] * 640, self.rms())
+        # 640 equally long sections, each with a single peak and a distinct
+        # background level. Peak-only rendering would draw a flat line.
+        data = np.repeat(np.arange(640)[:, None] * 24, 1600, axis=1)
+        data[:, 0] = 16384
+        self.write(data.reshape(-1, 1), rate=44100)
+        expected = np.sqrt(np.mean(np.square(data, dtype=np.float64), axis=1))
+        np.testing.assert_allclose(self.rms(), expected / expected.max(), rtol=1e-6)
+
+    def test_rms_short_silent_and_unavailable(self):
+        self.assertEqual([], self.rms())
+        self.write(np.zeros((16, 2)))
+        self.assertEqual([0.0] * 640, self.rms())
+        self.write(np.ones((16, 1)))
+        self.assertEqual([1.0] * 640, self.rms())
+
+    def test_stereo_opposite_phase_and_pulses(self):
+        data = np.zeros((64000, 2))
+        data[100:200] = (16384, -16384)
+        data[22000, 0] = -32768
+        data[-1, 1] = 8192
+        self.write(data)
+        peaks = self.read()
+        self.assertEqual(640, len(peaks))
+        self.assertTrue(all(0 <= p <= 1 for p in peaks))
+        self.assertEqual((0.5, 1, 0.25), (peaks[1], peaks[220], peaks[-1]))
+        self.assertEqual(1.75, sum(peaks))
+
+    def test_very_short_and_silent(self):
+        self.write(np.zeros((32, 1)))
+        self.assertEqual([0.0] * 640, self.read())
+
+    def test_compacted_envelope_and_partial_tail(self):
+        data = np.zeros((1_000_007, 1))
+        data[500_002, 0] = -32768
+        data[-1, 0] = 4096
+        self.write(data, 44100)
+        peaks = self.read()
+        self.assertEqual(640, len(peaks))
+        self.assertEqual(1, max(peaks[319:321]))
+        self.assertEqual(0.125, peaks[-1])
+        self.assertEqual(1.125, sum(peaks))
+
+    def test_flac_decoding(self):
+        self.file = self.folder / "无损.flac"
+        with av.open(str(self.file), "w") as container:
+            stream = container.add_stream("flac", rate=44100)
+            stream.layout = "stereo"
+            data = np.zeros((1, 88200), dtype=np.int16)
+            data[0, 2777] = 16384
+            frame = av.AudioFrame.from_ndarray(data, format="s16", layout="stereo")
+            frame.sample_rate = 44100
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        peaks = self.read()
+        self.assertEqual(640, len(peaks))
+        self.assertEqual(0.5, sum(peaks))
+        self.assertEqual(1, sum(self.rms()))
+
+    def test_cache_hit_repair_and_invalidation(self):
+        self.write(np.zeros((8000, 1)))
+        expected = self.read()
+        (cached,) = self.cache.glob("*.wfp")
+        with patch("resonance.waveform._overview", side_effect=AssertionError("cache miss")):
+            self.assertEqual(expected, self.read())
+        cached.write_bytes(cached.read_bytes()[:-4] + bytes([1, 2, 3, 4]))
+        self.assertEqual(expected, self.read())
+        stamp = self.file.stat().st_mtime_ns + 2_000_000_000
+        self.write(np.full((8000, 1), 8192))
+        os.utime(self.file, ns=(stamp, stamp))
+        self.assertEqual([0.25] * 640, self.read())
+        self.write(np.full((9000, 1), 16384))
+        os.utime(self.file, ns=(stamp, stamp))
+        self.assertEqual([0.5] * 640, self.read())
+        self.assertEqual([cached], list(self.cache.iterdir()))
+
+    def test_long_file_budget_and_readonly_cache(self):
+        self.write(np.full((16000, 2), 16384))
+        with patch("resonance.waveform._MAX_SECONDS", 1):
+            self.assertEqual([], self.read())
+        with patch("resonance.waveform._DEADLINE", -1):
+            self.assertEqual([], self.read())
+        self.cache.touch()
+        self.assertEqual([0.5] * 640, self.read())
+
+    def test_corrupt_and_missing(self):
+        self.assertEqual([], self.read())
+        self.file.write_bytes(b"bad input")
+        self.assertEqual([], self.read())
+        self.assertFalse(self.cache.exists())

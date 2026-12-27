@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy"
+      content="default-src 'self' file:; connect-src 'none'; img-src file: data:; style-src 'self' file: 'unsafe-inline'; script-src 'self' file: 'unsafe-eval'; object-src 'none'; frame-src 'none'; base-uri 'none'">
+    <title>OTORA · 迷你播放条</title>
+    <link rel="stylesheet" href="mini.css">
+    <link rel="stylesheet" href="mini-surface.css">
+    <script src="icons.js" defer></script>
+    <script src="palette.js" defer></script>
+    <script src="mini.js" defer></script>
+  </head>
+  <body>
+    <main id="mini">
+      <div id="background" aria-hidden="true"><div id="haze" class="miniWash"></div></div>
+      <div id="display">
+        <div id="cover" title="拖动迷你条 · 双击打开主窗口"></div>
+        <div id="copy">
+          <div id="song">OTORA</div>
+          <div id="line"></div>
+          <div id="translation"></div>
+        </div>
+      </div>
+      <div id="shortcuts"></div>
+      <div id="controls" role="group" aria-label="播放控制"></div>
+      <div id="resize" title="拖动调整大小"></div>
+      <output hidden></output>
+    </main>
+  </body>
+</html>

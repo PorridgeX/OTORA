@@ -1,0 +1,30 @@
+FFmpeg 8.1.3 bundled with PyAV 18.1.1
+License reported by the binary: LGPL version 3 or later
+
+Configuration reported by libavcodec:
+--disable-static --enable-shared --libdir=/c/cibw/vendor/lib --prefix=/c/cibw/vendor --disable-programs --disable-doc --disable-libxml2 --disable-lzma --disable-libtheora --disable-libfreetype --disable-libfontconfig --disable-libbluray --disable-libopenjpeg --enable-mediafoundation --enable-version3 --disable-alsa --disable-gnutls --enable-libdav1d --enable-libmp3lame --enable-libopus --enable-libsvtav1 --enable-libvmaf --enable-libvpx --enable-libwebp --disable-libxcb --enable-zlib --enable-libx265 --enable-libx264 --enable-nvenc --enable-nvdec --enable-amf --enable-libvpl --disable-encoder='avui,dca,mlp,opus,s302m,sonic,sonic_ls,truehd' --disable-decoder=sonic --disable-libjack --disable-indev=jack --disable-filter=gfxcapture
+
+Native components from av.libs:
+avcodec-62-3968f151a059cd106db0fa5df83ee9c5.dll
+avdevice-62-e32814562506b879435a05b58c7860ad.dll
+avfilter-11-9c7ecb3d4be13acc4f7fa5196a467f34.dll
+avformat-62-22391b245d9d73c9f6c9d0ed93f91a5d.dll
+avutil-60-3faf8cf78d977c7108b333624c9d7005.dll
+libdav1d-1c807b8cc7478c0ac300481f269f7672.dll
+libgcc_s_seh-1-6083994dcadf2c4fa1fdb38fce22ada9.dll
+libiconv-2-c84749d046d425be7d11ad9e64cac941.dll
+libopus-0-fd93589beb88f4dfcd0e011d5bb9c995.dll
+libsharpyuv-4ed534baaa997ebe21e644af88d5bc3b.dll
+libstdc++-6-3bf32521451813567bfc5bf1efa9b679.dll
+libSvtAv1Enc-9bd435a6d6133f682d86ef79e543d018.dll
+libvmaf-83c83b8809d102216687600a888972ea.dll
+libvpl-d7014419bc6ae95289a3266244cbb044.dll
+libvpx-1-38819e9ecbcee0c29c32bf28cdb995b5.dll
+libwebp-e97665c2a4269b8b116e6b8db2d14799.dll
+libwebpmux-0d76492fee1fdab7c249009fbbf87b6d.dll
+libwinpthread-1-1c59a50ba41b2b2cc0b108fc0e7ce6e7.dll
+libx264-165-fa4704cd96c1cfad651b35f85fcc2ee4.dll
+libx265-02d87303439643618a5478d59627aaf7.dll
+swresample-6-dafffe121c7f8dfadcb2c37ccd9b74e3.dll
+swscale-9-d889bf47e631d9b74975bb81ffdb8e3c.dll
+zlib1-b707f9beca0a740c87bad98fe93d6b8a.dll

@@ -1,0 +1,133 @@
+/* Keep the heading and tabs in the same place when a shorter category opens. */
+#mask:has(#modal.preferences) {
+  align-items: start;
+  padding-top: max(5vh, 50vh - 344px);
+}
+#modal.preferences {
+  max-height: min(90vh, 688px);
+  container: preferences / inline-size;
+}
+/* Keep the lyrics shortcut attached to its button through window resizes,
+   fullscreen changes and the translation toggle appearing or disappearing. */
+@supports (top: anchor(bottom)) {
+  body[data-view='immersive'] #modal.fromLyrics {
+    --panel-width: min(100vw - 24px, clamp(375px, 42vw, 435px));
+    position: fixed;
+    position-anchor: --lyric-options;
+    margin: 0;
+    width: var(--panel-width);
+    left: clamp(12px, anchor(right) - var(--panel-width), 100vw - var(--panel-width) - 12px);
+    top: calc(anchor(bottom) + 8px);
+    /* Leave the deck visible where possible. The active tab scrolls
+       in short windows, and short tabs shrink back to their content. */
+    bottom: clamp(12px, 100vh - 560px, var(--dock) + 12px);
+    max-height: max-content;
+    transform-origin: top right;
+    animation: lyric-options-in .24s var(--ease);
+  }
+}
+@keyframes lyric-options-in {
+  from { opacity: 0; translate: 0 -6px; scale: .985; }
+}
+.preferences #fields {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.preferences [role="tablist"] {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.45fr 1.25fr;
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--paper);
+}
+.preferences [role="tab"] {
+  position: relative;
+  min-height: 46px;
+  gap: 7px;
+  font-weight: 650;
+  color: var(--sub);
+}
+.preferences [role="tab"]:hover { color: var(--ink); background: var(--shade); }
+.preferences [role="tab"][aria-selected=true] {
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 800;
+}
+.preferences [role="tab"]::after {
+  content: '';
+  position: absolute;
+  inset: auto 18% -1px;
+  height: 4px;
+  background: var(--signal);
+  transform: scaleX(0);
+  transition: transform .25s var(--ease);
+}
+.preferences [role="tab"][aria-selected=true]::after { transform: scaleX(1); }
+.preferences [role="tabpanel"] {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 20px 24px 24px;
+  animation: pref-enter .22s var(--ease);
+}
+@keyframes pref-enter {
+  from { opacity: .55; transform: translateY(5px); }
+}
+.preferences [role="tabpanel"] > :first-child { margin-top: 0; padding-top: 0; border-top: none; }
+.preferences .subhead { white-space: nowrap; margin-block: 17px 5px; }
+.preferences .switch { gap: 10px; border: 0; padding-block: 9px; }
+.preferences .switch i { flex: none; }
+.preferences .progressSetting { border: 0; padding-block: 6px; }
+.preferences .lyricPolicy { line-height: 1.65; margin: 1px 0 8px; }
+.preferences .lyricRange { padding-block: 8px; }
+.preferences .lyricRange output { min-width: 54px; }
+.preferences .lyricInkChoice .field {
+  border: none;
+  padding: 0;
+  margin-block: 7px;
+}
+.preferences .lyricInkChoice .field span { font-size: 13px; color: inherit; }
+.preferences details {
+  border-top: 1px solid var(--border);
+  margin-top: 16px;
+  padding-top: 13px;
+}
+.preferences summary { cursor: pointer; font-weight: 750; }
+.preferences summary svg { margin: 0 8px 0 4px; vertical-align: text-bottom; }
+.preferences #lyricTrackName {
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#resetPulse { gap: 5px; color: var(--sub); font-size: 12px; padding: 4px 0 4px 8px; }
+#resetPulse:hover { color: var(--ink); }
+#pulseStatus {
+  display: block;
+  margin-top: 14px;
+  padding: 10px 13px;
+  border-left: 3px solid var(--signal);
+  background: var(--paper);
+}
+@container preferences (width < 460px) {
+  .preferences [role="tab"] { font-size: 13px; min-height: 42px; }
+  .preferences [role="tab"] svg { display: none; }
+  .preferences [role="tabpanel"] { padding: 14px 15px 18px; }
+  .preferences .switch { font-size: 13px; }
+  .preferences .miniPreference { gap: 10px; }
+  .preferences .formGrid { gap: 0 12px; }
+  .preferences #albumPalette { gap: 9px; padding: 10px; }
+  .preferences #albumPalette .art { height: 52px; }
+  .preferences .paletteRow { gap: 4px; }
+  .preferences .paletteRow [data-color=auto] { padding-inline: 6px; }
+  .preferences .action { padding-inline: 9px; }
+}
+@container preferences (width < 370px) {
+  .preferences .formGrid { grid-template-columns: 1fr; }
+  .preferences .progressChoice span { padding: 5px 8px; }
+  .preferences .miniPreference { flex-wrap: wrap; }
+  .preferences #lyricTiming .inline { flex-wrap: wrap; }
+  .preferences #lyricTiming .action svg { display: none; }
+  .preferences #albumPalette .art { display: none; }
+}

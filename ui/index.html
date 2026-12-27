@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' file:; connect-src 'none'; img-src file: data:; style-src 'self' file: 'unsafe-inline'; script-src 'self' file: 'unsafe-eval'; object-src 'none'; frame-src 'none'; base-uri 'none'"
+    />
+    <title>OTORA</title>
+    <link rel="stylesheet" href="design.css" />
+    <link rel="stylesheet" href="alpha.css" />
+    <link rel="stylesheet" href="lyrics.css" />
+    <link rel="stylesheet" href="layouts.css" />
+    <link rel="stylesheet" href="album-colors.css" />
+    <link rel="stylesheet" href="selection.css" />
+    <link rel="stylesheet" href="portrait-home.css" />
+    <link rel="stylesheet" href="portrait-browser.css" />
+    <link rel="stylesheet" href="preferences.css" />
+    <link rel="stylesheet" href="mini-surface.css" />
+    <script src="icons.js"></script>
+    <script src="ambient.js" defer></script>
+    <script src="palette.js" defer></script>
+    <script src="artwork.js" defer></script>
+    <script src="alpha.js" defer></script>
+    <script src="app.js" defer></script>
+    <script src="motion.js" defer></script>
+    <script src="lyrics.js" defer></script>
+    <script src="panels.js" defer></script>
+    <script src="album-colors.js" defer></script>
+    <script src="layouts.js" defer></script>
+    <script src="selection.js" defer></script>
+    <script src="portrait.js" defer></script>
+    <script src="portrait-home.js" defer></script>
+  </head>
+  <body>
+    <header id="bar">
+      <button class="brand" data-act="home" title="OTORA · 播放台" aria-label="OTORA · 播放台">
+        <svg id="brandMark" aria-hidden="true" viewBox="0 0 100 100" width="40" height="40" fill="currentColor">
+          <polygon points="2,40 16,32 16,77 2,69" />
+          <polygon points="22,28 36,20 36,38 22,46" />
+          <polygon points="22,66 36,58 36,76 22,84" />
+          <polygon points="42,16 56,8 56,67 42,75" />
+          <polygon points="62,16 76,24 76,76 62,68" />
+          <polygon points="82,28 96,36 96,88 82,80" />
+        </svg>
+        <span aria-hidden="true">OTOR<span class="brandLambda">Λ</span></span>
+      </button>
+      <nav id="nav"></nav>
+      <div class="spacer"></div>
+      <div id="finder" role="search">
+        <button type="button" id="searchToggle" class="ib" aria-controls="search" aria-expanded="false"
+          aria-keyshortcuts="Control+k Control+f" aria-label="搜索音乐" title="搜索音乐 · Ctrl + K"></button>
+        <input id="search" role="searchbox" aria-label="搜索曲目、专辑或艺术家"
+          placeholder="搜索曲目、专辑或艺术家" autocomplete="off" maxlength="180" />
+        <kbd aria-hidden="true">Ctrl K</kbd>
+        <button type="button" id="searchClear" class="ib" aria-label="清空搜索" title="清空搜索"></button>
+      </div>
+      <div id="tools"></div>
+      <i class="vline"></i>
+      <div id="system"></div>
+    </header>
+    <main id="screen">
+      <section id="listening" inert></section>
+      <div id="surface"></div>
+    </main>
+    <footer id="deck">
+      <div id="transport"></div>
+      <div id="seek">
+        <time id="elapsed">00:00</time>
+        <div id="wave" role="slider" tabindex="0" aria-label="播放进度">
+          <canvas></canvas><output hidden></output>
+        </div>
+        <time id="duration">00:00</time>
+      </div>
+      <div id="utility"></div>
+    </footer>
+    <div id="drawer" hidden></div>
+    <div id="mask" hidden><section id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle"></section></div>
+    <div id="menu" hidden></div>
+    <div id="notice" hidden role="status"></div>
+    <div id="dropping" hidden>松开以导入本地音乐</div>
+    <div id="sizing"></div>
+  </body>
+</html>

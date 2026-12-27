@@ -1,0 +1,212 @@
+/* Keep the native window, navigation and transport independent of the scroll area. */
+.browseTabs { display: contents; }
+.bar2 [data-act=insertAlbum] span, .bar2 .browseMore { display: none; }
+@media (aspect-ratio < 1/1) {
+  #surface .content {
+    --gutter: clamp(20px, 4.6vw, 44px);
+    --row: 72px;
+  }
+  [data-density=compact] #surface .content { --row: 56px; }
+  .content { --title-height: clamp(64px, 8.8vh, 90px); --tab-height: 40px; }
+  .content .heading:not(.collection) { height: var(--title-height); gap: 10px; }
+  .content .heading:not(.collection) h1 {
+    max-width: 56%;
+    font-size: clamp(24px, 4.4vw, 34px);
+    font-weight: 840;
+  }
+  .content .heading > b { margin-left: 2px; font-size: 11px; letter-spacing: .12em; }
+  .content .heading :is(.action,.ib) {
+    min-width: 35px;
+    height: 35px;
+    font-size: 13px;
+  }
+  .content .heading .action { padding-inline: 12px; gap: 6px; }
+  .content .heading .artistTools { gap: 7px; }
+  .content .heading [data-act=likedArtists] { font-size: 0; gap: 0; padding: 0; }
+  .content .heading :is(.vline, [data-act=rescan]) { display: none; }
+  .content .bar2 {
+    position: relative;
+    height: auto;
+    padding: 11px 0;
+    gap: clamp(7px, 1.65vw, 14px);
+    border: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .content .bar2:has(.tab) { flex-wrap: wrap; row-gap: 12px; padding-top: 0; }
+  .content .bar2 .browseTabs {
+    display: flex;
+    flex: 0 0 100%;
+    height: var(--tab-height);
+    align-items: center;
+    gap: clamp(20px, 5.2vw, 45px);
+    border-bottom: 1px solid var(--border);
+  }
+  .content .browseTabs .tab { margin: 0; font-size: clamp(14px, 2.7vw, 16px); }
+  .browseTabs .tab.under:after { bottom: -1px; }
+  .content .bar2 .browseMore { display: inline-flex; }
+  .content .bar2 > :is(.vline,.artistTools,[data-act=rescan],[data-act=import],[data-act=filter],[data-act=addAll]),
+  .content .columns { display: none; }
+  .content .bar2 [data-act=playAll] { order: -2; }
+  .content .bar2 [data-act=playRandom] { order: -1; }
+  .content .bar2 .browseTabs { order: -3; }
+  .content .bar2 .spacer { order: 1; }
+  .content .bar2 :is([data-act=sort],.layoutSwitch,.browseMore) { order: 2; }
+  .content .bar2:not(:has(.selectionActions)) #num {
+    display: block;
+    min-width: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    margin-left: 5px;
+    white-space: nowrap;
+  }
+  .content .bar2 #num b { font-size: 13px; }
+  .content .bar2:has(.browseTabs) #num {
+    position: absolute;
+    right: 0;
+    top: calc(var(--tab-height) / 2);
+    translate: 0 -50%;
+    max-width: 39%;
+  }
+  :is(.history,.favorites) .bar2 #num {
+    position: absolute;
+    right: 0;
+    top: calc(var(--title-height) / -2);
+    translate: 0 -50%;
+    max-width: 44%;
+  }
+  .content .bar2 .ib, .content .bar2 .layoutSwitch { height: 35px; min-width: 35px; }
+  .content .layoutSwitch button { width: 33px; }
+  .content .bar2 .ib.boxed:not(.on) { border-color: transparent; }
+  .content .bar2 .ib:not(.on):hover { background: var(--shade); }
+  .content .bar2 .browseMore.on { color: var(--ink); background: var(--signal); }
+  #surface .content .bar2 .action[data-act=playAll],
+  .content .bar2 .ib[data-act=insertAlbum] {
+    height: 36px;
+    min-width: 96px;
+    padding-inline: 13px;
+    font-size: 13px;
+    gap: 7px;
+  }
+  .content .bar2 .ib[data-act=insertAlbum] { border-color: var(--border); }
+  .bar2 [data-act=insertAlbum] span { display: inline; }
+  .content .bar2:has(.selectionActions) > :not(.selectionActions) { display: none; }
+  .content .bar2:has(.selectionActions) > .browseTabs { display: flex; }
+  .content .bar2 .selectionActions .spacer { order: 0; }
+  .content .selectionActions .action { min-width: 36px; height: 36px; }
+  .content .bar2:has(.selectionActions) .selectionActions { gap: 10px; }
+  .content.hasAlpha { --alpha-width: 22px; }
+  .hasAlpha .alphaRail { right: 6px; }
+  .content :is(#groups,#results) { scrollbar-width: thin; }
+  /* Keep the song button large enough to include the cover. The artist
+     remains a separate interactive target on the second line. */
+  #results[data-layout=list] .song {
+    --tile: calc(var(--row) - 22px);
+    --copy: calc(var(--tile) + 14px);
+    grid-template-columns: minmax(0,1fr) max-content max-content;
+    grid-template-rows: 1fr 1fr;
+    gap: 0 14px;
+    padding-inline: 6px 0;
+    border-color: color-mix(in srgb, var(--border) 58%, transparent);
+  }
+  #results[data-layout=list] .rowTitle {
+    grid-area: 1 / 1 / -1 / 2;
+    display: grid;
+    grid-template-columns: var(--tile) minmax(0,1fr);
+    gap: 14px;
+  }
+  #results[data-layout=list] .rowTitle .art { height: var(--tile); }
+  #results[data-layout=list] .rowTitle strong {
+    align-self: center;
+    font-size: clamp(15px, 2.6vw, 17px);
+    line-height: 1.35;
+    translate: 0 -11px;
+    font-weight: 730;
+  }
+  #results[data-layout=list] .song [data-act=artist] {
+    grid-area: 2 / 1 / 3 / 2;
+    z-index: 1;
+    margin-left: var(--copy);
+    font-size: 13px;
+    width: fit-content;
+    max-width: calc(100% - var(--copy));
+    align-self: start;
+    height: 22px;
+  }
+  #results[data-layout=list] .song time { grid-area: 1 / 2 / -1 / 3; font-size: 13px; }
+  #results[data-layout=list] .rowTools { grid-area: 1 / 3 / -1 / 4; gap: 4px; }
+  #results[data-layout=list] .rowTools .ib { min-width: 33px; height: 37px; }
+  #results[data-layout=list] .rowTools svg { width: 18px; height: 18px; }
+  #results[data-layout=list] .song :is(.rowIndex,.qual,[data-act=album]) { display: none; }
+  #results[data-layout=list] .song.current .rowIndex {
+    display: grid;
+    place-items: center;
+    grid-area: 1 / 1 / -1 / 2;
+    z-index: 1;
+    width: var(--tile);
+    height: var(--tile);
+    background: #080c1070;
+  }
+  #results[data-layout=list] .song.current .rowIndex :is(.levels, svg) { color: white; }
+  #results[data-layout=list] .song.current:hover .levels { display: none; }
+  .content .groupRow { padding-inline: 5px 2px; gap: 14px; }
+  .content .groupRow small { display: none; }
+  .content .groupRow:has(.groupType) {
+    display: grid;
+    grid-template-columns: auto minmax(0,1fr) max-content auto;
+    grid-template-rows: 1fr 1fr;
+    gap: 0 12px;
+  }
+  .content .groupRow .groupType {
+    display: block;
+    grid-area: 2 / 2;
+    align-self: start;
+    height: 22px;
+    line-height: 22px;
+  }
+  .content .groupRow:has(.groupType) strong { grid-area: 1 / 2; align-self: end; }
+  .content .groupRow:has(.groupType) :is(.art,.groupTotal,svg) { grid-row: 1 / -1; }
+  .content .groupRow .art { height: calc(var(--row) - 22px); }
+  .content .groupRow strong { font-size: 15px; }
+  .content .groupTotal { min-width: 48px; }
+  .content .groupItem .artistHeart { margin-inline: 6px; }
+  .content .heading.collection {
+    --gap: clamp(14px, 3.2vw, 25px);
+    --cover-size: clamp(96px, min(23vw, 16vh), 168px);
+    height: calc(var(--cover-size) + clamp(36px, 5.2vh, 58px));
+  }
+  .content .collectionInfo { padding-right: 0; }
+  .content .collectionInfo h1 {
+    font-size: clamp(22px, 4vw, 34px);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.22;
+    padding: 0;
+    margin: 5px 0 8px;
+  }
+  .content .collectionInfo h1::after { bottom: 0; height: .24em; }
+  .content .collectionInfo #num { margin: 4px 0 0; }
+  .content .collectionInfo .eyebrow { font-size: 10px; gap: 9px; }
+  .content .collectionMeta { font-size: 14px; }
+  .content .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .content .charts { grid-template-columns: minmax(0,1fr); }
+  .content .charts article { min-width: 0; }
+  .content .bars small { font-size: 11px; }
+}
+@media (aspect-ratio < 1/1) and (width < 610px) {
+  .library .bar2:not(:has(.browseTabs)) #num span { display: none; }
+  .content .heading:not(.collection):has(.action) > b { display: none; }
+  .content .heading:has([data-act=back]) h1 { max-width: 48%; }
+  .content .heading:has([data-act=back]) [data-act=import] { font-size: 0; padding: 0; gap: 0; }
+  .content .heading:has([data-act=back]) .artistTools button { font-size: 0; gap: 0; padding: 0; }
+  .content .bar2:has(.tab) #num { font-size: 11px; }
+  .content .bar2 .layoutSwitch button { width: 29px; }
+}
+@media (aspect-ratio < 1/1) and (height < 690px) {
+  .content { --title-height: 52px; --tab-height: 33px; }
+  .content .bar2 { padding-block: 7px; }
+  .content .heading.collection { --cover-size: 80px; height: 104px; }
+  .content .collectionInfo .eyebrow { display: none; }
+}

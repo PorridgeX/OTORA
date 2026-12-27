@@ -1,0 +1,36 @@
+# OTORA / CPython 3.11, Windows x64
+av==18.1.1
+numpy==2.4.6
+sounddevice==0.5.6
+cffi==2.1.1
+pycparser==3.12
+mutagen==1.48.1
+pillow==13.0.0
+charset-normalizer==3.5.3
+
+# Desktop shell, WebView2 and taskbar
+pywebview==6.2.1
+pythonnet==3.2.1
+clr_loader==0.3.1
+proxy-tools==0.1.0
+bottle==0.13.5
+pystray==0.19.5
+six==1.17.0
+typing_extensions==4.16.0
+
+# System Media Transport Controls (optional at runtime)
+winrt-runtime==4.2.1
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Media==4!10.0.28000.3231
+winrt-Windows.Media.Playback==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231
+
+# Local packaging
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+altgraph==0.17.5
+packaging==26.4
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
+setuptools==65.5.0

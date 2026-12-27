@@ -1,0 +1,108 @@
+/* Selection follows virtual slots without altering the row height. */
+.bar2:has(.selectionActions) > :not(.selectionActions) { display: none; }
+.selectionActions, .queueActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+.selectionActions { width: 100%; animation: fade .18s ease-out; }
+.selectionActions strong, .queueActions strong {
+  border-left: 4px solid var(--signal);
+  padding-left: 9px;
+  white-space: nowrap;
+  color: var(--ink);
+}
+#drawer .dialogHead { gap: 5px; padding-inline: 18px 10px; }
+#drawer h2 { margin-inline: 7px; }
+.queueActions {
+  min-height: 38px;
+  padding: 0 15px;
+  color: var(--sub);
+  background: var(--paper);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.queueActions .action, .queueActions .ib { height: 27px; font-size: 12px; padding-inline: 8px; }
+#results .song.picked, #drawer .qrow.picked {
+  background: color-mix(in srgb, var(--signal) 24%, var(--panel));
+  box-shadow: inset 4px 0 var(--signal);
+}
+#results[data-layout=grid] .song.picked {
+  box-shadow: none;
+  outline: 3px solid var(--signal);
+  outline-offset: -3px;
+}
+.song.picked .cardCover::before,
+.song.picked .rowTitle .art::after {
+  content: '✓';
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: #161819;
+  background: var(--signal);
+}
+.song.picked .rowTitle .art::after { top: 0; left: 0; width: 19px; height: 19px; }
+.qrow { padding-inline: 11px; gap: 4px; }
+.qrow .interlude { background: var(--signal); color: #17191a; font-size: 11px; padding: 2px 4px; flex: none; }
+.qrow .dragGrip { display: grid; place-items: center; height: 100%; width: 24px; flex: none; cursor: grab; color: var(--sub); opacity: .58; }
+.qrow:hover .dragGrip { opacity: 1; color: var(--ink); }
+.queueList.dragging, .queueList.dragging * { cursor: grabbing; }
+.queueList.dragging .picked { opacity: .58; }
+.dropGuide { position: absolute; inset-inline: 0; height: 3px; background: var(--signal); box-shadow: 0 0 0 1px #10121438; z-index: 3; pointer-events: none; }
+.dragBadge {
+  position: fixed;
+  z-index: 60;
+  pointer-events: none;
+  font-size: 13px;
+  font-weight: 700;
+  color: #17191a;
+  background: var(--signal);
+  padding: 5px 13px;
+  clip-path: polygon(0 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%);
+}
+@media (width < 860px) {
+  .selectionActions .action { font-size: 0; gap: 0; padding: 0; }
+  #drawer .dialogHead { gap: 2px; }
+  .qrow > button:first-child { gap: 7px; }
+  .collection.album + .bar2 .artistTools .action { font-size: 0; padding: 0; gap: 0; }
+}
+@media (width < 640px) {
+  .collection.album + .bar2 .action[data-act=playAll] { font-size: 0; gap: 0; padding: 0; }
+  .collection.album + .bar2 .artistTools { gap: 3px; }
+}
+@media (width < 524px) {
+  .collection.album + .bar2 [data-act=rescan] { display: none; }
+}
+
+/* Both skins share the docked drawer, row geometry and motion in design.css. */
+#drawer.glass {
+  --signal: #fafbff;
+  --ink: #fff;
+  --sub: #ffffffbf;
+  --border: #ffffff1c;
+  --shade: #ffffff10;
+  color: var(--ink);
+  background: linear-gradient(155deg,
+    rgb(31 33 49 / calc(.48 + .34 * var(--ambient-light, 0))),
+    rgb(9 11 23 / calc(.60 + .24 * var(--ambient-light, 0))));
+  backdrop-filter: blur(28px) saturate(112%);
+  box-shadow: -12px 0 32px #03051224;
+}
+#drawer.glass .dialogHead { background: #ffffff08; border-bottom-color: #ffffff26; }
+#drawer.glass .queueActions { background: transparent; }
+#drawer.glass :is(.ib, .action) { color: var(--sub); border-radius: 8px; }
+#drawer.glass :is(.ib, .action):hover { background: #ffffff1c; color: white; }
+#drawer.glass :focus-visible { outline-color: #ffffff9c; }
+#drawer.glass .queueList::-webkit-scrollbar-thumb { background: #ffffff36; }
+#drawer.glass .queueList::-webkit-scrollbar-thumb:hover { background: #ffffff73; }
+#drawer.glass .qrow .art { border-radius: 5px; }
+#drawer.glass .qcur { background: #ffffff20; }
+#drawer.glass .qrow.picked { background: #ffffff2c; }
+body.ambientView .dragBadge { background: #fafbff; }

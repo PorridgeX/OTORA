@@ -1,0 +1,8 @@
+# Windows x64 / CPython 3.11. Run from a new virtual environment.
+-r requirements.txt
+
+# Offline test-signal generator, UI regression tests and static checks.
+scipy==1.17.1
+playwright==1.66.1
+greenlet==3.5.6
+ruff==0.17.8

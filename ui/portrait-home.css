@@ -1,0 +1,192 @@
+.shelfHeader .previewTab { display: none; }
+
+@media (aspect-ratio < 1/1) {
+  #surface.home {
+    --edge: clamp(20px, 5vw, 68px);
+    --caption: clamp(116px, 15.5vh, 182px);
+    --art-end: calc(100% - var(--caption));
+    --cut: clamp(22px, 8vw, 68px);
+    grid-template-rows: minmax(0, 1fr) clamp(184px, 35.5%, 390px);
+  }
+  .stage .heroPlay { display: none; }
+  .stage .heroButtons {
+    --h: clamp(40px, 8.4vw, 55px);
+    gap: 9px;
+    margin: 0;
+    filter: none;
+  }
+  .stage .credit { font-size: clamp(15px, 2.5vw, 20px); }
+  .stage .credit button:last-child { font-size: .94em; }
+  .stage .format { margin: 0; }
+  .stage #focus h1 { margin: 0; }
+  .stage #focus h1 b { font-size: clamp(26px, min(6.45vw, 3.8vh), 52px); }
+  .stage #focus h1 b.wrapTitle { line-height: 1.2; }
+  .stage #focus h1 b.wrapTitle::after { left: 0; right: auto; width: 1.8em; }
+  .stage #focus .eyebrow { gap: 8px; font-size: 11px; }
+
+  /* The current queue and discovery each use the entire width. Keep their
+     boxes measurable even off-tab so resizing still sizes artwork correctly. */
+  .shelf {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    padding: clamp(12px, 1.7vh, 28px) var(--edge) clamp(14px, 2vh, 30px);
+    row-gap: clamp(10px, 1.5vh, 22px);
+  }
+  .shelf .discovery, .shelf .deskQueue { display: contents; }
+  .shelf .shelfHeader, .shelf .queueHeading {
+    grid-area: 1 / 1;
+    height: 34px;
+    margin: 0;
+    gap: 8px;
+  }
+  .shelf .shelfHeader { font-size: clamp(15px, 2.45vw, 20px); }
+  .shelf .shelfHeader button:not(.mini) { margin-right: clamp(7px, 2vw, 26px); }
+  .shelfHeader .previewTab, .shelfHeader button:first-child svg { display: flex; }
+  .shelf .shelfHeader .mini { min-width: 30px; height: 30px; width: 30px; }
+  .shelf #shelfNumber { display: block; font-size: 12px; letter-spacing: .04em; }
+  .shelf #picks, .shelf #queuePreview { grid-area: 2 / 1; min-width: 0; min-height: 0; }
+  .shelf:not(.showPreview) .deskQueue, .shelf.showPreview #picks,
+  .shelf.showPreview :is(#shelfNumber, .mini) { visibility: hidden; }
+  .shelf.showPreview .shelfHeader .under { color: var(--sub); font-weight: 650; }
+  .shelf.showPreview .under::after { display: none; }
+  .shelf.showPreview .previewTab { color: var(--ink); font-weight: 850; }
+  .shelf.showPreview .previewTab::after {
+    content: '';
+    position: absolute;
+    inset: auto 0 -3px;
+    height: 4px;
+    background: var(--signal);
+    transform-origin: left;
+    animation: grow .32s var(--ease);
+  }
+  .shelf .queueHeading { justify-self: end; }
+  .shelf .queueHeading h2 { display: none; }
+  .shelf .queueHeading button { font-size: 14px; }
+  .shelf #queuePreview {
+    overflow-y: auto;
+    grid-template-rows: repeat(var(--rows, 3), minmax(50px, 1fr));
+  }
+  .shelf.showPreview #queuePreview { animation: arrive .32s var(--ease); }
+  .shelf .deskRow { grid-template-columns: 2em auto minmax(0, 1fr) auto; gap: 10px; }
+  .shelf .deskRow > span:first-child, .shelf .deskRow .qinfo small { display: block; }
+  .shelf .deskRow.current .levels { display: flex; }
+  .shelf .deskRow .art { height: min(75%, 50px); }
+  .shelf .deskRow .qinfo { font-size: 14px; }
+  .shelf #picks { column-gap: clamp(12px, 2.7vw, 24px); container-type: size; }
+  .shelf .pick { gap: 8px; min-width: 0; }
+  .shelf .jacket { max-width: max(0px, 100cqh - 49px); }
+  .shelf .pick strong { font-size: 14px; }
+  .shelf .pick small { margin-top: 2px; font-size: 12px; }
+  .shelf .pick small b { display: none; }
+  .shelf .emptyShelf { justify-content: center; }
+}
+
+@media (aspect-ratio < 1/1) and (height >= 640px) {
+  /* Preserve the printed half-tone and the diagonal seam across the top
+     of the page. The artwork floats over the edge into the caption. */
+  .stage::before, .stage::after, .stage .slope {
+    --seam: calc(var(--art-end) - 30px);
+    clip-path: polygon(0 0, 100% 0, 100% calc(var(--seam) - var(--cut)), 0 var(--seam));
+  }
+  .stage .slope { --seam: calc(var(--art-end) - 38px); }
+  .stage::after {
+    z-index: -2;
+    --seam: calc(var(--art-end) - 26px);
+    clip-path: polygon(0 calc(var(--seam) - 1px), 100% calc(var(--seam) - var(--cut) - 1px),
+                       100% calc(var(--seam) - var(--cut)), 0 var(--seam));
+  }
+  .stage #backprint, .stage .slope::before, .stage .slope::after { width: 100%; height: var(--art-end); }
+  .stage #press { left: 0; width: 100%; height: var(--art-end); }
+  .stage .albumHero { width: min(65cqw, 84cqh); }
+  .stage .albumHero::before, .stage .albumHero::after { inset: max(-10px, -4cqh); }
+  .stage .frameTag {
+    display: flex;
+    top: 0;
+    height: calc(var(--art-end) - 48px);
+    left: var(--edge);
+    justify-content: center;
+  }
+  .stage #meter {
+    width: 17%;
+    right: calc(var(--edge) - 12px);
+    height: calc(var(--art-end) - 72px);
+    top: 14px;
+    filter: brightness(0) invert(1);
+    opacity: .7;
+  }
+  .stage #focus {
+    inset: auto var(--edge) 0;
+    width: auto;
+    height: var(--caption);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto auto;
+    align-content: center;
+    align-items: center;
+    transform: none;
+    row-gap: clamp(4px, .7vh, 10px);
+    column-gap: 14px;
+  }
+  .stage .eyebrow { grid-area: 1 / 1 / 2 / 3; }
+  .stage .format { grid-area: 1 / 1 / 2 / 3; justify-self: end; }
+  .stage #focus h1 { grid-area: 2 / 1; }
+  .stage .credit { grid-area: 3 / 1; justify-self: start; }
+  .stage .heroButtons { grid-area: 2 / 2 / 4 / 3; }
+  .stage #focus:not(:has(.format)) { grid-template-columns: minmax(0, 1fr); }
+  .stage #focus:not(:has(.format)) .eyebrow { display: none; }
+  .stage #focus:not(:has(.format)) h1 { grid-area: 1 / 1; }
+  .stage #focus:not(:has(.format)) .credit { grid-area: 2 / 1; }
+  .stage #focus:not(:has(.format)) .heroButtons { grid-area: 3 / 1; }
+}
+
+@media (aspect-ratio < 1/1) and (height < 710px) {
+  .stage .frameTag { display: none; }
+}
+
+@media (aspect-ratio < 1/1) and (height < 640px) {
+  #surface.home { grid-template-rows: minmax(0, 1fr) clamp(130px, 41%, 172px); }
+  .stage #focus { left: 41%; width: 55%; gap: 4px; }
+  .stage #press { width: 36%; }
+  .stage .albumHero { width: min(78cqw, 76cqh); }
+  .stage::before { clip-path: polygon(0 0, 41% 0, 35% 100%, 0 100%); }
+  .stage .slope { clip-path: polygon(0 0, 39% 0, 33% 100%, 0 100%); }
+  .stage::after, .stage #meter { display: none; }
+  .stage .heroButtons { margin-top: 5px; --h: 34px; }
+  .stage .heroButtons .action { padding-inline: 9px; font-size: 13px; }
+  .stage .credit { font-size: 14px; }
+  .stage .format { display: flex; }
+  .stage #focus h1 b { font-size: 24px; }
+  .stage #focus h1 b.wrapTitle { -webkit-line-clamp: 1; }
+  .shelf { padding-block: 8px; row-gap: 8px; }
+  .shelf .pick small { display: flex; }
+}
+
+@media (aspect-ratio < 1/1) and (width < 550px) {
+  .stage #focus .eyebrow { gap: 6px; letter-spacing: .1em; }
+  .stage .eyebrow span { width: 12px; }
+  .stage .format { gap: 5px; letter-spacing: 0; }
+}
+
+/* Two short, wide rows leave room for the song names when square covers
+   and separate captions no longer fit above the transport. */
+@media (aspect-ratio < 1/1) and (height < 820px) {
+  .shelf #picks {
+    grid-template-columns: repeat(calc(var(--cards) / 2), minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+    row-gap: 8px;
+  }
+  .shelf .pick {
+    grid-template-columns: auto minmax(0, 1fr);
+    min-height: 0;
+    align-items: center;
+    gap: 10px;
+  }
+  .shelf .jacket { width: min(50cqh - 4px, 58px); max-width: none; }
+  .shelf .jacket time { display: none; }
+  .shelf .jacket i { width: 28px; height: 28px; bottom: 0; right: 0; }
+  .shelf .emptyShelf { grid-row: 1/-1; height: auto; }
+}
+@media (aspect-ratio < 1/1) and (height < 535px) {
+  .shelf .pick small { display: none; }
+}
