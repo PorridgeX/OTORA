@@ -64,3 +64,7 @@ wave/
 !/ui/tray-dark.png
 !/ui/tray-light.png
 !/ui/covers.png
+
+# Product screenshots displayed in the README
+!/docs/screenshots/*.jpg
+!/docs/screenshots/*.png

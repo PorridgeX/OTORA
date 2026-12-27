@@ -5,6 +5,7 @@
 *.woff2 binary
 *.ico binary
 *.png binary
+*.jpg binary
 # Preserve the exact bytes used by the executable's asset verifier.
 ui/** -text
 assets/** -text
