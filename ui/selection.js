@@ -17,7 +17,7 @@ function updateSelection(owner) {
     $('.queueActions').innerHTML = count
       ? `<strong>已选 ${count} 首</strong><span class="spacer"></span>` +
         label('removeSelection', 'minus', '移出队列') + btn('deselect', 'x', '取消选择')
-      : icon('grip-vertical', 15) + '<span>拖动排序</span><span class="spacer"></span>Ctrl 多选 · Shift 连选';
+      : '';
     return;
   }
   const bar = $('.bar2', surface);

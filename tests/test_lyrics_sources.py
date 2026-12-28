@@ -26,6 +26,9 @@ class LyricsSourcesTests(unittest.TestCase):
         self.track = dict(id=1, title=TITLE + " 【兰音】", artist=ARTIST,
                           album="合成测试专辑", duration=282.7)
         self.mode = "synced"
+        self.songs = None
+        self.lyrics_by_id = {}
+        self.fallback_text = "[00:02]备用来源测试行"
         self.queries = []
         self.details = []
         self.fallbacks = []
@@ -50,7 +53,7 @@ class LyricsSourcesTests(unittest.TestCase):
                 payload = [] if self.mode in ("synced", "plain") else [
                     dict(id=45, trackName=self.track["title"], artistName=ARTIST,
                          albumName=self.track["album"], duration=282.7,
-                         syncedLyrics="[00:02]备用来源测试行")
+                         syncedLyrics=self.fallback_text)
                 ]
             else:
                 self.assertEqual(host, "music.163.com")
@@ -67,7 +70,7 @@ class LyricsSourcesTests(unittest.TestCase):
                         response.getheader.return_value = "30"
                     # The first eleven hits also match the title and duration.
                     # Only the shorter query surfaces the actual recording.
-                    songs = [
+                    songs = self.songs or [
                         dict(id=i, name=TITLE, duration=282708, album={"name": self.track["album"]},
                              artists=[{"name": ARTIST if i == NETEASE_ID else f"测试歌手{i}"}])
                         for i in range(NETEASE_ID - 11, NETEASE_ID + int(query == QUERY))
@@ -80,7 +83,7 @@ class LyricsSourcesTests(unittest.TestCase):
                     self.details.append(key)
                     text = "\n".join(TEXT) if self.mode == "plain" else TIMED
                     if key != NETEASE_ID:
-                        text = "[00:01]错误候选测试行"
+                        text = self.lyrics_by_id.get(key, "[00:01]错误候选测试行")
                     payload = dict(code=200) if self.mode == "missing" else dict(code=200, lrc={"lyric": text})
             response.read.return_value = json.dumps(payload, ensure_ascii=False).encode()
 
@@ -106,6 +109,58 @@ class LyricsSourcesTests(unittest.TestCase):
         self.check_match(self.service.lookup(self.track), synced=True)
         self.assertEqual(self.details, [NETEASE_ID])
         self.assertEqual(self.fallbacks, [])
+
+    def test_cover_duration_ranked_before_requesting_netease_lyrics(self):
+        # A compilation tag matches 29 unrelated recordings of a short title.
+        # The useful cover has a different artist and album and appears last.
+        self.track["title"] = "潮汐"
+        self.songs = [
+            {"id": i, "name": "潮汐", "duration": 340000 + i * 1000,
+             "album": {"name": self.track["album"]}, "artists": [{"name": f"测试歌手{i}"}]}
+            for i in range(1, 30)
+        ]
+        self.songs.append({"id": NETEASE_ID, "name": "潮汐", "duration": 282708,
+                           "album": {"name": "另一张专辑"}, "artists": [{"name": "翻唱歌手"}]})
+        result = self.service.lookup(self.track)
+        self.assertEqual(self.details[0], NETEASE_ID)
+        self.assertLess(len(self.details), len(self.songs))
+        self.assertEqual(result["status"], "matched")
+        self.assertEqual(result["lyrics"]["versionId"], -NETEASE_ID)
+        self.assertEqual(result["candidates"][0]["id"], -NETEASE_ID)
+
+    def test_cover_with_timing_wins_over_equally_close_plain_version(self):
+        self.track["title"] = "潮汐"
+        self.mode = "plain"
+        self.lyrics_by_id[NETEASE_ID + 1] = TIMED
+        self.songs = [
+            {"id": key, "name": "潮汐", "duration": 282700, "artists": [{"name": artist}]}
+            for key, artist in ((NETEASE_ID, "测试歌手甲"), (NETEASE_ID + 1, "测试歌手乙"))
+        ]
+        result = self.service.lookup(self.track)
+        self.assertEqual(result["status"], "matched")
+        winner = result["candidates"][0]
+        self.assertTrue(winner["synced"])
+        self.assertEqual(winner["id"], -(NETEASE_ID + 1))
+        self.assertEqual(result["lyrics"]["versionId"], winner["id"])
+        listing = self.service.lookup(self.track, refresh=True)
+        self.assertEqual(listing["candidates"][0], winner)
+        self.assertFalse(listing["candidates"][1]["synced"])
+
+    def test_closer_timed_cover_from_second_provider_beats_same_artist(self):
+        self.track.update(title="潮汐", artist="翻唱歌手")
+        self.mode = "both"
+        self.songs = [
+            {"id": NETEASE_ID, "name": "潮汐", "duration": 279700,
+             "album": {"name": self.track["album"]}, "artists": [{"name": "翻唱歌手"}]}
+        ]
+        self.fallback_text = "[00:02]备用来源测试行\n[00:05]备用来源第二行"
+        result = self.service.lookup(self.track)
+        self.assertEqual(self.details, [NETEASE_ID])
+        self.assertTrue(self.fallbacks)
+        self.assertEqual(result["status"], "matched")
+        self.assertEqual(result["lyrics"]["source"], "LRCLIB")
+        self.assertEqual(result["lyrics"]["versionId"], 45)
+        self.assertEqual([hit["id"] for hit in result["candidates"]], [45, -NETEASE_ID])
 
     def test_quick_match_and_full_manual_list_agree_on_top_recording(self):
         # The second provider also has a strong match, with different timing.

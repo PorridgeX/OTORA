@@ -98,6 +98,8 @@ def verify(page):
     page.keyboard.press("q")
     wait("queueTest.valid() && !!$('.qcur[data-slot=\"6172\"]')")
     assert not page.locator(".queueNav").count()
+    assert page.locator(".queueActions").is_hidden()
+    assert evaluate("$('.queueList').offsetTop === $('#drawer .dialogHead').offsetHeight")
     assert evaluate("Math.abs($('.qcur').offsetTop + queueHeight / 2 - queueView.root.scrollTop - queueView.root.clientHeight / 2)") <= 1
     assert evaluate("queueTest.queries.length <= 2 && queueTest.queries.every(([,n]) => n <= 80)")
     wait("queueTest.covers.length > 0")
@@ -116,6 +118,8 @@ def verify(page):
     scroll(78)
     select(79)
     select(80)
+    assert page.locator(".queueActions").is_visible()
+    assert evaluate("$('.queueList').offsetTop === $('#drawer .dialogHead').offsetHeight")
     assert picked() == [79, 80]
     select(82, "Shift")
     assert picked() == [80, 81, 82]
@@ -124,6 +128,7 @@ def verify(page):
     assert evaluate("queueView.selection.items.size") == 168
     page.keyboard.press("Escape")
     assert not picked() and evaluate("!$('#drawer').hidden && !queueView.selection.items.size")
+    assert page.locator(".queueActions").is_hidden()
     page.keyboard.press("Control+a")
     assert evaluate("queueView.selection.items.size === 12345 && queueTest.valid()")
     page.keyboard.press("Escape")

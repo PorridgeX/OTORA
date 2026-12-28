@@ -1115,12 +1115,44 @@ body > .art.large {
   height: 46px;
   min-width: 49px;
   margin: 0 5px;
+  position: relative;
+  isolation: isolate;
 }
+#transport .primary path {
+  transition: d .29s cubic-bezier(.24,.8,.24,1);
+}
+#transport .primary::before,
+#transport .primary::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  border-radius: inherit;
+}
+/* A pair of angled cuts opens slightly on hover. */
+#transport .primary::before {
+  background:
+    linear-gradient(115deg, #131619a6 13%, transparent 13.5% 16%, #13161985 16.5% 20%, transparent 20.5%),
+    linear-gradient(-45deg, #13161954 15%, transparent 15.5%);
+  background-size: 100% 100%;
+  transition: background-size .32s var(--ease), opacity var(--chrome-time);
+}
+#transport .primary:is(:hover, :focus-visible)::before { background-size: 136% 100%, 100% 100%; }
+/* Sweep once on a toggle. Reversing playback retraces the same path. */
+#transport .primary::after {
+  background: linear-gradient(115deg, transparent 41%, #fff6 41.5% 47%, transparent 47.5% 49%,
+    #fff4 49.5% 51%, transparent 51.5%) 100% 0 / 280% 100% no-repeat;
+  transition: background-position .46s cubic-bezier(.26,.63,.32,1), opacity var(--chrome-time);
+}
+.playing #transport .primary::after { background-position: 0 0; }
+.ambientView #transport .primary::before,
+.ambientView #transport .primary::after { opacity: 0; }
 #transport .primary:hover {
   transform: translateY(-2px);
 }
 #transport .primary:active {
-  transform: scale(.95);
+  transform: scale(.94);
 }
 #transport .active,
 #utility .active {
@@ -1186,11 +1218,27 @@ body > .art.large {
   text-align: center;
   bottom: 110%;
   transform: translateX(-50%);
+  transform-origin: 50% 100%;
   color: #181a1c;
   background: var(--signal);
   padding: 3px 10px;
   font: 650 14px var(--sans);
   font-variant-numeric: tabular-nums;
+  box-shadow: 0 3px 12px #0c101529;
+  /* Keep left locked to the pointer while the label lifts off the timeline. */
+  transition: opacity .15s ease-out, transform .21s var(--ease), display .15s allow-discrete;
+}
+#wave output[hidden] {
+  opacity: 0;
+  transform: translate(-50%, 6px) scale(.92);
+  transition-duration: .13s;
+  transition-timing-function: ease-in;
+}
+@starting-style {
+  #wave output:not([hidden]) {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(.92);
+  }
 }
 #seek.long output {
   min-width: calc(4.75em + 20px);

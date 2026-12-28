@@ -5,6 +5,7 @@
   const BINS = 48;
   const NEUTRAL = 0.016;
   const cache = new WeakMap();
+  const sampledColors = new WeakMap();
   const clamp = (x) => Math.min(1, Math.max(0, x));
   const linear = Float64Array.from({ length: 256 }, (_, i) => {
     const v = i / 255;
@@ -43,7 +44,8 @@
     return result && { color: '#' + result.map(channel).join(''), light, a: a * low, b: b * low };
   }
 
-  function palette(pixels) {
+  function swatches(pixels) {
+    if (sampledColors.has(pixels)) return sampledColors.get(pixels);
     const bins = Array.from({ length: BINS }, () => ({ support: 0, weight: 0, a: 0, b: 0, chroma: 0 }));
     for (let i = 0; i < pixels.length; i += 4) {
       if (pixels[i + 3] < 96) continue;
@@ -118,7 +120,9 @@
       picks.push({a, b, swatch});
       if (picks.length === 5) break;
     }
-    return picks.map(p => p.swatch.color);
+    const colors = picks.map(p => p.swatch.color);
+    sampledColors.set(pixels, colors);
+    return colors;
   }
 
   // Weight the middle of the lyric column more than the outer edges.
@@ -157,11 +161,11 @@
       // Local file access can be restricted by the host. Discard the tainted
       // canvas and let the caller keep its saved manual colour.
     }
-    const colors = pixels ? palette(pixels) : [];
+    const colors = pixels ? swatches(pixels) : [];
     const sample = { src, pixels, colors, color: colors[0] ?? null, brightness: brightness(pixels) };
     if (src) cache.set(img, sample);
     return sample;
   }
 
-  window.OtoraPalette = Object.freeze({ analyze, extract: img => analyze(img)?.color ?? null });
+  window.OtoraPalette = Object.freeze({ analyze, swatches, extract: img => analyze(img)?.color ?? null });
 })();

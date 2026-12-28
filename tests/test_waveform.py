@@ -10,6 +10,7 @@ import wave
 import av
 import numpy as np
 
+from resonance.audio_source import open_audio
 from resonance.waveform import waveform
 
 
@@ -120,6 +121,22 @@ class WaveformTests(unittest.TestCase):
         self.assertEqual(640, len(peaks))
         self.assertEqual(0.5, sum(peaks))
         self.assertEqual(1, sum(self.rms()))
+
+        # Simulate a tag writer forgetting the end-of-metadata flag. The
+        # decoder must still see every sample, including after a backward seek.
+        good = self.file.read_bytes()
+        pos = 4
+        while not good[pos] & 0x80:
+            pos += 4 + int.from_bytes(good[pos + 1:pos + 4], "big")
+        broken = good[:pos] + bytes([good[pos] & 0x7f]) + good[pos + 1:]
+        self.file = self.folder / "缺少结束标记.flac"
+        self.file.write_bytes(broken)
+        with open_audio(self.file) as source:
+            self.assertEqual(source.read(), good)
+            source.seek(pos)
+            self.assertEqual(source.read(1), good[pos:pos + 1])
+        self.assertEqual(self.read(), peaks)
+        self.assertEqual(self.file.read_bytes(), broken)
 
     def test_cache_hit_repair_and_invalidation(self):
         self.write(np.zeros((8000, 1)))

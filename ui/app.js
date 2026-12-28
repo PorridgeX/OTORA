@@ -404,6 +404,12 @@ function collapseSearch() {
   setSearchOpen(false);
 }
 let volumePending = 0, volumeSerial = 0;
+// Matching quadrilaterals let the two halves of the play triangle separate
+// into pause bars. Keep the path mounted so a second click can reverse it.
+const transportGlyph = {
+  play: 'M5.8 3.5 L11.8 6.9 L11.8 17.1 L5.8 20.5 Z M11.8 6.9 L20.8 12 L20.8 12 L11.8 17.1 Z',
+  pause: 'M5.4 3.5 L9.5 3.5 L9.5 20.5 L5.4 20.5 Z M14.5 3.5 L18.6 3.5 L18.6 20.5 L14.5 20.5 Z',
+};
 function buildChrome() {
   const tabs = [
     ['home', '播放台'],
@@ -443,7 +449,9 @@ function buildChrome() {
   $('#transport').innerHTML =
     btn('shuffle', 'shuffle', '随机播放', '', 19) +
     btn('previous', 'skip-back', '上一首', '', 21, true) +
-    btn('toggle', 'play', '播放或暂停 · 空格', 'primary cut', 23, true) +
+    '<button type="button" class="ib primary cut" data-act="toggle" aria-keyshortcuts="Space">' +
+      '<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" ' +
+        'stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path/></svg></button>' +
     btn('next', 'skip-forward', '下一首', '', 21, true) +
     btn('repeat', 'repeat', '列表循环');
   $('#utility').innerHTML =
@@ -582,12 +590,14 @@ function updateButtons() {
   const toggleTitle = willPause ? '暂停 · 空格' : '播放 · 空格';
   $$('[data-act="toggle"]:not(.action)').forEach((el) => {
     if (el.title === toggleTitle) return;
-    const hero = el.classList.contains('heroPlay');
-    el.innerHTML =
-      icon(willPause ? 'pause' : 'play', hero ? 17 : 22, true) +
-      (hero ? (willPause ? '暂停播放' : '播放音乐') + icon('arrow-right', 19) : '');
+    const glyph = willPause ? 'pause' : 'play';
     el.title = toggleTitle;
-    if (!hero) el.ariaLabel = toggleTitle;
+    if (el.classList.contains('heroPlay')) {
+      el.innerHTML = icon(glyph, 17, true) + (willPause ? '暂停播放' : '播放音乐') + icon('arrow-right', 19);
+    } else {
+      $('path', el).setAttribute('d', transportGlyph[glyph]);
+      el.ariaLabel = toggleTitle;
+    }
   });
   $$('.nowlike').forEach((el) => {
     el.innerHTML = icon('heart', 20, track?.favorite);
@@ -702,6 +712,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false) {
   playingTime = s.position;
   stamp = now;
   track = remember(s.track);
+  if (s.lyricJob && !changed) showLyricProgress(s.lyricJob);
   if (heartChanged) showFavorite(track);
   if (!$('#mask').hidden) updateAudioRoute();
   if (changed) {
@@ -709,7 +720,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false) {
     const previousWave = samples;
     if (!track || !canMove()) samples = [];
     lyrics = track ? {status: 'reading'} : {};
-    if (!$('#mask').hidden && $('#lyricSource')) syncLyricSource();
+    if ($('#mask:not([hidden]) :is(.cueSettings,.cueSources,.lyricEditor)')) hide('#mask');
     let localLyrics;
     abStart = null;
     if (track) {
@@ -749,7 +760,12 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false) {
   if (!$('#drawer').hidden && (orderChanged || replaceQueue || changed || prev?.count !== s.count || prev?.index !== s.index))
     syncQueue(replaceQueue);
   if (!windowPending) syncWindow(s);
-  if (s.error && s.error !== prev?.error) notify(s.error, 6500);
+  // A plug change often resolves before there is anything to act on.
+  if (s.outputWaiting && !prev?.outputWaiting) {
+    later('outputWaiting', () => {
+      if (state?.outputWaiting && state.error) notify(state.error, 3500);
+    }, 1200);
+  } else if (!s.outputWaiting && s.error && s.error !== prev?.error) notify(s.error, 6500);
   if (s.scan.busy) {
     $('#scanFlag')?.remove();
     $('#nav').insertAdjacentHTML('afterend', `<small id="scanFlag">扫描中 · ${s.scan.scanned}</small>`);
@@ -1478,7 +1494,12 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (scrub) return cancelScrub();
     if (!$('#menu').hidden) hide('#menu');
-    else if (!$('#mask').hidden) hide('#mask');
+    else if (!$('#mask').hidden) {
+      const back = $('#modal :is(#cueBack,#backToCues)');
+      if (back && !e.isComposing) {
+        if (!e.repeat) back.click();
+      } else if (!e.isComposing) hide('#mask');
+    }
     else if ($('#volumeControl.open')) {
       const group = $('#volumeControl');
       if (document.activeElement === $('#volume')) $('button', group).focus({preventScroll: true});
@@ -1789,9 +1810,10 @@ function frame(now) {
     wave.setAttribute('aria-valuenow', Math.round((100 * position) / (duration || 1)));
   }
   if (waveDirty) {
-    waveHint.hidden = hoverPos === null;
+    waveHint.toggleAttribute('hidden', hoverPos === null);
     if (hoverPos !== null) {
-      waveHint.textContent = clock(hoverPos * duration);
+      const label = clock(hoverPos * duration);
+      if (waveHint.textContent !== label) waveHint.textContent = label;
       waveHint.style.left = hoverPos * 100 + '%';
     }
   }
@@ -1811,9 +1833,10 @@ function hoverWave(e) {
   if (scrub) scrub.position = hoverPos * scrub.duration;
   waveDirty = true;
 }
-function cancelScrub() {
+function cancelScrub(keepHover = false) {
   const active = scrub;
-  scrub = hoverPos = null;
+  scrub = null;
+  if (!keepHover) hoverPos = null;
   waveDirty = true;
   if (active && wave.hasPointerCapture(active.id)) wave.releasePointerCapture(active.id);
 }
@@ -1825,21 +1848,22 @@ wave.onpointerdown = (e) => {
   scrub = { id: e.pointerId, bounds, duration: trackDuration() };
   hoverWave(e);
 };
-wave.onpointermove = hoverWave;
+wave.onpointerenter = wave.onpointermove = hoverWave;
 wave.onpointerleave = () => {
   if (!scrub) cancelScrub();
 };
 wave.onpointercancel = wave.onlostpointercapture = (e) => {
   if (scrub?.id === e.pointerId) cancelScrub();
 };
-addEventListener('blur', cancelScrub);
+addEventListener('blur', () => cancelScrub());
 wave.onpointerup = async (e) => {
   if (scrub?.id !== e.pointerId) return;
   hoverWave(e);
   // End pointer ownership synchronously. Hover events during the bridge round
   // trip must not move the playhead or clear a later drag.
   const target = (pendingSeek = { position: scrub.position });
-  cancelScrub();
+  // Pointer capture also delivers releases outside the timeline.
+  cancelScrub(e.pointerType === 'mouse' && document.elementFromPoint(e.clientX, e.clientY) === wave);
   try {
     await control('seek', target.position);
   } catch (err) {
@@ -1882,12 +1906,15 @@ async function boot() {
   cfg.autoBrightness ??= true;
   cfg.lyricBrightness ??= 44;
   cfg.ambientPulse ??= 125;
+  cfg.ambientRichness ??= 100;
   cfg.lyricSize ??= 29;
   cfg.lyricBlur ??= 100;
   cfg.lyricGlow ??= 100;
   cfg.lyricInk ??= 'auto';
   cfg.onlineLyrics ??= false;
-  cfg.estimateWords ??= true;
+  cfg.autoAlignLyrics ??= true;
+  cfg.audioWordTiming ??= true;
+  cfg.hideLyricCredits ??= true;
   summary = init.summary;
   state = init.state;
   buildChrome();
@@ -1910,12 +1937,14 @@ addEventListener('DOMContentLoaded', boot);
 function paintLight(now) {
   if (!cfg.spectrum || Artwork.pending || !visual.light || visual.fault) return true;
   const strength = cfg.motion ? cfg.ambientPulse / 100 : 0;
+  const richness = cfg.ambientRichness / 100;
   if (!canvasDirty && !strength && visual.settled) return true;
   // Opening primes the light synchronously. The following animation frame
   // and the accent tween also dirty the controls, but the shader uses only
   // the artwork, never that animated accent.
   const live = clockRunning(state) && strength > 0;
-  if (!visual.primeLight && strength === visual.lastStrength && now - visual.lastLight < 32) {
+  if (!visual.primeLight && strength === visual.lastStrength &&
+      richness === visual.lastRichness && now - visual.lastLight < 32) {
     const first = visual.lightPrimed;
     if (first && first.motion === cfg.motion && first.live === live &&
         first.pixels === Artwork.pixels && lightCanvas.style.opacity === '0.9') return !live;
@@ -1923,9 +1952,10 @@ function paintLight(now) {
   }
   visual.lastLight = now;
   visual.lastStrength = strength;
+  visual.lastRichness = richness;
   try {
     const settled = visual.light.render(cfg.motion ? now / 1000 : 0,
-      live ? state.spectrum : null, live ? state.peak : 0, Artwork.pixels, visual.primeLight, strength);
+      live ? state.spectrum : null, live ? state.peak : 0, Artwork.pixels, visual.primeLight, strength, richness);
     visual.lightPrimed = visual.primeLight && { motion: cfg.motion, live, pixels: Artwork.pixels };
     visual.lightSignal = signal;
     visual.primeLight = false;

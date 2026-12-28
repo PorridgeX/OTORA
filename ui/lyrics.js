@@ -1,39 +1,10 @@
 'use strict';
 
-// Word clocks always use the source timebase. Estimates are a display-only
-// fallback for a line-only file and never alter its cues or the source file.
+// Native and audio-aligned words share the source timebase. Neither changes
+// the line cues used for seeking or calibration.
 let lineIndex = -1, rowTimings = [], activeWords = [], renderedLyrics;
 let browsingLyrics = false;
 const scrollingRows = new Map();
-const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' });
-
-function estimateLine(line) {
-  const text = line.text.trim();
-  if (!text || text.length > 240 || /^.{1,9}[:：]/u.test(text)) return [];
-  // Keep Latin words together so that ligatures and word breaks survive.
-  const parts = [];
-  for (const {segment: char} of graphemes.segment(text)) {
-    const latin = /[\p{Script=Latin}\p{Number}'’]/u.test(char);
-    const previous = parts.at(-1);
-    if (previous && ((previous.latin && latin) || /^\s$/u.test(char))) {
-      previous.text += char;
-      previous.latin = latin;
-    } else parts.push({text:char, latin});
-  }
-  const weights = parts.map(({text, latin}) => {
-    if (/^[\p{Punctuation}\s]+$/u.test(text)) return 0.5;
-    return latin || /^\w/u.test(text) ? clamp(Math.sqrt(text.trim().length), 1, 3) : 1;
-  });
-  const units = weights.reduce((a,b) => a + b, 0);
-  const duration = Math.min(line.end - line.start, Math.max(1.6, units * 0.55));
-  if (duration < 0.28 || !units) return [];
-  let cursor = line.start;
-  return parts.map(({text}, i) => {
-    const start = cursor;
-    cursor += weights[i] * duration / units;
-    return { text, start, end: cursor };
-  });
-}
 
 function releaseLyrics() {
   if (!browsingLyrics) return;
@@ -161,18 +132,43 @@ function fadeLyricsOut() {
 // and word estimates only as long as those lines are in use. Offsets are
 // applied by the playback clock and don't change the original word times.
 const preparedScores = new WeakMap();
-function prepareLyricRows({lines: rows, synced}) {
+// Use a compact array in every playback path, including seeking and keyboard
+// navigation. The editor and the bridge always address the full document.
+function displayLyrics(doc) {
+  if (!doc.creditLines?.length) return doc;
+  const allLines = doc.allLines || doc.lines;
+  const hidden = new Set(doc.creditLines);
+  const lines = cfg.hideLyricCredits ? allLines.filter((_, i) => !hidden.has(i)) : allLines;
+  return {...doc, allLines, lines};
+}
+function toggleCredits(checked) {
+  const change = configure({hideLyricCredits:checked});
+  if (lyrics.creditLines?.length) {
+    Object.assign(lyrics, displayLyrics(lyrics));
+    if (view === 'immersive') writeLines();
+    else scheduleLyricPrep();
+  }
+  return change;
+}
+function prepareLyricRows({lines: rows, synced, forceWords}) {
   if (!rows?.length) return {timings: [], mode: '', hasTranslations: false, html: ''};
-  const {translations, estimateWords} = cfg;
+  const {translations} = cfg;
+  const audioWordTiming = !!(cfg.audioWordTiming || forceWords);
   const saved = preparedScores.get(rows);
   if (saved && saved.synced === synced && saved.translations === translations &&
-      saved.estimateWords === estimateWords) return saved;
+      saved.audioWordTiming === audioWordTiming) return saved;
 
-  const realWords = rows.some(row => row.words?.length);
-  const estimate = !realWords && estimateWords && synced && rows.length <= 1500;
-  const timings = rows.map(line => estimate ? estimateLine(line) : line.words || []);
-  const mode = !synced ? '纯文本，可手动滚动阅读' : realWords ? '逐字同步' :
-    estimate && timings.some(row => row.length) ? '模拟逐字' : '逐行同步';
+  // A file can mix native word cues, audio-aligned lines and lines for
+  // which the audio offers no reliable timing. Keep the latter whole.
+  let audioAligned = false;
+  const timings = rows.map(row => {
+    if (row.words?.length) return row.words;
+    if (!synced || !audioWordTiming || !row.estimatedWords?.length) return [];
+    audioAligned = true;
+    return row.estimatedWords;
+  });
+  const mode = !synced ? '纯文本，可手动滚动阅读' : audioAligned ? '音频逐字对齐' :
+    timings.some(row => row.length) ? '逐字同步' : '逐行同步';
   const hasTranslations = rows.some(row => row.translations?.length);
   const html = rows.map((line, i) => {
     const label = esc(line.text);
@@ -185,9 +181,46 @@ function prepareLyricRows({lines: rows, synced}) {
     return '<button type="button" data-act="line.' + i + '" aria-label="' + label +
       '"><span class="original">' + text + '</span>' + translation + '</button>';
   }).join('');
-  const result = {synced, translations, estimateWords, timings, mode, hasTranslations, html};
+  const result = {synced, translations, audioWordTiming, timings, mode, hasTranslations, html};
   preparedScores.set(rows, result);
   return result;
+}
+function syncLyricActivity() {
+  const el = $('#verses');
+  if (!el || el.inert || listening.dataset.track !== String(track?.id)) return;
+  const compact = !!lyrics.lines?.length;
+  const reading = lyrics.status === 'reading' || lyricSearchState().status === 'loading';
+  const pending = !compact && !lyrics.status && cfg.onlineLyrics && lyrics.canSearch;
+  // In-progress messages use an ellipsis. A short outcome notice stays still.
+  const busy = lyrics.activity ? lyrics.activity.endsWith('…')
+    : !!(reading || lyrics.analysisKey || (pending && state.playing));
+  let message = lyrics.activity;
+  if (!message && reading) message = onlineHints[lyricSearchState().status];
+  if (!message && lyrics.analysisKey) message = lyrics.synced ? '正在匹配逐字时间…' : '正在对齐歌词…';
+  if (!message && !compact) message = pending
+    ? (state.playing ? '正在准备查找歌词…' : '播放后自动查找歌词')
+    : onlineHints[lyrics.status] || '未找到本地歌词';
+
+  // The scroller is indexed by cue number. Keep even temporary status text
+  // outside it so that a refresh never displaces a line or steals a click.
+  let hint = $('#lyricActivity');
+  if (!message) {
+    if (hint) hint.hidden = true;
+    return;
+  }
+  if (!hint) {
+    el.insertAdjacentHTML('afterend', '<div id="lyricActivity" role="status" aria-atomic="true">' +
+      '<span aria-hidden="true"><i></i><i></i><i></i><i></i></span><span></span>' +
+      '<button type="button" data-act="changeLyricVersion" hidden>换版本</button></div>');
+    hint = $('#lyricActivity');
+  }
+  hint.classList.toggle('compact', compact);
+  hint.classList.toggle('busy', busy);
+  hint.hidden = false;
+  const text = hint.children[1];
+  if (text.textContent !== message) text.textContent = message;
+  hint.lastElementChild.hidden = !lyrics.offerVersions;
+  hint.classList.toggle('matched', !!lyrics.offerVersions);
 }
 function writeLines(changingTrack = false) {
   const el = $('#verses');
@@ -203,22 +236,21 @@ function writeLines(changingTrack = false) {
   toggle.hidden = !prepared.hasTranslations;
   toggle.classList.toggle('engaged', !!cfg.translations);
   toggle.setAttribute('aria-pressed', String(!!cfg.translations));
+  syncLyricActivity();
   // A fresh scroller already starts at zero. Writing to it now would force
   // layout once with an empty column and again with the finished score.
   if (el.childElementCount) el.scrollTop = 0;
   if (!rowTimings.length) {
-    // Keep the column clear across disk reads, the automatic search delay
-    // and network requests. Detailed status belongs in the settings panel.
-    if (lyrics.status === 'reading' || lyrics.status === 'loading' ||
+    // Never flash the empty-state buttons between a disk read and a lookup.
+    if (lyrics.activity || lyrics.status === 'reading' || lyrics.status === 'loading' ||
         (cfg.onlineLyrics && lyrics.canSearch && !lyrics.status)) {
       el.className = 'waitingLyrics';
       el.replaceChildren();
       return;
     }
     el.className = 'emptyLyrics';
-    const matches = lyrics.status === 'choices';
     el.innerHTML = '<div class="blankLrc inline">' +
-      (lyrics.canSearch ? label('searchLyrics', 'search', matches ? '选择版本' : '搜索歌词', '') : '') +
+      (lyrics.canSearch ? label('searchLyrics', 'search', '搜索歌词', '') : '') +
       label('loadLrc', 'file-plus-2', '关联歌词', '') + '</div>';
     return;
   }
@@ -316,7 +348,7 @@ function scrollLine(force = false) {
 }
 // Only expand word spans near the playing line. Prepare neighbouring cues
 // before they enter the reading area, and keep the DOM bounded after seeks.
-function mountWordWindow(rows, index) {
+function mountWordWindow(rows, index, added = false) {
   const radius = 8;
   if (lineIndex >= 0) {
     for (let i = Math.max(0, lineIndex - radius); i <= Math.min(rowTimings.length - 1, lineIndex + radius); i++) {
@@ -326,10 +358,45 @@ function mountWordWindow(rows, index) {
     }
   }
   for (let i = Math.max(0, index - radius); i <= Math.min(rowTimings.length - 1, index + radius); i++) {
-    if (!rowTimings[i].length || (lineIndex >= 0 && Math.abs(i - lineIndex) <= radius)) continue;
+    if (!rowTimings[i].length) {
+      const text = rows[i].firstElementChild;
+      if (added && text.childElementCount) text.replaceChildren(text.textContent);
+      continue;
+    }
+    if (lineIndex >= 0 && Math.abs(i - lineIndex) <= radius && !(added && lyrics.lines[i].estimatedWords))
+      continue;
     rows[i].firstElementChild.innerHTML = rowTimings[i]
-      .map(word => '<span class="word">' + esc(word.text) + '</span>').join('');
+      .map(word => '<span class="wordSlot"><span class="word">' + esc(word.text) + '</span></span>').join('');
   }
+}
+// Word analysis can finish while the user is scrolling, calibrating or seeking.
+// Keep the rows, scroll position and any in-flight animations on the same score.
+function applyWordOverlay(next) {
+  if (!lyrics.synced || !next.synced || next.analysisKey || renderedLyrics !== lyrics ||
+      lyrics.versionId !== next.versionId || lyrics.source !== next.source ||
+      lyrics.timingKey !== next.timingKey || lyrics.forceWords !== next.forceWords ||
+      lyrics.lines.length !== next.lines.length) return false;
+  const el = $('#verses');
+  if (!el || el.inert || lineIndex < 0 || el.children.length !== next.lines.length) return false;
+  const unchanged = next.lines.every((row, i) => {
+    const old = lyrics.lines[i];
+    return row.start === old.start && row.end === old.end && row.text === old.text &&
+      JSON.stringify(row.translations) === JSON.stringify(old.translations) &&
+      JSON.stringify(row.words) === JSON.stringify(old.words);
+  });
+  if (!unchanged) return false;
+  lyrics.lines = next.lines;
+  lyrics.allLines = next.allLines;
+  const prepared = prepareLyricRows(lyrics);
+  rowTimings = prepared.timings;
+  el.setAttribute('aria-description', prepared.mode);
+  mountWordWindow(el.children, lineIndex, true);
+  activeWords = wordCells(el.children[lineIndex], lineIndex);
+  syncLines(currentTime());
+  return true;
+}
+function wordCells(line, index) {
+  return $$('.word', line).map((span, k) => ({span, word:rowTimings[index][k], last:-1}));
 }
 function syncLines(position) {
   if (!lyrics?.synced || !lyrics.lines?.length || !rowTimings.length) return;
@@ -360,7 +427,7 @@ function syncLines(position) {
     const line = el.children[i];
     line.classList.add('at');
     line.setAttribute('aria-current', 'true');
-    activeWords = $$('.word', line).map((span, k) => ({span, word:rowTimings[i][k], last:-1}));
+    activeWords = wordCells(line, i);
     scrollLine(first || listening.inert);
   }
   // Fill follows the audio clock, including reverse seeks and pauses. Only
@@ -375,7 +442,8 @@ function syncLines(position) {
     cell.moving = moving;
     const heat = !moving ? 0 :
       Math.sin(Math.PI * p) ** 0.8 * clamp(length * 1.35, 0.2, 1);
-    span.style.setProperty('--word', (100 * p).toFixed(2) + '%');
+    // Share the clock, but keep the underline on the stationary slot.
+    span.parentElement.style.setProperty('--word', (100 * p).toFixed(2) + '%');
     span.style.setProperty('--heat', heat.toFixed(3));
     span.classList.toggle('lit', p > 0 && p < 1);
     span.classList.toggle('done', p >= 1);

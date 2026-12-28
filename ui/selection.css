@@ -16,12 +16,15 @@
 }
 #drawer .dialogHead { gap: 5px; padding-inline: 18px 10px; }
 #drawer h2 { margin-inline: 7px; }
+.queueActions:empty { display: none; }
 .queueActions {
+  /* Keep the first row under the pointer when a drag starts. */
+  order: 1;
   min-height: 38px;
   padding: 0 15px;
   color: var(--sub);
   background: var(--paper);
-  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border);
   font-size: 12px;
 }
 .queueActions .action, .queueActions .ib { height: 27px; font-size: 12px; padding-inline: 8px; }

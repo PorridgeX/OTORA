@@ -13,6 +13,56 @@ from resonance.lyrics import load_lyrics, parse_lyrics
 
 
 class ParseTests(unittest.TestCase):
+    def test_inline_translations_preserve_word_cues_and_explicit_translations(self):
+        doc = parse_lyrics(
+            "[00:01]朝の駅で きみを待つ 早上在车站 等你\n"
+            "[00:05]風の中で\t在风中\n"
+            "[00:08]地図を開く　打开地图\n"
+            "[00:10]<00:10>帰る <00:11>回家\n"
+            "[00:13]ただいま 我回来了\n[00:13]另一种译文\n"
+            "[00:16]駅の名前は 東京です"
+        )
+        a, b, c, timed, explicit, last = doc["lines"]
+        self.assertEqual(("朝の駅で きみを待つ", ["早上在车站 等你"]), (a["text"], a["translations"]))
+        self.assertEqual((1, 5, []), (a["start"], a["end"], a["words"]))
+        self.assertEqual(["在风中"], b["translations"])
+        self.assertEqual(["打开地图"], c["translations"])
+        self.assertEqual(("帰る 回家", []), (timed["text"], timed["translations"]))
+        self.assertEqual(["帰る ", "回家"], [w["text"] for w in timed["words"]])
+        self.assertEqual(("ただいま 我回来了", ["另一种译文"]), (explicit["text"], explicit["translations"]))
+        self.assertEqual("駅の名前は 東京です", last["text"])
+
+    def test_inline_english_and_chinese_requires_a_consistent_pattern(self):
+        lines = [
+            "Here is a map 这是一张地图",
+            "I’m at the station 我在车站",
+            "Find the exit 寻找出口",
+            "I see you 我看到你了",
+            "Hey 记得带上车票",
+        ]
+        plain = parse_lyrics("\n".join(lines))
+        self.assertEqual(lines, [r["text"] for r in plain["lines"]])
+        rows = parse_lyrics("\n".join(f"[00:0{i}]{s}" for i, s in enumerate(lines)))["lines"]
+        self.assertEqual(
+            ["Here is a map", "I’m at the station", "Find the exit", "I see you", lines[-1]],
+            [r["text"] for r in rows],
+        )
+        self.assertEqual(["寻找出口"], rows[2]["translations"])
+        self.assertEqual([], rows[-1]["translations"])
+
+    def test_single_language_code_switching_and_repeated_phrases_remain_intact(self):
+        for lines in (
+            ["目指す 目的地", "ここは 在来線", "この町は 大和国", "どこへ 行くの"],
+            ["Hey 这是哪里", "我在这里 Waiting for you", "Hello 你还好吗", "街角的 cafe 开门了"],
+            ["Take a walk 你和我 together", "Have a look 这张图 please", "Find the shop 哪里有 coffee"],
+            ["今日も 待っている 还在等你"] * 5,
+            ["街を歩く 走在街上", "海が見える 看见大海", "次の駅", "帰り道"],
+        ):
+            with self.subTest(lines=lines):
+                doc = parse_lyrics("\n".join(f"[00:0{i}]{s}" for i, s in enumerate(lines)))
+                self.assertEqual(lines, [r["text"] for r in doc["lines"]])
+                self.assertFalse(any(r["translations"] for r in doc["lines"]))
+
     def test_unsynced_text_and_metadata(self):
         doc = parse_lyrics("\ufeff[ti:段落]\r\n\r\n甲\r\n乙\n[Verse 2]\n桥", 12.0)
         self.assertFalse(doc["synced"])
@@ -140,6 +190,16 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(["Market", "市場"], doc["lines"][0]["translations"])
         self.assertEqual([], doc["lines"][1]["translations"])
         self.assertEqual(7, doc["lines"][1]["end"])
+
+    def test_explicit_language_companion_takes_precedence_over_inline_inference(self):
+        lines = ["朝だよ 这是清晨", "いつ帰る 你何时回来", "どこに行く 你要去哪"]
+        self.audio.with_suffix(".lrc").write_text(
+            "\n".join(f"[00:0{i}]{s}" for i, s in enumerate(lines)), encoding="utf-8"
+        )
+        self.audio.with_suffix(".zh.txt").write_text("甲\n乙\n丙", encoding="utf-8")
+        rows = load_lyrics(str(self.audio))["lines"]
+        self.assertEqual(lines, [r["text"] for r in rows])
+        self.assertEqual([["甲"], ["乙"], ["丙"]], [r["translations"] for r in rows])
 
     def test_legacy_language_companions(self):
         self.audio.with_suffix(".lrc").write_text("[00:00]集市", encoding="utf-16-le")

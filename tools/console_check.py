@@ -4,7 +4,6 @@ import tempfile
 
 from lyrics_check import BRIDGE, ROOT, fixture, sync_playwright
 
-
 OUTPUTS = """() => {
   const api = window.pywebview.api, invoke = api.invoke;
   window.testDevices = [
@@ -18,9 +17,13 @@ OUTPUTS = """() => {
   window.sourceHz = 96000;
   window.transportCalls = [];
   window.edits = [];
+  window.deviceRequests = 0;
   api.invoke = async (op, params) => {
     if (op === 'control' || op === 'start') transportCalls.push(params);
-    if (op === 'devices') return {data:{devices:structuredClone(testDevices)}};
+    if (op === 'devices') {
+      deviceRequests++;
+      return {data:{devices:structuredClone(testDevices)}};
+    }
     if (op === 'config') {
       edits.push(structuredClone(params));
       Object.assign(settings, structuredClone(params));
@@ -30,10 +33,11 @@ OUTPUTS = """() => {
     if (op === 'init') Object.assign(data.settings, structuredClone(settings));
     if (op === 'init' || op === 'status') {
       const s = op === 'init' ? data.state : data;
-      const dev = testDevices.find(d => d.id === settings.device) || testDevices[0];
+      const dev = testDevices.find(d => d.id === settings.device) ||
+        testDevices.find(d => d.default) || testDevices[0];
       const playing = !!(outputPlaying && !outputError && dev);
       s.track.sampleRate = sourceHz;
-      Object.assign(s, {playing, error:outputError, volume:settings.volume,
+      Object.assign(s, {playing, outputWaiting:outputPlaying && !dev, error:outputError, volume:settings.volume,
         outputChannels:playing ? 2 : 0, sourceRate:sourceHz, sampleRate:playing ? dev.sampleRate : 0,
         device:playing ? dev.name : '', outputFormat:playing ? 'float32' : '',
         effectiveGain:settings.preamp});
@@ -43,9 +47,51 @@ OUTPUTS = """() => {
 }"""
 
 
+def check_hotplug(page, modal, device):
+    """Simulate endpoint changes while the console and live EQ stay open."""
+    dac = {"id": '{0.0.0.00000000}.{dac-"&"}', "name": 'USB DAC <2> & "3"', "sampleRate": 96000}
+    page.evaluate("""d => {
+        window.outputPlaying = true;
+        window.baselineEdits = edits.length;
+        window.dac = d;
+        window.oldOptions = [...document.querySelector('[name=device]').options];
+        window.eqKnob = document.querySelector('[data-band="2"]');
+        eqKnob.focus();
+        testDevices.push(d);
+    }""", dac)
+    page.wait_for_function("document.querySelector('[name=device]').options.length === 4")
+    assert page.evaluate("""() => oldOptions.every(o => o.isConnected)
+      && document.activeElement === eqKnob && edits.length === baselineEdits""")
+    assert device.locator("option").last.inner_text() == dac["name"]
+    page.evaluate("() => {testDevices[0].default = false; testDevices[1].default = true;}")
+    page.wait_for_function("""() => $('#mixRate').textContent.includes('44.1 kHz')
+      && oldOptions[0].text.includes('Bluetooth')""")
+    assert device.input_value() == "-1"
+    assert page.evaluate("edits.length === baselineEdits && document.activeElement === eqKnob")
+    device.select_option(dac["id"])
+    page.wait_for_function("cfg.device === dac.id && state.device === dac.name")
+    assert page.evaluate("edits.at(-1).device === dac.id")
+    page.evaluate("testDevices.pop()")
+    page.wait_for_function("""() => $('[name=device]').selectedOptions[0].text.includes('暂用')
+      && $('#mixRate').textContent.includes('44.1 kHz')""")
+    assert device.input_value() == dac["id"]
+    page.evaluate("() => {window.originalDevices = testDevices; window.testDevices = [];}")
+    page.wait_for_function("""() => $('[name=device]').options.length === 2
+      && $('#mixRate').textContent.includes('自动重试')""")
+    assert modal.locator("#deviceError").is_hidden()
+    page.evaluate("() => {window.testDevices = [...originalDevices, dac];}")
+    page.wait_for_function("""() => $('[name=device]').selectedOptions[0].text === dac.name
+      && !state.outputWaiting && state.device === dac.name && state.sampleRate === 96000""")
+    assert page.evaluate("edits.length === baselineEdits + 1 && outputSettings.device === dac.id")
+    device.select_option("-1")
+    page.wait_for_function("cfg.device === -1 && state.sampleRate === 44100")
+    page.evaluate("window.outputPlaying = false")
+    print("Live output list, default changes, string endpoint IDs, fallback and reconnect passed")
+
+
 def verify(page):
     page.goto((ROOT / "ui/index.html").as_uri())
-    page.evaluate(BRIDGE, dict(lyrics=fixture(), initial=33, duration=288))
+    page.evaluate(BRIDGE, {"lyrics": fixture(), "initial": 33, "duration": 288})
     page.evaluate(OUTPUTS)
     page.evaluate("boot()")
     page.wait_for_function("window.otoraReady && lyrics.synced")
@@ -96,7 +142,8 @@ def verify(page):
     assert modal.locator("#deviceError").is_hidden()
     device.select_option("-1")
     page.wait_for_function("cfg.device === -1 && $('#mixRate').innerText.includes('48 kHz')")
-    page.set_viewport_size(dict(width=480, height=420))
+    check_hotplug(page, modal, device)
+    page.set_viewport_size({"width": 480, "height": 420})
     page.evaluate("() => {cfg.theme='light'; cfg.motion=false; syncTheme();}")
     preset.select_option("人声清晰")
     assert page.evaluate("""() => {
@@ -108,6 +155,10 @@ def verify(page):
     page.evaluate("window.testDevices = []")
     page.locator("#tools [data-act=eq]").click()
     assert modal.locator("#mixRate").inner_text() == "设备不可用"
+    modal.locator("[data-act=cancel]").click()
+    requests = page.evaluate("deviceRequests")
+    page.wait_for_timeout(1150)
+    assert requests == page.evaluate("deviceRequests")
     assert page.evaluate("!transportCalls.length && outputSettings.volume === .37")
     assert page.evaluate("""edits.every(change => Object.keys(change).every(key =>
       ['device','eq','preamp','replaygain','presets'].includes(key)))""")

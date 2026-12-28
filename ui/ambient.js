@@ -16,7 +16,7 @@
   precision highp int;
   in vec2 uv;
   out vec4 pixel;
-  uniform vec3 paint[4];
+  uniform vec3 paint[5];
   uniform vec4 energy;
   uniform float clock, aspect;
   uniform sampler2D drift;
@@ -45,36 +45,35 @@
     float low = energy.x, mid = energy.y, air = energy.z, beat = energy.w;
     float swell = .32*low + .68*beat;
     vec2 q = lens - vec2(.26, .48);
-    q *= 1. - .38*swell*exp2(-dot(q,q)*2.);
-    q += vec2(.26,.48) + (.052+.095*mid)*depth + (.025+.052*air)*middle;
-    float bloom = diffuse(q,vec2(.13,.225)+vec2(.10,.14)*a,
-                          vec2(3.6,3.4)/(1.+.68*swell),.23);
-    float sky = diffuse(q,vec2(.625,.105)+vec2(.235,.195)*b,
-                        vec2(2.45,3.18)/(1.+.26*mid),-.56);
-    float tide = diffuse(q,vec2(.38,.94-.08*beat)-vec2(.28,.164)*b,
-                         vec2(3.06,3.02)/(1.+.56*swell),-.4);
-    float edge = diffuse(q,vec2(.99,.59)-vec2(.12,.35)*a,
-                         vec2(4.1,2.64)/(1.+.37*air),.18);
+    q *= 1. - .20*swell*exp2(-dot(q,q)*2.);
+    q += vec2(.26,.48) + (.032+.074*mid)*depth + (.018+.036*air)*middle;
+    float bloom = diffuse(q,vec2(.14,.25)+vec2(.11,.15)*a,
+                          vec2(4.6,4.2)/(1.+.44*swell),.23);
+    float sky = diffuse(q,vec2(.63,.15)+vec2(.21,.14)*b,
+                        vec2(3.28,4.15)/(1.+.23*mid),-.56);
+    float tide = diffuse(q,vec2(.34,.91-.08*beat)-vec2(.23,.145)*b,
+                         vec2(4.2,3.9)/(1.+.32*swell),-.4);
+    float edge = diffuse(q,vec2(.92,.62)-vec2(.11,.25)*a,
+                         vec2(4.6,3.6)/(1.+.29*air),.18);
     vec4 weights = vec4(bloom,sky,tide,edge);
-    weights *= weights;
+    // Leave soft tails on each light. Normalise the colour separately
+    // from its intensity so a gap between lights never fades to black.
+    weights *= .25 + .75*weights;
     float density = dot(weights, vec4(1.));
-    // Keep a little of the underlying cover between moving pools of light.
     vec3 base = mix(mix(paint[0], paint[1], uv.x), mix(paint[2], paint[3], uv.x), uv.y);
     vec3 hue = (weights.x*paint[0] + weights.y*paint[1] +
-                weights.z*paint[2] + weights.w*paint[3] + .18*base) / (density+.32);
-    float glow = dot(weights, vec4(.34+.66*swell, .34+.38*mid, .32+.64*beat, .28+.46*air));
-    vec3 dye = vec3(.039,.043,.051) + .15*base + hue*(.35+glow);
-    dye += (.045+.09*swell)*max(0.,middle.x+depth.y)*mix(paint[1],paint[2],uv.y);
-    // A soft contrast floor stays behind the caption and active lyrics,
-    // while light can travel along the top, lower edge and right margin.
-    float lyrics = smoothstep(.31,.51,uv.x) * smoothstep(.04,.32,uv.y)
-                 * (1.-smoothstep(.69,.98,uv.y));
-    float caption = smoothstep(.55,.78,uv.y)*(1.-smoothstep(.36,.57,uv.x));
-    float text = max(lyrics, caption);
-    dye *= (.95+.09*depth.x+.05*middle.y)*(1.-.24*text);
-    float limit = mix(.57,.27,text);
-    float luma = dot(dye,vec3(.24,.64,.12))/limit;
-    return dye * inversesqrt(sqrt(1.+luma*luma*luma*luma));
+                weights.z*paint[2] + weights.w*paint[3] + .11*base) / (density+.11);
+    // Carry a smaller colour detail from the artwork through the gaps.
+    float accent = diffuse(q,vec2(.52,.54)+vec2(.17,.21)*vec2(a.y,b.y),
+                           vec2(5.3,3.7)/(1.+.19*mid),-.46);
+    hue = mix(hue, paint[4], accent*.79);
+    float glow = dot(weights, vec4(.39+.52*swell, .36+.46*mid, .34+.42*beat, .31+.39*air));
+    vec3 dye = vec3(.03,.036,.046) + .045*base + hue*(.285+glow/(.85+.45*density)+accent*(.13+.14*air));
+    dye *= 1.+.108*depth.x+.068*middle.y+.045*middle.x+.058*depth.y;
+    // A single soft highlight roll-off keeps white text readable anywhere.
+    // Layout-shaped masks would leave a seam where caption and lyrics meet.
+    float power = dot(dye*dye,vec3(.23,.64,.13))/(.40*.40);
+    return dye * inversesqrt(sqrt(1.+power*power));
   }
   void main() {
     float t = clock;
@@ -120,6 +119,7 @@
     .11, .12, .13,
     .13, .14, .14,
     .16, .17, .18,
+    .17, .17, .19,
   ];
   // Match the four moving lights to broad regions of the square cover sample.
   // A local colour can light its own corner without recolouring the whole room.
@@ -139,7 +139,7 @@
       pixels.push({r, g, b, weight, x, y});
     }
     if (!pixels.length) return graphite;
-    return lights.flatMap(([x, y]) => {
+    const corners = lights.flatMap(([x, y]) => {
       const weights = pixels.map(p => p.weight * Math.exp(-16 * ((p.x - x) ** 2 + (p.y - y) ** 2)));
       // Refine the local average toward the most common shades. Outliers
       // (small logos, glare) fade out without quantising the result to a hue.
@@ -163,9 +163,46 @@
       // differences in saturation. A neutral sample stays neutral.
       const high = Math.max(r, g, b);
       const lift = 1 / Math.sqrt(Math.max(.05, high));
-      const gain = Math.min(1.62, high / Math.max(.001, high - Math.min(r, g, b)));
+      const gain = Math.min(1.85, high / Math.max(.001, high - Math.min(r, g, b)));
       return [r, g, b].map(v => saturate((high - (high - v) * gain) * lift));
     });
+    // The artwork sampler already rejects stray pixels and merges nearby
+    // hues. Retain its most distinct secondary hue even on a small subject.
+    const picks = window.OtoraPalette?.swatches(data) ?? [];
+    const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+    let accent = [0, 1, 2].map(i => (corners[i] + corners[i + 3] + corners[i + 6] + corners[i + 9]) / 4);
+    if (picks.length > 1) {
+      const main = rgb(picks[0]);
+      let best = 0;
+      for (const hex of picks.slice(1)) {
+        const color = rgb(hex);
+        const distance = color.reduce((sum, v, i) => sum + (v - main[i]) ** 2, 0);
+        if (distance <= best) continue;
+        best = distance;
+        const high = Math.max(...color);
+        accent = color.map(v => saturate(high - (high - v) * 2.2));
+      }
+    }
+    return corners.concat(accent);
+  }
+
+  // Change saturation and the separation between the five hues without
+  // changing their light levels or the animation's phase. Work on the
+  // swatches, not every pixel, and never feed the adjustment into a fade.
+  function enrich(colors, amount, out) {
+    if (amount === 1) return colors;
+    const mean = c => (colors[c] + colors[c+3] + colors[c+6] + colors[c+9]) * .25;
+    const r = mean(0), g = mean(1), b = mean(2);
+    const base = .23*r + .64*g + .13*b;
+    const tint = .45 * (1 - amount);
+    for (let i = 0; i < colors.length; i += 3) {
+      const gray = .23*colors[i] + .64*colors[i+1] + .13*colors[i+2];
+      const mix = gray * (1 - amount);
+      out[i] = saturate(mix + colors[i]*amount + (r - base)*tint);
+      out[i+1] = saturate(mix + colors[i+1]*amount + (g - base)*tint);
+      out[i+2] = saturate(mix + colors[i+2]*amount + (b - base)*tint);
+    }
+    return out;
   }
 
   class AmbientLight {
@@ -180,6 +217,7 @@
       });
       this.gl = gl;
       this.canvas = canvas;
+      this.adjusted = new Float32Array(graphite.length);
       this.energy = new Float32Array(4);
       this.envelope = new Float32Array(4);
       this.bass = 0;
@@ -298,7 +336,7 @@
       this.phase += dt * (.14 * strength + .23 * levels[0] + .13 * levels[1] + .48 * levels[3]);
     }
 
-    render(time, spectrum, peak, pixels, opening = false, strength = 1) {
+    render(time, spectrum, peak, pixels, opening = false, strength = 1, richness = 1) {
       if (!this.canvas || this.lost) return true;
       const { gl, canvas, uniform: u } = this;
       const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -315,7 +353,7 @@
       // Reopening after a track change elsewhere must not blend the last
       // visited song back into the current artwork.
       const blend = dt && !opening ? 1 - Math.exp(-dt * 3.5) : 1;
-      for (let i = 0; i < 12; ++i) {
+      for (let i = 0; i < this.target.length; ++i) {
         const delta = this.target[i] - this.colors[i];
         this.colors[i] += delta * blend;
         if (Math.abs(delta) > .003) settled = false;
@@ -325,11 +363,12 @@
         this.envelope.fill(0);
         this.bass = this.loudness = 0;
       } else this.advance(dt, spectrum, peak, strength);
-      if (!gl) this.paintFallback(width, height);
+      const colors = enrich(this.colors, richness, this.adjusted);
+      if (!gl) this.paintFallback(width, height, colors);
       else {
         gl.viewport(0, 0, width, height);
         gl.bindTexture(gl.TEXTURE_2D, this.noise);
-        gl.uniform3fv(u['paint[0]'], this.colors);
+        gl.uniform3fv(u['paint[0]'], colors);
         gl.uniform4fv(u.energy, this.energy);
         gl.uniform1f(u.aspect, w / h);
         gl.uniform1f(u.clock, this.phase);
@@ -340,17 +379,31 @@
     }
 
     // Keep the same palette and musical timing on devices without WebGL 2.
-    paintFallback(w, h) {
-      const ctx = this.ctx, t = this.phase, colors = this.colors;
+    paintFallback(w, h, colors) {
+      const ctx = this.ctx, t = this.phase;
       const [low, mid, air, beat] = this.energy;
       ctx.setTransform(w, 0, 0, h, 0, 0);
-      ctx.fillStyle = '#12151a';
+      // Use the same highlight curve on the gradient stops as in WebGL.
+      // Interpolating these bounded colours keeps overlapping lights legible.
+      const tint = (index, gain) => {
+        const i = index * 3;
+        const r = .03 + gain * colors[i], g = .036 + gain * colors[i + 1], b = .046 + gain * colors[i + 2];
+        const power = (.23 * r*r + .64 * g*g + .13 * b*b) / (.40 * .40);
+        const scale = 255 / Math.sqrt(Math.sqrt(1 + power * power));
+        return `${r * scale},${g * scale},${b * scale}`;
+      };
+      const base = ctx.createLinearGradient(0, 0, 1, 1);
+      base.addColorStop(0, `rgb(${tint(0, .31)})`);
+      base.addColorStop(1, `rgb(${tint(3, .31)})`);
+      ctx.fillStyle = base;
       ctx.fillRect(0, 0, 1, 1);
       const glow = (index, x, y, strength) => {
-        const gradient = ctx.createRadialGradient(x,y,0,x,y,.49+.42*strength);
-        const rgb = colors.slice(index * 3, index * 3 + 3).map(v => Math.round(v * 220)).join(',');
-        gradient.addColorStop(0, 'rgba(' + rgb + ',' + Math.min(1, .47 + strength*.48) + ')');
-        gradient.addColorStop(1, 'rgba(' + rgb + ',0)');
+        const gradient = ctx.createRadialGradient(x,y,0,x,y,(index === 4 ? .38 : .57)+.19*strength);
+        const rgb = tint(index, .58 + strength * .34);
+        gradient.addColorStop(0, `rgba(${rgb},.83)`);
+        gradient.addColorStop(.25, `rgba(${rgb},.70)`);
+        gradient.addColorStop(.75, `rgba(${rgb},.13)`);
+        gradient.addColorStop(1, `rgba(${rgb},0)`);
         ctx.fillStyle = gradient;
         ctx.fillRect(0,0,1,1);
       };
@@ -358,11 +411,7 @@
       glow(1, .61+.25*Math.cos(.56*t), .08+.14*Math.sin(.89*t), mid);
       glow(2, .27-.22*Math.cos(.56*t), .94-.16*Math.sin(.89*t)-.08*beat, .45*low+.55*beat);
       glow(3, .99-.12*Math.sin(t), .62-.31*Math.cos(.73*t), air);
-      const shade = ctx.createLinearGradient(0,0,.37,.6);
-      shade.addColorStop(0,'#080a1000');
-      shade.addColorStop(1,'#080a1085');
-      ctx.fillStyle = shade;
-      ctx.fillRect(0,0,1,1);
+      glow(4, .52+.17*Math.cos(t*.73), .54+.21*Math.sin(t*.89-.9), .5*mid);
     }
 
     dispose() {

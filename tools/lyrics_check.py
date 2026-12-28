@@ -55,6 +55,8 @@ def fixture():
         "offset": OFFSET,
         "source": "test.ttml",
         "synced": True,
+        "sourceSynced": True,
+        "timingKey": "test-synced",
     }
 
 
@@ -78,7 +80,8 @@ BRIDGE = """data => {
     return status();
   };
   const test = window.lyricTest = {
-    seeks:[], notes:[],
+    seeks:[], notes:[], lyricReads:0,
+    setScore(score) { data.lyrics = structuredClone(score); },
     set(seconds, live=false) { applyStatus(jump(seconds,live)); },
     inspect() {
       const el = document.querySelector('#verses');
@@ -114,6 +117,7 @@ BRIDGE = """data => {
         return {data:{fullscreen, maximized:false}};
       case 'config': return {data:Object.assign(settings,p)};
       case 'lyrics':
+        test.lyricReads++;
         if (p.select) test.selected = p.id;
         return {data:structuredClone(data.lyrics)};
       case 'note':
@@ -183,6 +187,21 @@ def expect_words(page, index, delta):
         raise AssertionError(
             f"Line {index} expected {expected}, got {page.evaluate('lyricTest.inspect()')}"
         ) from exc
+
+
+def verify_word_underline(page, style):
+    # The glyph rises, but the adjacent segments must share a stationary baseline.
+    assert page.evaluate("""style => {
+      const lit = $('#verses .at .word.lit');
+      const current = lit.parentElement, previous = current.previousElementSibling;
+      const line = el => getComputedStyle(el, '::after');
+      if (style === 'ambient') return line(current).content === 'none';
+      const a = previous.getBoundingClientRect(), b = current.getBoundingClientRect();
+      return line(current).content !== 'none' && line(current).opacity === line(previous).opacity &&
+        lit.getBoundingClientRect().top < b.top && Math.abs(a.bottom - b.bottom) < .1 &&
+        Math.abs(a.right - b.left) < .1 && [current, previous].every(el =>
+          getComputedStyle(el).transform === 'none' && getComputedStyle(el).filter === 'none');
+    }""", style)
 
 
 def hover_tools(page, fraction=.5):
@@ -260,14 +279,22 @@ def verify_reading_position(page):
 def verify_appearance(page, style, row):
     click_tool(page, "lyricOptions")
     lyrics_tab = page.locator('[data-pref-tab="lyrics"]')
-    visual_tab = page.locator('[data-pref-tab="visual"]')
+    visual_tab = page.get_by_role("tab", name="外观设置", exact=True)
     assert lyrics_tab.get_attribute("aria-selected") == "true"
     weight = page.locator("#lyricWeight")
     blur = page.locator("#lyricBlur")
     glow = page.locator("#lyricGlow")
     pulse = page.locator("#ambientPulse")
-    assert pulse.is_hidden()
+    ink = page.locator("#pref-visual [name=lyricInk]")
+    assert pulse.is_hidden() and ink.is_hidden()
     visual_tab.click()
+    assert glow.is_hidden() and page.locator("#pref-visual #lyricBrightness").is_visible()
+    original_ink = ink.input_value()
+    ink.select_option("black")
+    assert page.evaluate("listening.classList.contains('darkInk')")
+    ink.select_option("white")
+    assert not page.evaluate("listening.classList.contains('darkInk')")
+    ink.select_option(original_ink)
     assert pulse.evaluate("el => [el.min, el.max, el.step, el.value]") == ["0", "200", "5", "125"]
     pulse.press("End")
     assert page.locator('[for="ambientPulse"]').inner_text() == "200%"
@@ -370,7 +397,7 @@ def verify_calibration(page):
     anchored(page, 44)
     assert page.evaluate("lyricTest.notes.length===0 && lyricTest.seeks.length===2")
 
-    click_tool(page, "lyricOptions")
+    click_tool(page, "alignLyrics")
     page.locator('[data-act="pickCue"]').click()
     cue.wait_for(state="visible")
     drag_to_46()
@@ -390,9 +417,11 @@ def verify_calibration(page):
     assert page.evaluate("lyricTest.notes") == [{"id": 1, "offset": 1.357}]
     assert page.evaluate("currentTime()") == start - 1.357
     assert cue.is_hidden() and not calibrating.count()
-    click_tool(page, "lyricOptions")
+    click_tool(page, "alignLyrics")
     page.locator('[data-act="later"]').click()
     assert page.locator("#offset").inner_text() == "提前 1.457 秒"
+    assert page.evaluate("lyricTest.notes.length") == 2
+    assert page.evaluate("lyricTest.notes.at(-1)") == {"id": 1, "offset": 1.457}
     page.locator('[data-act="pickCue"]').click()
     click_tool(page, "lyricStyle.classic")
     assert calibrating.is_visible()
@@ -402,7 +431,7 @@ def verify_calibration(page):
     page.evaluate("fetchLyrics()")
     assert page.evaluate("lyrics.offset") == -.243
     anchored(page, 47)
-    click_tool(page, "lyricOptions")
+    click_tool(page, "alignLyrics")
     page.locator('[data-act="resetOffset"]').click()
     assert page.evaluate("lyricTest.notes.at(-1)") == {"id": 1, "offset": 0}
     page.locator('[data-act="pickCue"]').click()
@@ -415,7 +444,7 @@ def verify_calibration(page):
     resume_with_escape(page, 47)
     assert page.evaluate("lyricTest.notes.length===4 && lyricTest.seeks.length===2")
     # While audio is moving, measure at press and commit only on release.
-    click_tool(page, "lyricOptions")
+    click_tool(page, "alignLyrics")
     page.locator('[data-act="pickCue"]').click()
     page.evaluate("t=>lyricTest.set(t, true)", start)
     line.hover()
@@ -427,9 +456,10 @@ def verify_calibration(page):
     assert abs(page.evaluate("lyricTest.notes.at(-1).offset") - (start - moment)) < .1
     assert page.evaluate("state.playing && lyricTest.seeks.length===2")
     page.evaluate("lyricTest.set(133)")
-    click_tool(page, "lyricOptions")
+    click_tool(page, "alignLyrics")
     page.locator('[data-act="resetOffset"]').click()
-    page.locator('#modal [data-act="cancel"]').click()
+    assert page.evaluate("lyricTest.notes.at(-1)") == {"id": 1, "offset": 0}
+    page.keyboard.press("Escape")
     click_tool(page, "lyricStyle.ambient")
     print("Drag, wait, click-to-align in both directions, fine tuning, reload and reset passed", flush=True)
 
@@ -468,6 +498,7 @@ def verify(page):
         button = click_tool(page, f"lyricStyle.{style}")
         assert button.get_attribute("aria-pressed") == "true"
         assert not page.locator("#listenTools .eyebrow, #syncKind").count()
+        assert page.locator('#listenTools [data-act="alignLyrics"]').is_visible()
         assert page.evaluate("listening.classList.contains('ambientLyrics')") == (style == "ambient")
         top, bottom = page.locator("#bar, #deck").evaluate_all("""bars => bars.map(el => {
           const css = getComputedStyle(el), glass = getComputedStyle(el,'::before');
@@ -483,6 +514,7 @@ def verify(page):
         verify_sleeve_title(page)
         translated = anchored(page, 12)
         expect_words(page, 12, 0.75)
+        verify_word_underline(page, style)
         # A short untranslated line has an unambiguous anchor in both styles.
         page.evaluate("t=>lyricTest.set(t)", point(13, 0.75))
         row = anchored(page, 13)
@@ -707,25 +739,61 @@ def verify(page):
       }]};
       writeLines();
     }""")
-    assert page.locator("#verses").get_attribute("aria-description") == "模拟逐字"
-    assert page.locator("#verses .word").count() == 4
-    assert page.locator("#verses .word.done").count() == 2
-    assert page.locator("#verses .word.lit").count() == 1
+    assert page.locator("#verses").get_attribute("aria-description") == "逐行同步"
+    assert not page.locator("#verses .word").count()
+    # Uneven onsets with a pause. The UI must follow the supplied times,
+    # including intervals that differ from evenly distributed characters.
+    assert page.evaluate("""() => {
+      const estimatedWords = [
+        {text:'纸',start:0,end:.5}, {text:'桥',start:.8,end:1.6},
+        {text:'微',start:2,end:2.3}, {text:'光',start:2.3,end:4.8}
+      ];
+      const active = $('#verses .at');
+      startLyricCalibration();
+      const updated = applyWordOverlay({...lyrics,lines:[{...lyrics.lines[0],estimatedWords}]});
+      const intact = active === $('#verses .at') && !!$('#verses.calibrating');
+      releaseLyrics();
+      return updated && intact;
+    }""")
+    assert page.locator("#verses").get_attribute("aria-description") == "音频逐字对齐"
+    assert page.evaluate("lyricTest.inspect().progress") == [100, 50, 0, 0]
+    assert page.locator("#verses .word.lit").inner_text() == "桥"
     # A single short line must have enough trailing scroll room in either layout.
     for style in ("classic", "ambient"):
         click_tool(page, f"lyricStyle.{style}")
         anchored(page, 0)
-    click_tool(page, "lyricOptions")
-    estimate = page.locator('label:has([name="estimateWords"])')
+        verify_word_underline(page, style)
+    # Native cues win on a per-line basis. No estimate means a whole line,
+    # even when the adjacent lines both have usable word timings.
+    page.evaluate("""() => {
+      const row = lyrics.lines[0];
+      lyricTest.setScore({...lyrics,lines:[
+        row,
+        {...row,start:6,end:12,estimatedWords:[]},
+        {...row,start:12,end:18,words:[
+          {text:'纸桥',start:12,end:13},{text:'微光',start:13,end:16}
+        ]}
+      ]});
+      return fetchLyrics();
+    }""")
+    assert page.evaluate("rowTimings.map(row => row.length)") == [4, 0, 2]
+    click_tool(page, "alignLyrics")
+    estimate = page.locator('label:has([name="audioWordTiming"])')
+    reads = page.evaluate("lyricTest.lyricReads")
     estimate.click()
-    assert page.locator("#verses").get_attribute("aria-description") == "逐行同步"
-    assert page.locator("#verses .word").count() == 0
+    page.wait_for_function("rowTimings[0]?.length === 0")
+    assert page.locator("#verses").get_attribute("aria-description") == "逐字同步"
+    assert page.evaluate("rowTimings.map(row => row.length)") == [0, 0, 2]
+    assert not page.locator("#verses .at .word").count()
     estimate.click()
+    page.wait_for_function("rowTimings[0]?.length === 4")
     page.locator('#modal [data-act="cancel"]').click()
-    assert page.locator("#verses .word").count() == 4
+    assert page.evaluate("lyricTest.lyricReads") == reads + 2
+    assert page.evaluate("rowTimings.map(row => row.length)") == [4, 0, 2]
+    assert page.evaluate("lyricTest.inspect().progress") == [100, 50, 0, 0]
     assert page.evaluate("lyrics.lines[0].words.length") == 0
     print(
-        "Line-only timing simulation is optional and leaves source cues intact",
+        "Native words, optional audio timings and whole-line fallback passed",
         flush=True,
     )
 

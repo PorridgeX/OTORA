@@ -1,12 +1,19 @@
 'use strict';
 let abStart = null;
 let fetchSeq = 0;
+// Browsing online versions doesn't replace the playing score. Its analysis
+// (or a pending rematch) must still be allowed to settle behind the picker.
+let versionSearch;
+function lyricSearchState() {
+  return versionSearch?.seq === fetchSeq && versionSearch.id === track?.id ? versionSearch : lyrics;
+}
+const lyricPickerOpen = () => !!$('#mask:not([hidden]) #lyricMatches');
 async function fetchLyrics(p = {}) {
   const run = ++fetchSeq;
   const id = track?.id;
   if (!id) return;
   clearTimeout(timers.autoLyrics);
-  if ($('#lyricMatches')) hide('#mask');
+  if ($('#lyricMatches') && !$('#cuePicker')) hide('#mask');
   let l;
   try {
     l = await api('lyrics', { id, ...p });
@@ -15,29 +22,132 @@ async function fetchLyrics(p = {}) {
     l = {lines: [], synced: false};
   }
   if (id !== track?.id || run !== fetchSeq) return;
-  lyrics = l;
+  lyrics = displayLyrics(l);
   refreshLyricView();
+  scheduleLyricAlignment();
   scheduleOnlineLyrics();
+}
+async function refreshAutomaticLyrics() {
+  if (!track || !lyrics.lines?.length) return;
+  if (lyrics.cached === false) {
+    lyrics = {...lyrics};
+    refreshLyricView();
+    return;
+  }
+  await fetchLyrics();
+}
+function showLyricProgress(job) {
+  if (track?.id !== job.id || (job.key ? lyrics.analysisKey !== job.key : lyrics.status !== 'loading')) return;
+  const message = {
+    comparing:'正在比较相近版本的逐行时间…', lines:'正在匹配逐行时间…',
+    checking:'正在核对逐行时间…', words:'正在匹配逐字时间…',
+  }[job.phase];
+  if (message && message !== lyrics.activity) {
+    lyrics.activity = message;
+    syncLyricActivity();
+    syncCueSettings();
+  }
+}
+function finishLyricMatch(doc) {
+  if (!doc.approximate || doc.analysisKey || doc.rematching || doc.status || !doc.lines?.length) return;
+  delete doc.approximate;
+  const words = doc.lines.some(row => row.words?.length || row.estimatedWords?.length);
+  doc.activity = '已自动应用相近歌词 · ' + (words ? '逐行与逐字同步' : doc.synced ? '逐行同步' : '纯文本');
+  doc.offerVersions = true;
+  const dismiss = () => {
+    if (doc !== lyrics || !doc.offerVersions) return;
+    if ($('#lyricActivity:is(:hover,:focus-within)')) return later('lyricMatchNotice', dismiss, 500);
+    delete doc.activity;
+    delete doc.offerVersions;
+    syncLyricActivity();
+  };
+  later('lyricMatchNotice', dismiss, 3100);
+}
+function scheduleLyricAlignment() {
+  const doc = lyrics, id = track?.id, seq = fetchSeq;
+  const key = doc.analysisKey;
+  if (!key || !id) {
+    scheduleLyricRematch();
+    return finishLyricMatch(doc);
+  }
+  // The initial read is enough to show the page. A skip or version change
+  // during the brief delay should not start another full audio decode.
+  const current = () => seq === fetchSeq && track?.id === id && doc === lyrics && doc.analysisKey === key;
+  later('lyricAlignment', async () => {
+    if (!current()) return;
+    const words = cfg.audioWordTiming || doc.forceWords;
+    doc.activity = !doc.synced ? (words ? '正在对齐歌词和逐字时间…' : '正在匹配每句起点…') :
+      words ? '正在匹配逐字时间…' : '正在核对歌词时间…';
+    syncLyricActivity();
+    const result = await api('lyricTiming', {action: 'auto', id, key}).catch(() => null);
+    if (!current()) return;
+    delete doc.activity;
+    delete doc.analysisKey;
+    if (result && result.analysisKey !== key) {
+      // A sidecar can be replaced during a decode. Schedule the new version,
+      // but never repeatedly submit a rejected request for the same key.
+      const next = displayLyrics({...result, offset: doc.offset, cached: doc.cached,
+        status: doc.status, candidates: doc.candidates, approximate:doc.approximate});
+      if (!applyWordOverlay(next)) lyrics = next;
+      else doc.rematchKey = next.rematchKey;
+      scheduleLyricAlignment();
+    } else finishLyricMatch(doc);
+    refreshLyricView();
+  }, 180);
+}
+function scheduleLyricRematch() {
+  const doc = lyrics, id = track?.id, seq = fetchSeq, key = doc.rematchKey;
+  if (!key || !id || doc.analysisKey || !doc.canSearch || !cfg.onlineLyrics ||
+      doc.status || doc.offset || doc.file || !state.playing || $('#mask:not([hidden]) .lyricEditor')) return;
+  delete doc.rematchKey;
+  doc.rematching = true;
+  doc.activity = '歌词时间不符，正在查找其他版本…';
+  syncLyricActivity();
+  api('lyricTiming', {action: 'rematch', id, key}).catch(() => null).then(next => {
+    if (seq !== fetchSeq || track?.id !== id || doc !== lyrics) return;
+    delete doc.rematching;
+    delete doc.activity;
+    if (next && cfg.onlineLyrics && !doc.offset) {
+      lyrics = displayLyrics({...next, approximate:doc.approximate});
+      scheduleLyricAlignment();
+    } else if (doc.approximate) {
+      finishLyricMatch(doc);
+    } else if (cfg.onlineLyrics && !doc.offset) {
+      doc.activity = '未找到更合适的版本，已保留当前歌词';
+      later('lyricFitNotice', () => {
+        if (lyrics === doc && fetchSeq === seq) {
+          delete doc.activity;
+          syncLyricActivity();
+        }
+      }, 3200);
+    }
+    refreshLyricView();
+  });
 }
 function refreshLyricView() {
   canvasDirty = true;
   if (view === 'immersive' && listening.dataset.track === String(track?.id) && !$('#verses')?.inert &&
       (!lyrics.lines?.length || renderedLyrics !== lyrics)) writeLines();
   else if (lyrics.lines?.length) scheduleLyricPrep();
-  if ($('#lyricSource')) syncLyricSource();
-  if ($('#lyricMatches')) renderLyricMatches();
+  syncCueSettings();
+  if (lyricPickerOpen()) renderLyricMatches();
+  syncLyricActivity();
 }
 function scheduleOnlineLyrics() {
+  if (lyrics.rematchKey) return scheduleLyricRematch();
   if (!cfg.onlineLyrics || !lyrics.canSearch || lyrics.lines?.length || lyrics.status || !state.playing) return;
   const seq = fetchSeq;
   later('autoLyrics', () => {
-    if (seq === fetchSeq && cfg.onlineLyrics && state.playing && track) lookupLyrics();
+    if (seq !== fetchSeq || !cfg.onlineLyrics || !state.playing || !track) return;
+    // Manual searches use the same provider candidate IDs. Wait until the
+    // picker and its in-flight query have both finished before replacing them.
+    if (lyricPickerOpen() || lyricSearchState().status === 'loading') return scheduleOnlineLyrics();
+    lookupLyrics();
   }, 850);
 }
 const onlineHints = {
   reading: '正在读取本机歌词…',
   loading: '正在查找同步歌词和纯文本…',
-  choices: '找到相近版本，请选择适合的歌词',
   none: '没有找到匹配的歌词',
   offline: '暂时无法连接歌词服务',
   busy: '歌词服务繁忙，请稍后重试',
@@ -48,99 +158,118 @@ const onlineHints = {
 function lyricSource() {
   if (!lyrics.lines?.length) return onlineHints[lyrics.status] || '未找到本地歌词';
   const saved = lyrics.versionId != null && lyrics.cached !== false;
-  return lyrics.source + (lyrics.synced ? ' · 时间同步' : ' · 纯文本，可手动滚动') +
+  const mode = lyrics.autoAligned ? '自动逐行对齐' : lyrics.timedLocally ? '本机逐行对齐' :
+    lyrics.synced ? '时间同步' : lyrics.analysisKey ? '正在分析句首…' :
+    lyrics.alignmentFailed ? '未找到可靠句首，可手动对齐' : '纯文本，可手动滚动';
+  return lyrics.source + ' · ' + mode +
     (saved ? ' · 已缓存到本机' : '');
 }
 function offsetText(value = 0) {
   if (!value) return '未偏移';
   return (value > 0 ? '提前 ' : '延后 ') + Number(Math.abs(value).toFixed(3)) + ' 秒';
 }
-function syncLyricSource() {
-  if ($('#mask').hidden) return;
-  $('#lyricTrack').hidden = !track;
-  if (!track) return;
-  $('#lyricTrackName').textContent = track.title;
-  $('#lyricSource').textContent = lyricSource();
-  $('#lyricTiming').hidden = !lyrics.synced;
-  $('#offset').textContent = offsetText(lyrics.offset);
-  $('[data-act="resetOffset"]').disabled = !lyrics.offset;
-  $('.lyricButtons [data-act="searchLyrics"]').hidden = !lyrics.canSearch;
-}
 async function lookupLyrics(params = {}) {
-  if (!track || !lyrics.canSearch || lyrics.status === 'loading') return;
-  const id = track.id, run = ++fetchSeq;
   const automatic = !params.refresh && params.choice == null;
+  if (!track || lyricSearchState().status === 'loading' ||
+      !(automatic ? lyrics.canSearch : lyrics.canSearchOnline ?? lyrics.canSearch)) return;
+  if (params.refresh) {
+    const search = versionSearch = {seq:fetchSeq, id:track.id, status:'loading', searchQuery:params.query};
+    syncLyricActivity();
+    renderLyricMatches();
+    const result = await api('onlineLyrics', {id:search.id, manual:true, ...params}).catch(() => ({status:'offline'}));
+    if (lyricSearchState() !== search) return;
+    search.status = result.status;
+    search.candidates = result.candidates || [];
+    syncLyricActivity();
+    if (lyricPickerOpen()) renderLyricMatches();
+    return;
+  }
+  const id = track.id, run = ++fetchSeq;
   clearTimeout(timers.autoLyrics);
+  delete lyrics.rematching;
+  delete lyrics.offerVersions;
+  delete lyrics.activity;
   lyrics.status = 'loading';
   refreshLyricView();
   let result;
   try {
-    result = await api('onlineLyrics', { id, ...params });
+    result = await api('onlineLyrics', automatic ? {id} : {id, manual:true, ...params});
   } catch {
     result = {status: 'offline'};
   }
   if (id !== track?.id || run !== fetchSeq) return;
-  const pickerOpen = !!$('#mask:not([hidden]) #lyricMatches');
+  delete lyrics.activity;
+  const pickerOpen = lyricPickerOpen();
   if (automatic && !cfg.onlineLyrics) {
     delete lyrics.status;
   } else if (result.lyrics?.lines?.length) {
-    lyrics = { ...result.lyrics, offset: lyrics.offset || 0, canSearch: result.status !== 'local', cached: result.cached };
+    lyrics = displayLyrics({offset: params.choice == null ? lyrics.offset || 0 : 0,
+      canSearch: result.status !== 'local', ...result.lyrics, cached: result.cached,
+      approximate:automatic && result.approximate, candidates:result.candidates});
     if (result.cached === false) notify('歌词已载入，未能写入本地缓存');
     // If the picker was opened mid-search, keep it available for corrections.
-    if (automatic && pickerOpen && lyrics.canSearch) return lookupLyrics({refresh: true});
-    if (pickerOpen) hide('#mask');
-  } else if (!lyrics.lines?.length && result.status === 'choices' && result.candidates?.length &&
-             (automatic || (params.refresh && pickerOpen))) {
-    // A first search started from the empty state should also play the first
-    // usable version. Opening the list with lyrics already loaded stays manual.
+    if (automatic && pickerOpen && lyrics.canSearch) {
+      if (lyrics.candidates?.length)
+        versionSearch = {id, seq:run, status:'choices', candidates:lyrics.candidates};
+      else lookupLyrics({refresh:true});
+    } else if (pickerOpen) {
+      if ($('#cuePicker')) actions.alignLyrics($('#form').opener);
+      else hide('#mask');
+    }
+  } else if (lyrics.lines?.length) {
     delete lyrics.status;
-    return lookupLyrics({choice: result.candidates[0].id});
+    versionSearch = {id, seq:run, status:result.status, candidates:result.candidates || []};
   } else {
     lyrics.status = result.status;
     lyrics.candidates = result.candidates || [];
   }
+  scheduleLyricAlignment();
   refreshLyricView();
 }
 function renderLyricMatches() {
   const box = $('#lyricMatches');
-  const busy = lyrics.status === 'loading';
-  const choices = lyrics.status === 'choices' ? lyrics.candidates : [];
+  const search = lyricSearchState();
+  const busy = search.status === 'loading';
+  const choices = search.status === 'choices' ? search.candidates : [];
   $('.lyricQuery button').disabled = busy;
-  const hint = choices.length ? '点击版本载入歌词。时间对不上时，选「仅文本」手动滚动。' :
-    onlineHints[lyrics.status] || '查询网易云音乐和 LRCLIB';
+  const hint = choices.length
+    ? '应用后自动同步。时间不准时，可在「歌词调整」里选择「点句同步整首」或「逐句校正」。'
+    : onlineHints[search.status] || '查询网易云音乐和 LRCLIB';
   box.innerHTML = `<p role="status">${esc(hint)}</p>
-    ${choices.map((item, i) => `<div class="lyricResult">
-      <button type="button" data-act="chooseLyrics.${i}" aria-current="${item.id === lyrics.versionId}">
-        <span><strong>${item.id === lyrics.versionId ? '<em>当前</em>' : ''}${esc(item.title)}</strong><small>${esc([item.artist, item.album].filter(Boolean).join(' · '))}</small></span>
-        <small class="provider">${esc(item.source || 'LRCLIB')}</small>
-        <time>${item.duration ? clock(item.duration) : '—'}</time>
-        <b>${item.synced ? '同步' : '纯文本'}</b>
-      </button>
-      ${item.synced ? `<button type="button" class="textOnly" data-act="plainLyrics.${i}"
-        aria-label="仅文本 · ${esc(item.title)}">仅文本</button>` : ''}
+    ${choices.map((item, i) => `<div class="lyricResult" aria-current="${item.id === lyrics.versionId}">
+      <span><strong>${item.id === lyrics.versionId ? '<em>当前</em>' : ''}${esc(item.title)}</strong>
+        <small>${esc([item.artist, item.album].filter(Boolean).join(' · '))}</small></span>
+      <small class="provider">${esc(item.source || 'LRCLIB')}</small>
+      <time>${item.duration ? clock(item.duration) : '—'}</time>
+      <button type="button" class="action cut" data-act="chooseLyrics.${i}"
+        aria-label="应用 ${esc(item.title)} · ${esc(item.artist)}">${icon('check', 15)}应用</button>
     </div>`).join('')}
     <div class="inline">${label('loadLrc','file-plus-2','关联本地文件')}</div>`;
 }
-function showLyricMatches() {
-  const query = lyrics.searchQuery || track;
-  modal('选择歌词', `<div class="lyricQuery">
+function showLyricMatches(opener = $('#mask:not([hidden]) .cueSources #form')?.opener) {
+  const state = lyricSearchState();
+  const query = state.searchQuery || track;
+  const search = `<div class="lyricQuery">
     ${field('title', '曲名', query.title, 'text', 'required maxlength="256"')}
     ${field('artist', '艺术家（可留空）', query.artist, 'text', 'maxlength="256"')}
     <button class="action solid cut" type="submit">${icon('search', 16)}搜索</button>
-  </div><div id="lyricMatches"></div>`, '', data => {
-    if (lyrics.status !== 'loading' && data.title.trim()) {
-      lyrics.searchQuery = { title: data.title.trim(), artist: data.artist.trim() };
-      lookupLyrics({refresh: true, query: lyrics.searchQuery});
+  </div><div id="lyricMatches"></div>`;
+  const submit = data => {
+    if (lyricSearchState().status !== 'loading' && data.title.trim()) {
+      const query = {title:data.title.trim(), artist:data.artist.trim()};
+      lookupLyrics({refresh:true, query});
     }
     return false;
-  }, 'wide');
+  };
+  if (opener) {
+    cuePage('联网搜索', `<div id="cuePicker">${search}</div>`, 'cueSources cueSearch', submit);
+    $('#form').opener = opener;
+    cuePageBack('歌词来源', actions.cueSources, 'backToCues');
+    $('.lyricQuery input').focus();
+  } else modal('选择歌词', search, '', submit, 'wide');
   renderLyricMatches();
-  if (lyrics.status !== 'choices')
-    lookupLyrics(lyrics.searchQuery ? {refresh: true, query: lyrics.searchQuery} : {refresh: true});
-}
-function lyricNetworkSwitch() {
-  return toggle('onlineLyrics', '缺少歌词时自动联网匹配') +
-    '<small class="lyricPolicy">用曲名和艺术家查询网易云音乐、LRCLIB，匹配结果缓存在本机。</small>';
+  if (state.status !== 'choices')
+    lookupLyrics(state.searchQuery ? {refresh:true, query:state.searchQuery} : {refresh:true});
 }
 async function setLyricNetwork(enabled) {
   await configure({onlineLyrics: enabled});
@@ -218,7 +347,7 @@ function syncSpectrum(opening = false) {
 function displayLyricRange(input) {
   const fraction = (input.valueAsNumber - input.min) / (input.max - input.min);
   input.style.setProperty('--at', fraction * 100 + '%');
-  const percent = ['lyricBrightness', 'ambientPulse', 'lyricBlur', 'lyricGlow'].includes(input.name);
+  const percent = ['lyricBrightness', 'ambientPulse', 'ambientRichness', 'lyricBlur', 'lyricGlow'].includes(input.name);
   const text = input.value + (percent ? '%' : '');
   input.nextElementSibling.value = text;
   input.setAttribute('aria-valuetext', text);
@@ -238,6 +367,9 @@ function syncLyricTone() {
     if (holder && !backdrop && !Artwork.pending) holder.replaceChildren();
   }
   listening.classList.toggle('noCover', !Artwork.source);
+  applyLyricTone();
+}
+function applyLyricTone() {
   const level = lyricBrightnessLevel();
   const light = clamp((level - 44) / 64);
   const dark = clamp((44 - level) / 46);
@@ -247,13 +379,17 @@ function syncLyricTone() {
   if (cfg.lyricInk === 'black') readingLight = .55 + .33 * level / 100;
   if (cfg.lyricInk === 'white') readingLight *= .34;
   const wash = alpha => alpha ? `rgba(249,250,255,${alpha})` : `rgba(3,5,13,${dark})`;
-  listening.style.setProperty('--wash', wash(light));
-  listening.style.setProperty('--reading-wash', wash(readingLight));
+  const darkInk = cfg.lyricInk === 'black' || (cfg.lyricInk === 'auto' && light >= .4);
+  const preview = $('#mask:not([hidden]) #ambientPreview');
+  for (const surface of preview ? [listening, preview] : [listening]) {
+    surface.style.setProperty('--wash', wash(light));
+    surface.style.setProperty('--reading-wash', wash(readingLight));
+    surface.classList.toggle('darkInk', darkInk);
+  }
   // The glass spans both areas and always has white controls.
   document.body.style.setProperty('--ambient-light', Math.max(light, readingLight));
-  listening.classList.toggle('darkInk', cfg.lyricInk === 'black' || (cfg.lyricInk === 'auto' && light >= .4));
-  const range = $('#mask:not([hidden]) #lyricBrightness');
-  if (range && range.valueAsNumber !== level) {
+  if (preview) {
+    const range = $('#lyricBrightness');
     range.value = level;
     displayLyricRange(range);
   }
@@ -316,7 +452,7 @@ function immersive(shared, changingTrack = false) {
       <div class="lyricActions" role="group" aria-label="歌词工具">
         ${btn('spectrum', 'audio-lines', '切换音乐可视化')}
         <button data-act="translate" class="ib translationSwitch" title="显示或隐藏译文" hidden>译</button>
-        ${btn('audioInfo', 'info', '音频信息') + btn('lyricOptions', 'settings-2', '歌词设置')}
+        ${btn('audioInfo', 'info', '音频信息') + btn('alignLyrics', 'wand-sparkles', '歌词调整') + btn('lyricOptions', 'settings-2', '歌词设置')}
       </div>
     </div>
   </div>
@@ -836,12 +972,13 @@ function routePanel(source) {
 }
 function updateAudioRoute() {
   if ($('#mask').hidden) return;
-  const ready = state.sampleRate > 0 && !state.error && !state.loading && state.outputFormat !== '';
+  const waiting = state.outputWaiting;
+  const ready = !waiting && state.sampleRate > 0 && !state.error && !state.loading && state.outputFormat !== '';
   const source = state.sourceRate || track?.sampleRate;
   const mix = $('#mixRate');
   if (mix) {
-    const rate = ready ? state.sampleRate : +mix.dataset.rate;
-    const message = !rate ? '设备不可用' :
+    const rate = ready && state.device === mix.dataset.output ? state.sampleRate : +mix.dataset.rate;
+    const message = waiting ? '等待输出设备 · 自动重试中' : !rate ? '设备不可用' :
       [source && '音源 ' + rateText(source), '系统混音 ' + rateText(rate)].filter(Boolean).join('  →  ');
     if (mix.textContent !== message) mix.textContent = message;
     const problem = $('#deviceError');
@@ -855,14 +992,14 @@ function updateAudioRoute() {
   if (!route) return;
   route.hidden = +route.dataset.source !== track?.id;
   if (route.hidden) return;
-  const output = ready ? rateText(state.sampleRate) : state.error ? '输出异常' : state.loading ? '载入中' : '待机';
+  const output = ready ? rateText(state.sampleRate) : waiting ? '等待设备' : state.error ? '输出异常' : state.loading ? '载入中' : '待机';
   const converted = ready && source && source !== state.sampleRate;
   const steps = [
     [[track?.format || '音源', track?.bitDepth && track.bitDepth + ' bit'].filter(Boolean).join(' · '), rateText(source)],
     [converted ? '解码与重采样' : '解码', ready ? 'PCM Float32' : '—'],
     ['系统混音', output],
   ];
-  const description = state.error || (ready
+  const description = state.error || (waiting ? '正在等待可用的输出设备，连接后会自动重试。' : ready
     ? [state.device, state.outputChannels && state.outputChannels + ' 声道',
        cfg.eq?.some(v => v !== 0) ? 'EQ 已调节' : 'EQ 平直',
        '前级与曲目增益 ' + dbText(state.effectiveGain)].filter(Boolean).join(' · ')
@@ -1030,34 +1167,20 @@ function lyricPreferences() {
     ${select('lyricLayout', '经典歌词排列', {diagonal:'沿斜线',vertical:'竖直'}, cfg.lyricLayout)}
   </div>
   ${toggle('autoHideLyrics', '自动隐藏歌词控件')}
-  ${toggle('translations', '显示翻译和音译') + toggle('estimateWords', '逐行歌词模拟逐字')}
-  <div class="subhead">沉浸背景与文字</div>
-  <div class="lyricInkChoice">
-    ${select('lyricInk', '沉浸歌词颜色', {auto:'自动',white:'白色',black:'黑色'}, cfg.lyricInk)}
-  </div>
-  ${toggle('autoBrightness', '根据封面自动调整背景亮度')}
-  <label class="lyricRange">背景亮度
-    <input id="lyricBrightness" name="lyricBrightness" type="range" min="0" max="100" step="1">
-    <output id="brightnessValue" for="lyricBrightness"></output></label>
-  <div class="subhead">歌词匹配</div>
-  ${lyricNetworkSwitch()}
-  <section id="lyricTrack" aria-label="当前曲目">
-    <div class="subhead">当前曲目<span id="lyricTrackName"></span></div>
-    <p id="lyricSource"></p><div class="inline lyricButtons">${label('loadLrc', 'file-plus-2', '关联文件') + label('resetLrc', 'undo-2', '本地匹配') + label('searchLyrics', 'search', '联网搜索')}</div>
-    <div id="lyricTiming">
-      <div class="subhead">时间校准<span class="spacer"></span>${label('pickCue', 'scan-line', '按句校准', 'ink cut')}</div>
-      <div class="inline">
-        ${label('earlier', 'minus', '延后 0.1 秒')}<strong id="offset"></strong>${label('later', 'plus', '提前 0.1 秒')}
-        ${btn('resetOffset', 'rotate-ccw', '恢复原始时间，保留歌词版本')}
-      </div>
-    </div>
+  ${toggle('translations', '显示翻译和音译')}
+  <section id="lyricTrack">
+    ${cueLink('alignLyrics', 'wand-sparkles', '歌词调整', '时间校正、歌词来源与自动对齐')}
   </section>`;
 }
+async function changeLyricPreference({name, checked}) {
+  if (name === 'onlineLyrics') return setLyricNetwork(checked);
+  if (name === 'hideLyricCredits') return toggleCredits(checked);
+  if (name === 'autoAlignLyrics' || name === 'audioWordTiming') {
+    await configure({[name]: checked});
+    if (cfg[name] === checked) await refreshAutomaticLyrics();
+  }
+}
 function bindLyricPreferences(panel) {
-  syncLyricSource();
-  const brightness = $('#lyricBrightness');
-  brightness.value = lyricBrightnessLevel();
-  displayLyricRange(brightness);
   const appearance = $('#lyricAppearance');
   const defaults = {lyricSize: 29, lyricWeight: null, lyricBlur: 100, lyricGlow: 100};
   const populate = () => {
@@ -1085,20 +1208,9 @@ function bindLyricPreferences(panel) {
     populate();
     configure(defaults);
   };
-  brightness.oninput = e => {
-    cfg.autoBrightness = false;
-    cfg.lyricBrightness = e.target.valueAsNumber;
-    e.target.form.elements.autoBrightness.checked = false;
-    displayLyricRange(brightness);
-    syncLyricTone();
-  };
   panel.onchange = ({target: el}) => {
     if (appearance.contains(el)) return configure({[el.name]: el.valueAsNumber});
-    if (el.name === 'onlineLyrics') return setLyricNetwork(el.checked);
-    if (el.name === 'lyricBrightness')
-      return configure({ autoBrightness: false, lyricBrightness: el.valueAsNumber });
-    if (el.name === 'lyricInk' || el.name === 'lyricLayout') return configure({ [el.name]: el.value });
-    if (el.name === 'autoBrightness') return configure({ autoBrightness: el.checked });
+    if (el.name === 'lyricLayout') return configure({ [el.name]: el.value });
     const restore = rememberReadingPosition();
     configure({ [el.name]: el.checked });
     if (el.name === 'autoHideLyrics') return syncLyricControls();
@@ -1116,7 +1228,6 @@ async function setLyricOffset(value, confirm = false) {
   const previous = doc.offset || 0;
   const offset = Math.round(value * 1000) / 1000;
   doc.offset = offset;
-  if ($('#lyricSource')) syncLyricSource();
   followLine();
   canvasDirty = true;
   try {
@@ -1124,12 +1235,27 @@ async function setLyricOffset(value, confirm = false) {
   } catch {
     if (doc === lyrics && doc.offset === offset) {
       doc.offset = previous;
-      if ($('#lyricSource')) syncLyricSource();
       followLine();
     }
     return;
   }
   if (confirm && doc === lyrics && doc.offset === offset) notify('已同步整首歌词 · ' + offsetText(offset));
+  if (doc === lyrics && (cfg.audioWordTiming || doc.forceWords) && doc.lines.some(row => !row.words?.length)) {
+    // Apply the shift immediately. Recheck the audio only once after nudging.
+    later('recheckLyricOffset', async () => {
+      const current = () => doc === lyrics && doc.offset === offset && !doc.status &&
+        track?.id === id && doc.cached !== false && !lyricPickerOpen();
+      if (!current()) return;
+      // Avoid replacing the scroller while the next calibration is in progress.
+      const next = await api('lyrics', {id}).catch(() => null);
+      if (!next?.synced || !current()) return;
+      if (next.analysisKey) {
+        doc.analysisKey = next.analysisKey;
+        scheduleLyricAlignment();
+      } else applyWordOverlay(displayLyrics(next));
+    }, 650);
+  }
+  return true;
 }
 async function loop() {
   if (!track) return;
@@ -1300,9 +1426,10 @@ function fadeSettings() {
 }
 const accentLabel = cover => cover ? '备用强调色' : '强调色';
 
-function generalPreferences() {
-  return `<div class="formGrid">
-    ${select('theme', '外观', { light: '亮色', dark: '深色' }, cfg.theme)}
+function interfacePreferences() {
+  return `<div class="subhead">界面外观</div>
+  <div class="formGrid">
+    ${select('theme', '主题', { light: '亮色', dark: '深色' }, cfg.theme)}
     ${select('accent', accentLabel(cfg.coverAccent), { '#ffe334': '信号黄', '#a8f346': '青柠绿', '#70dcff': '冰川蓝', '#ff9361': '柿橙' }, cfg.accent)}
     ${select('font', '中文字体', { auto: '思源黑体 · Noto Sans SC', yahei: '微软雅黑' }, cfg.font)}
     ${select('density', '列表密度', { normal: '标准', compact: '紧凑' }, cfg.density)}
@@ -1319,7 +1446,11 @@ function generalPreferences() {
           <path stroke="currentColor" stroke-width="1.6" d="M0 8H18"/><circle cx="11" cy="8" r="2.6" fill="currentColor"/>
         </svg>直线</span></label>
     </div>
-  </div>
+  </div>`;
+}
+
+function generalPreferences() {
+  return `<div class="subhead">窗口行为</div>
   ${toggle('tray', '点击关闭时收起到系统托盘')}
   ${miniSettings()}
   <div class="subhead">音乐库<span class="spacer"></span>${label('import', 'folder', '曲库管理')}</div>
@@ -1328,7 +1459,7 @@ function generalPreferences() {
   <details><summary>${icon('keyboard', 17)}快捷键</summary>
     <p>空格 播放或暂停　 ← / → 快进退 5 秒　 Ctrl + ← / → 切歌<br>Ctrl + K 搜索　Ctrl + O 导入　L / F 展开或收起歌词　Q 队列<br>A 选段循环　M 静音　F11 切换全屏　Esc 退出全屏或返回</p>
   </details>
-  <small class="version">OTORA　/　0.1.0　 ·　 本地播放器</small>`;
+  <small class="version">OTORA　/　0.2.0　 ·　 本地播放器</small>`;
 }
 
 function playbackPreferences() {
@@ -1340,46 +1471,126 @@ function playbackPreferences() {
 }
 
 function visualPreferences() {
-  return `${toggle('spectrum', '音乐可视化')}
+  return `${interfacePreferences()}
+    <div class="subhead">${toggle('spectrum', '音乐可视化')}</div>
     <small class="lyricPolicy">播放台和经典歌词显示频谱，沉浸歌词的背景随音乐起伏。</small>
-    <div class="subhead">沉浸背景<span class="spacer"></span>
-      <button id="resetPulse" type="button">${icon('rotate-ccw', 14)}恢复默认</button>
+    <div class="subhead">沉浸背景与文字<span class="spacer"></span>
+      <button id="resetPulse" type="button">${icon('rotate-ccw', 14)}重置色彩与呼吸</button>
     </div>
+    <div class="previewStrip" aria-hidden="true">
+      <div id="ambientPreview"><span></span></div>
+    </div>
+    <div class="lyricInkChoice">
+      ${select('lyricInk', '沉浸歌词颜色', {auto:'自动',white:'白色',black:'黑色'}, cfg.lyricInk)}
+    </div>
+    ${toggle('autoBrightness', '根据封面自动调整背景亮度')}
+    ${preferenceRange('lyricBrightness', '背景亮度', 0, 100, 1)}
+    ${preferenceRange('ambientRichness', '色彩丰富度', 0, 200, 5)}
+    <small class="lyricPolicy" id="richnessHelp">调高可突出封面中的不同颜色。</small>
     ${preferenceRange('ambientPulse', '呼吸幅度', 0, 200, 5)}
-    <small class="lyricPolicy" id="pulseHelp">节拍响起时快速增强，随后缓慢回落。100% 为标准幅度，0% 保持静态。</small>
+    <small class="lyricPolicy" id="pulseHelp">随节拍增强，缓慢回落。设为 0% 保持静态。</small>
     <small id="pulseStatus" role="status" hidden></small>`;
 }
 
+// The visual tab can be opened from the library, where the main light has
+// no surface. Reuse one small renderer and stop scheduling when the tab closes.
+function previewAmbient(panel) {
+  const holder = $('#ambientPreview', panel), caption = $('span', holder);
+  const mask = $('#mask');
+  const sample = new Uint8ClampedArray([
+    74, 100, 192, 255, 204, 99, 69, 255, 122, 66, 136, 255, 62, 160, 166, 255,
+  ]);
+  try {
+    visual.preview ??= new AmbientLight(document.createElement('canvas'));
+  } catch {
+    holder.hidden = true;
+    return;
+  }
+  const light = visual.preview;
+  cancelAnimationFrame(visual.previewFrame);
+  holder.prepend(light.canvas);
+  // The appearance controls can fill the whole viewport above the sample.
+  // Don't keep drawing a second animated background while it is offscreen.
+  let visible = false;
+  visual.previewObserver?.disconnect();
+  const observer = new IntersectionObserver(entries => {
+    visible = entries.at(-1).isIntersecting;
+  }, {root: panel});
+  visual.previewObserver = observer;
+  observer.observe(holder);
+  let settled = false, last = 0, richness, strength;
+  function tick(now) {
+    if (!panel.isConnected || panel.hidden || mask.hidden || light.canvas.parentNode !== holder) {
+      observer.disconnect();
+      visual.previewObserver = null;
+      if (light.canvas.parentNode === holder) light.canvas.remove();
+      return;
+    }
+    visual.previewFrame = requestAnimationFrame(tick);
+    if (!visible) return;
+    const pixels = Artwork.pixels || sample;
+    const pulse = cfg.motion && cfg.spectrum ? cfg.ambientPulse / 100 : 0;
+    const live = pulse && clockRunning(state);
+    if (pixels === light.samples && richness === cfg.ambientRichness && strength === pulse &&
+        ((!live && settled) || now - last < 45)) return;
+    if (!last || pixels !== light.samples) caption.textContent = Artwork.pixels ? '封面预览' : '示例配色';
+    strength = pulse;
+    richness = cfg.ambientRichness;
+    settled = light.render(cfg.motion ? now / 1000 : 0, live ? state.spectrum : null,
+      live ? state.peak : 0, pixels, !last, strength, richness / 100);
+    last = now;
+  }
+  tick(performance.now());
+}
+
 function bindVisualPreferences(panel) {
-  const pulse = $('#ambientPulse');
+  const brightness = $('#lyricBrightness', panel);
+  const ranges = [$('#ambientPulse', panel), $('#ambientRichness', panel)];
   const status = $('#pulseStatus');
   const sync = () => {
-    status.textContent = !cfg.spectrum ? '音乐可视化已关闭，重新开启后应用此幅度。' :
-      !cfg.motion ? '在「常规」中开启界面动效后，背景会随音乐变化。' : '';
+    status.textContent = !cfg.spectrum ? '开启「音乐可视化」后，色彩丰富度和呼吸幅度会应用到沉浸背景。' :
+      !cfg.motion ? '开启「界面动效」后，背景会随音乐变化。' : '';
     status.hidden = !status.textContent;
-    pulse.value = cfg.ambientPulse;
-    displayLyricRange(pulse);
+    for (const input of ranges) {
+      input.value = cfg[input.name];
+      displayLyricRange(input);
+    }
   };
-  pulse.setAttribute('aria-describedby', 'pulseHelp pulseStatus');
-  pulse.oninput = () => {
-    cfg.ambientPulse = pulse.valueAsNumber;
-    displayLyricRange(pulse);
-    canvasDirty = true;
-    visual.settled = false;
+  $('#ambientPulse').setAttribute('aria-describedby', 'pulseHelp pulseStatus');
+  $('#ambientRichness').setAttribute('aria-describedby', 'richnessHelp pulseStatus');
+  brightness.oninput = () => {
+    cfg.autoBrightness = false;
+    cfg.lyricBrightness = brightness.valueAsNumber;
+    brightness.form.elements.autoBrightness.checked = false;
+    applyLyricTone();
   };
+  for (const input of ranges) {
+    input.oninput = () => {
+      cfg[input.name] = input.valueAsNumber;
+      displayLyricRange(input);
+      canvasDirty = true;
+      visual.settled = false;
+    };
+  }
   $('#resetPulse').onclick = () => {
-    configure({ambientPulse: 125});
+    configure({ambientPulse: 125, ambientRichness: 100});
     visual.settled = false;
     sync();
   };
   panel.onchange = ({target: el}) => {
-    if (el === pulse) return configure({ambientPulse: el.valueAsNumber});
-    configure({spectrum: el.checked});
-    syncSpectrum();
-    sync();
+    if (el === brightness) return configure({autoBrightness: false, lyricBrightness: el.valueAsNumber});
+    if (el.type === 'range') return configure({[el.name]: el.valueAsNumber});
+    configure({[el.name]: el.type === 'checkbox' ? el.checked : el.value});
+    if (el.name === 'coverAccent')
+      el.form.elements.accent.previousElementSibling.textContent = accentLabel(el.checked);
+    if (el.name === 'density') draw();
+    if (el.name === 'font') fitTitle();
+    if (el.name === 'spectrum') syncSpectrum();
+    if (el.name === 'spectrum' || el.name === 'motion') sync();
   };
+  applyLyricTone();
   sync();
-  return sync;
+  return () => { sync(); previewAmbient(panel); };
 }
 
 function bindPreferenceTabs(initial, syncVisual) {
@@ -1436,18 +1647,17 @@ function bindPreferenceTabs(initial, syncVisual) {
   activate(tabs.find(tab => tab.dataset.prefTab === initial));
 }
 
-function preferences(initial = 'general') {
+function preferences(initial = 'general', popover = initial === 'lyrics' && view === 'immersive') {
   const sections = [
     ['general', '常规', 'settings', generalPreferences],
     ['playback', '播放', 'circle-play', playbackPreferences],
-    ['visual', '音乐可视化', 'audio-lines', visualPreferences],
+    ['visual', '外观设置', 'palette', visualPreferences],
     ['lyrics', '歌词设置', 'captions', lyricPreferences],
   ];
   const tabs = sections.map(([id, name, glyph]) =>
     `<button id="tab-${id}" type="button" role="tab" aria-controls="pref-${id}" data-pref-tab="${id}">${icon(glyph, 16)}${name}</button>`).join('');
   const panels = sections.map(([id, , , content]) =>
     `<section role="tabpanel" id="pref-${id}" aria-labelledby="tab-${id}" data-pref-panel="${id}" hidden>${content()}</section>`).join('');
-  const popover = initial === 'lyrics' && view === 'immersive';
   modal('偏好设置', `<div role="tablist" aria-label="设置分类">${tabs}</div>${panels}`, '', null,
     popover ? 'preferences lyricSettings fromLyrics' : 'preferences lyricSettings');
   bindLyricPreferences($('#pref-lyrics'));
@@ -1471,11 +1681,7 @@ function preferences(initial = 'general') {
   $('#pref-general').onchange = ({target: el}) => {
     if (el.dataset.mini === 'visible') return changeMini(el.checked ? 'show' : 'hide', el);
     if (el.name === 'artistPhotos') return configure({artistPhotos: el.checked}).then(refreshPortraits);
-    configure({ [el.name]: el.type === 'checkbox' ? el.checked : el.value });
-    if (el.name === 'coverAccent')
-      el.form.elements.accent.previousElementSibling.textContent = accentLabel(el.checked);
-    if (el.name === 'density') draw();
-    if (el.name === 'font') fitTitle();
+    configure({[el.name]: el.checked});
   };
 }
 const curves = {
@@ -1485,13 +1691,9 @@ const curves = {
   明亮: [0, 0, -1, -1, 0, 1, 2, 2, 3, 3],
 };
 async function equalizer() {
-  const { devices } = await api('devices');
-  const system = devices.find(d => d.default) || devices[0];
-  const deviceOptions = [
-    [-1, '跟随系统默认设备' + (system ? '  ·  ' + system.name : '')],
-    ...devices.map(d => [d.id, d.name]),
-  ];
-  if (!deviceOptions.some(([id]) => id === cfg.device)) deviceOptions.push([cfg.device, '所选设备不可用']);
+  const previous = $('#form');
+  let { devices } = await api('devices');
+  if (previous !== $('#form')) return;
   const presets = { ...curves, ...cfg.presets };
   const hz = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
   const band = (v, i) =>
@@ -1505,8 +1707,7 @@ async function equalizer() {
     `<div class="deviceLine">
        <div class="inline"><strong>输出设备</strong><span id="mixRate"></span></div>
        <label>${icon('headphones', 18)}
-         <select name="device" aria-label="输出设备">${deviceOptions.map(([id, name]) =>
-           `<option value="${id}" ${id === cfg.device ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select>
+         <select name="device" aria-label="输出设备" aria-describedby="mixRate"></select>
          ${icon('chevron-down', 16)}
        </label>
        <p id="deviceError" role="alert" hidden></p>
@@ -1534,10 +1735,61 @@ async function equalizer() {
   const {device, preset, preamp} = form.elements;
   const bands = $$('[data-band]', form);
   preset.setAttribute('aria-label', '均衡器预设');
+  const open = () => form.isConnected && !$('#mask').hidden;
+  let selectedName = '', signature;
   function refreshOutput() {
-    const dev = cfg.device === -1 ? system : devices.find(d => d.id === cfg.device);
-    $('#mixRate', form).dataset.rate = dev?.sampleRate || '';
+    const key = JSON.stringify([cfg.device, devices]);
+    if (key === signature && device.value === String(cfg.device)) return;
+    signature = key;
+    const system = devices.find(d => d.default) || devices[0];
+    const selected = devices.find(d => d.id === cfg.device);
+    // Only stable Windows endpoints fall back while disconnected. A legacy
+    // PortAudio index may point at an unrelated device after re-enumeration.
+    const output = selected || (cfg.device === -1 || typeof cfg.device === 'string' ? system : null);
+    if (selected || cfg.device === -1) selectedName = selected?.name || '';
+    const unavailable = cfg.device !== -1 && !selected;
+    const options = [
+      [-1, '跟随系统默认设备' + (system ? '  ·  ' + system.name : '')],
+      ...devices.map(d => [d.id, d.name]),
+    ];
+    if (unavailable) {
+      const missing = selectedName ? selectedName + '（已断开）' : '所选设备不可用';
+      options.push([cfg.device, missing + (output ? '  ·  暂用 ' + output.name : ''), true]);
+    }
+    // Preserve live controls and existing option nodes across endpoint changes.
+    const old = new Map([...device.options].map(o => [o.value, o]));
+    for (const [id, name, disabled = false] of options) {
+      const item = old.get(String(id));
+      if (item) {
+        if (item.textContent !== name) item.textContent = name;
+        if (item.disabled !== disabled) item.disabled = disabled;
+        old.delete(item.value);
+      } else {
+        const option = new Option(name, id);
+        option.disabled = disabled;
+        device.add(option);
+      }
+    }
+    for (const item of old.values()) item.remove();
+    if (device.value !== String(cfg.device)) device.value = cfg.device;
+    device.title = device.selectedOptions[0].text + (unavailable ? '，重新连接后自动切回' : '');
+    const mix = $('#mixRate', form);
+    mix.dataset.output = output?.name || '';
+    mix.dataset.rate = output?.sampleRate || '';
     updateAudioRoute();
+  }
+  async function pollDevices() {
+    if (!open()) return;
+    if (!device.disabled && !document.hidden) {
+      const prior = cfg.device;
+      // A transient failure should not clear the list or stop future refreshes.
+      const result = await api('devices').catch(() => null);
+      if (result && open() && !device.disabled && prior === cfg.device) {
+        devices = result.devices;
+        refreshOutput();
+      }
+    }
+    if (open()) setTimeout(pollDevices, 1000);
   }
   const signed = n => n > 0 ? '+' + n : String(n).replace('-', '−');
   function paint() {
@@ -1554,6 +1806,7 @@ async function equalizer() {
     $('#headroom', form).hidden = Math.max(...cfg.eq) + cfg.preamp <= 0;
   }
   refreshOutput();
+  setTimeout(pollDevices, 1000);
   paint();
   function applyCurve(name, reset = false) {
     clearTimeout(timers.eq);
@@ -1581,9 +1834,12 @@ async function equalizer() {
     if (el === preset) {
       if (Object.hasOwn(presets, el.value)) await applyCurve(el.value);
     } else if (el === device) {
+      // Native endpoint IDs are strings, legacy PortAudio indexes are numbers.
+      const id = el.value === '-1' ? -1 : devices.find(d => String(d.id) === el.value)?.id;
+      if (id == null) return refreshOutput();
       device.disabled = true;
       try {
-        const saved = await api('config', {device:+el.value});
+        const saved = await api('config', {device:id});
         cfg.device = saved.device;
         await command('status');
       } catch {
@@ -1591,7 +1847,7 @@ async function equalizer() {
         device.value = cfg.device;
       } finally {
         device.disabled = false;
-        if (form.isConnected) refreshOutput();
+        if (open()) refreshOutput();
       }
     } else if (el.name === 'replaygain') await configure({replaygain:el.checked});
   };
@@ -1747,18 +2003,21 @@ Object.assign(actions, {
     syncSpectrum();
   },
   lyricOptions,
-  searchLyrics: showLyricMatches,
-  chooseLyrics: (el, t, i) => lookupLyrics({choice: lyrics.candidates[i].id}),
-  plainLyrics: (el, t, i) => lookupLyrics({choice: lyrics.candidates[i].id, plain:true}),
+  changeLyricVersion: () => {
+    if (!lyrics.offerVersions) return;
+    delete lyrics.offerVersions;
+    delete lyrics.activity;
+    if (lyrics.candidates?.length)
+      versionSearch = {id:track.id, seq:fetchSeq, status:'choices', candidates:lyrics.candidates};
+    syncLyricActivity();
+    showLyricMatches($('#listenTools [data-act="alignLyrics"]'));
+  },
+  searchLyrics: () => showLyricMatches(),
+  chooseLyrics: (el, t, i) => lookupLyrics({choice: lyricSearchState().candidates[i].id}),
   lyricStyle: (el, t, style) => changeLyricStyle(style),
-  loadLrc: async () => {
-    hide('#mask');
-    await fetchLyrics({ select: true });
-  },
-  resetLrc: async () => {
-    hide('#mask');
-    await fetchLyrics({ reset: true, offset: 0 });
-  },
+  loadLrc: () => changeLyricFile({select:true}),
+  resetLrc: () => changeLyricFile({reset:true, offset:0}),
+  useLocal: () => changeLyricFile({useLocal:true, offset:0}),
   line: async (el, t, k, event) => {
     if (!lyrics.synced || !lyrics.lines[k] || lyrics !== renderedLyrics || scrub) return;
     if (el.parentElement.classList.contains('calibrating')) {
@@ -1782,8 +2041,5 @@ Object.assign(actions, {
     configure({ translations: !cfg.translations });
     writeLines();
   },
-  earlier: () => setLyricOffset((lyrics.offset || 0) - .1),
-  later: () => setLyricOffset((lyrics.offset || 0) + .1),
-  resetOffset: () => setLyricOffset(0),
   loop,
 });

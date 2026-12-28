@@ -240,6 +240,46 @@ class PlayerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.player.update({"lyricLayout": "unsupported"})
 
+    def test_legacy_text_animation_does_not_disable_audio_word_timing(self):
+        self.player.close()
+        settings = {"estimateWords": False, "onlineLyrics": False}
+        (self.root / "session.json").write_text(json.dumps({"settings": settings}), encoding="utf-8")
+        self.player = Player(self.lib, self.root, engine=Clock(), media=False)
+        self.assertNotIn("estimateWords", self.player.settings)
+        self.assertIs(self.player.settings["audioWordTiming"], True)
+        self.assertIs(self.player.settings["onlineLyrics"], False)
+        self.player.update({"audioWordTiming": False})
+        self.assertIs(self.reopen().settings["audioWordTiming"], False)
+        with self.assertRaises(ValueError):
+            self.player.update({"audioWordTiming": 1})
+
+    def test_automatic_lyric_alignment_is_independent_and_persistent(self):
+        p = self.player
+        self.assertIs(p.settings["autoAlignLyrics"], True)
+        p.start({}, self.b)
+        loads = self.clock.loads
+        p.update({"autoAlignLyrics": False})
+        self.assertEqual(self.clock.loads, loads)
+        saved = self.reopen().settings
+        self.assertIs(saved["autoAlignLyrics"], False)
+        self.assertIs(saved["onlineLyrics"], True)
+        self.assertIs(saved["audioWordTiming"], True)
+        for bad in (0, 1, "false", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.player.update({"autoAlignLyrics": bad})
+        self.assertIs(self.player.settings["autoAlignLyrics"], False)
+        self.player.update({"onlineLyrics": False, "autoAlignLyrics": True})
+        self.assertIs(self.reopen().settings["autoAlignLyrics"], True)
+        self.assertIs(self.player.settings["onlineLyrics"], False)
+
+    def test_hide_credits_is_a_display_preference(self):
+        self.assertIs(self.player.settings["hideLyricCredits"], True)
+        self.player.update({"hideLyricCredits": False})
+        self.assertIs(self.reopen().settings["hideLyricCredits"], False)
+        self.assertIs(self.player.settings["audioWordTiming"], True)
+        with self.assertRaises(ValueError):
+            self.player.update({"hideLyricCredits": 1})
+
     def test_portrait_lookup_preference_survives_restart(self):
         self.assertIs(self.player.settings["artistPhotos"], True)
         self.player.update({"artistPhotos": False})
@@ -272,6 +312,20 @@ class PlayerTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.player.update({"ambientPulse": bad})
         self.assertEqual(self.player.settings["ambientPulse"], 0)
+
+    def test_ambient_richness_is_persistent_and_independent_of_motion(self):
+        self.assertEqual(self.player.settings["ambientRichness"], 100)
+        self.player.update({"ambientPulse": 0, "motion": False})
+        for percent in (0, 65, 100, 200):
+            self.player.update({"ambientRichness": percent})
+            saved = self.reopen().settings
+            self.assertEqual(saved["ambientRichness"], percent)
+            self.assertEqual(saved["ambientPulse"], 0)
+            self.assertFalse(saved["motion"])
+        for bad in (True, None, "100", 50.5, -5, 101, 205):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.player.update({"ambientRichness": bad})
+        self.assertEqual(self.player.settings["ambientRichness"], 200)
 
     def test_lyric_type_settings_and_reset(self):
         self.assertEqual(self.player.settings["lyricSize"], 29)
@@ -909,6 +963,17 @@ class PlayerTests(unittest.TestCase):
             self.assertIs(state["playRequested"], not paused)
             self.assertTrue(state["loading"])
             self.assertFalse(state["playing"])
+
+    def test_device_wait_keeps_intent_until_user_pauses(self):
+        p = self.player
+        p.start({}, self.c)
+        self.clock.state.update(error="等待输出", playing=False, outputWaiting=True)
+        p._tick()
+        self.assertTrue(p.status()["playRequested"])
+        self.assertFalse(self.clock.paused)
+        p.command("toggle")
+        self.assertFalse(p.status()["playRequested"])
+        self.assertTrue(self.clock.paused)
 
     def test_play_request_clears_on_end_error_stop_or_empty_queue(self):
         p = self.player

@@ -44,6 +44,14 @@ METERS = """fallback => {
     canvasDirty = true;
     requestAnimationFrame(() => resolve(readLight()));
   });
+  window.pulseFrames = (pixels, phase = 0) => {
+    const light = visual.light, meter = Array(64).fill(.75);
+    light.phase = phase;
+    light.render(0, null, 0, pixels);
+    const idle = readLight();
+    for (let n = 1; n <= 6; ++n) light.render(n / 30, meter, .6, pixels);
+    return [idle, readLight()];
+  };
   window.coverTone = async (id, color) => {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
@@ -201,6 +209,90 @@ def verify_pulse(page):
     return f"0/100/200% pulse RGB deltas {off:.2f}/{normal:.2f}/{strong:.2f}"
 
 
+def verify_light_balance(page):
+    # A uniform cover isolates the renderer from any shadows in the artwork.
+    # Check a moving frame too, when the old caption/lyrics seam was strongest.
+    frames = page.evaluate("""() => {
+      const pixels = new Uint8ClampedArray(48 * 48 * 4).fill(195);
+      for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+      return pulseFrames(pixels);
+    }""")
+    spreads = []
+    for channels in frames:
+        values = [sum(channels[i:i + 3]) / 3 for i in range(0, len(channels), 3)]
+        # Allow gentle movement but no large dark regions or sharp changes
+        # over one cell of readLight's 20 × 12 grid.
+        spread = max(values) - min(values)
+        assert 60 < min(values) <= max(values) < 115 and spread < 38, (min(values), max(values))
+        for i, value in enumerate(values):
+            if i % 20:
+                assert abs(value - values[i - 1]) < 16, (i, value, values[i - 1])
+            if i >= 20:
+                assert abs(value - values[i - 20]) < 16, (i, value, values[i - 20])
+        spreads.append(spread)
+    return f"idle/peak light spread {spreads[0]:.1f}/{spreads[1]:.1f}"
+
+
+def verify_secondary_color(page):
+    # A small violet subject on a warm cover can disappear in all four
+    # corner averages. Both hues should survive as the light travels.
+    frames = page.evaluate("""() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 48;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#9e5442';
+      ctx.fillRect(0, 0, 48, 48);
+      ctx.fillStyle = '#db7ad7';
+      ctx.fillRect(21, 16, 6, 10);
+      const {pixels} = OtoraPalette.analyze(canvas);
+      return [0, 1.7, 4.3].flatMap(phase => pulseFrames(pixels, phase));
+    }""")
+    for channels in frames:
+        tint = [b - g for b, g in zip(channels[2::3], channels[1::3])]
+        assert sum(v > 20 for v in tint) > len(tint) * .05, "Small violet subject was lost"
+        assert sum(v < -5 for v in tint) > len(tint) * .25, "Warm base was lost"
+
+
+def verify_richness(page):
+    # With motion and pulse off, dragging colour must repaint the real lyric
+    # background immediately, without relying on a beat or a change event.
+    assert page.locator("#pref-visual #ambientRichness").is_visible()
+    result = page.evaluate("""async () => {
+      await configure({motion:false, ambientPulse:0});
+      const cover = document.createElement('canvas');
+      const ctx = cover.getContext('2d');
+      ctx.fillStyle = '#b29486';
+      ctx.fillRect(0, 0, cover.width, cover.height);
+      ctx.fillStyle = '#7e94bb';
+      ctx.fillRect(cover.width / 2, 0, cover.width / 2, cover.height);
+      await Artwork.select(107, async () => cover.toDataURL());
+      const input = $('#ambientRichness'), light = visual.light;
+      const phase = light.phase;
+      const sample = value => {
+        input.value = value;
+        input.dispatchEvent(new Event('input', {bubbles:true}));
+        if (!canvasDirty) throw Error('Colour slider did not trigger paint');
+        visual.settled = paintLight(performance.now());
+        canvasDirty = false;
+        return readLight();
+      };
+      const frames = [0, 100, 200, 100].map(sample);
+      return {frames, stable: phase === light.phase && cfg.ambientPulse === 0 &&
+        light.energy.every(v => v === 0) && cfg.motion === false};
+    }""")
+    assert result["stable"]
+    low, default, high, restored = result["frames"]
+    assert default == restored
+
+    def tint_range(frame):
+        tint = [r - b for r, b in zip(frame[0::3], frame[2::3])]
+        return max(tint) - min(tint)
+
+    span = [tint_range(frame) for frame in (low, default, high)]
+    assert span[0] < 15 and span[1] > 30 and span[2] > span[1] + 10, span
+    return f"0/100/200% tint spread {span}"
+
+
 def verify_brightness(page, level, ink):
     # Leave the actual glass and backdrop visible, sampling behind their text.
     page.add_style_tag(content=".listenBody, #bar > *, #deck > * {visibility: hidden !important}")
@@ -309,10 +401,16 @@ def verify(page, fallback):
     assert not evaluate("listening.classList.contains('noCover')")
     assert evaluate("listening.classList.contains('darkInk')")
     page.locator('#listenTools [data-act="lyricOptions"]').click()
-    level = page.locator("#lyricBrightness")
-    ink = page.locator('[name="lyricInk"]')
+    for name in ("lyricInk", "autoBrightness", "lyricBrightness"):
+        assert not page.locator(f"#pref-lyrics [name={name}]").count()
+    page.locator("#tab-visual", has_text="外观设置").click()
+    level = page.locator("#pref-visual #lyricBrightness")
+    ink = page.locator('#pref-visual [name="lyricInk"]')
+    auto = page.locator("#pref-visual [name=autoBrightness]")
+    assert auto.is_checked()
     level.press("Home")
     wait("!cfg.autoBrightness && cfg.lyricBrightness===0 && !listening.classList.contains('darkInk')")
+    assert not auto.is_checked()
     ink.select_option("black")
     wait("listening.classList.contains('darkInk')")
     level.press("End")
@@ -323,9 +421,13 @@ def verify(page, fallback):
     wait("listening.classList.contains('noCover') && !visual.light.samples")
     verify_brightness(page, level, ink)
     pulse = verify_pulse(page)
+    balance = verify_light_balance(page)
+    verify_secondary_color(page)
+    richness = verify_richness(page)
     assert not evaluate("!!visual.fault")
     print("Canvas 2D" if fallback else "WebGL 2",
-          f"passed: audio response (mean RGB change {delta:.2f}), {pulse}, pause, styles, cover colours, brightness and ink")
+          f"passed: audio response (mean RGB change {delta:.2f}), {pulse}, {balance}, {richness}, "
+          "pause, styles, cover colours, brightness and ink")
 
 
 if __name__ == "__main__":

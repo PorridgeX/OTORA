@@ -14,6 +14,8 @@ from zlib import crc32
 import av
 import numpy as np
 
+from .audio_source import open_audio
+
 
 _BINS = 640
 _BUFFER = _BINS * 128  # Progressive reduction, 320 KiB for peaks or 960 KiB for RMS.
@@ -28,7 +30,7 @@ _VERSION = b"WFP1"
 def _overview(path: Path, *, rms=False) -> list[float]:
     deadline = time.monotonic() + _DEADLINE
     with (
-        path.open("rb") as source,
+        open_audio(path) as source,
         av.open(
             source, options={"protocol_whitelist": "pipe,fd"}, metadata_errors="replace"
         ) as container,

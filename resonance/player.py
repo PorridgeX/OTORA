@@ -12,7 +12,7 @@ import random
 import threading
 import time
 
-from .engine import FADE_FIELDS, Engine, valid_fade_ms, validate_fades
+from .engine import FADE_FIELDS, Engine, migrate_device, valid_fade_ms, validate_fades
 from .media import MediaControls
 
 DEFAULTS = dict(
@@ -40,11 +40,14 @@ DEFAULTS = dict(
     autoBrightness=True,
     lyricBrightness=44,
     ambientPulse=125,
+    ambientRichness=100,
     lyricBlur=100,
     lyricGlow=100,
     lyricInk="auto",
     onlineLyrics=True,
-    estimateWords=True,
+    autoAlignLyrics=True,
+    audioWordTiming=True,
+    hideLyricCredits=True,
     translations=True,
     tray=False,
     spectrum=True,
@@ -59,6 +62,7 @@ _LYRIC_RANGES = {
     "lyricWeight": (range(300, 901, 10), "歌词字重"),
     "lyricBrightness": (range(101), "背景亮度"),
     "ambientPulse": (range(0, 201, 5), "沉浸背景呼吸幅度"),
+    "ambientRichness": (range(0, 201, 5), "沉浸背景色彩丰富度"),
     "lyricBlur": (range(201), "歌词模糊强度"),
     "lyricGlow": (range(201), "歌词高亮流光强度"),
 }
@@ -109,7 +113,8 @@ class Player:
         self.settings["browseLayouts"] = _layouts(self.settings["browseLayouts"])
         if not isinstance(self.settings["coverAccent"], bool):
             self.settings["coverAccent"] = False
-        for key in ("estimateWords", "autoHideLyrics", "onlineLyrics", "autoBrightness", "artistPhotos"):
+        for key in ("audioWordTiming", "autoHideLyrics", "onlineLyrics", "autoAlignLyrics",
+                    "autoBrightness", "artistPhotos", "hideLyricCredits"):
             if not isinstance(self.settings[key], bool):
                 self.settings[key] = DEFAULTS[key]
         for key in _LYRIC_RANGES:
@@ -128,6 +133,8 @@ class Player:
             self.settings["progressStyle"] = DEFAULTS["progressStyle"]
         self.notes = saved["notes"] if isinstance(saved.get("notes"), dict) else {}
         self.engine = engine or Engine()
+        if engine is None:
+            self.settings["device"] = migrate_device(self.settings["device"])
         try:
             self.engine.configure(self.settings)
         except (ValueError, TypeError):
@@ -271,8 +278,8 @@ class Player:
         """Observe a completed splice before changing its prepared queue slot."""
         if s is None:
             s = self.engine.status()
-        if s.get("error") and self._wanted:
-            # Only an explicit play command may restart a failed output.
+        if s.get("error") and not s.get("outputWaiting") and self._wanted:
+            # A decoder fault is terminal. A missing sink can come back.
             self._wanted = False
             self.engine.pause(True)
         if self.cur and s["transitions"] != self.transitions and self.prepared:
@@ -569,12 +576,16 @@ class Player:
                 raise ValueError("封面取色应为开关值")
             if "artistPhotos" in values and not isinstance(values["artistPhotos"], bool):
                 raise ValueError("联网获取艺术家图片应为开关值")
-            if "estimateWords" in values and not isinstance(values["estimateWords"], bool):
-                raise ValueError("逐行歌词估时应为开关值")
+            if "audioWordTiming" in values and not isinstance(values["audioWordTiming"], bool):
+                raise ValueError("音频逐字对齐应为开关值")
+            if "hideLyricCredits" in values and not isinstance(values["hideLyricCredits"], bool):
+                raise ValueError("自动隐藏非演唱信息应为开关值")
             if "autoHideLyrics" in values and not isinstance(values["autoHideLyrics"], bool):
                 raise ValueError("自动隐藏控件应为开关值")
             if "onlineLyrics" in values and not isinstance(values["onlineLyrics"], bool):
                 raise ValueError("自动联网匹配歌词应为开关值")
+            if "autoAlignLyrics" in values and not isinstance(values["autoAlignLyrics"], bool):
+                raise ValueError("自动对齐歌词应为开关值")
             if "autoBrightness" in values and not isinstance(values["autoBrightness"], bool):
                 raise ValueError("自动亮度应为开关值")
             for key, (allowed, label) in _LYRIC_RANGES.items():
@@ -615,7 +626,8 @@ class Player:
     def _play_requested(self, state):
         # Seeking reloads the decoder and briefly stops the audible clock.
         # The button should still offer exactly what the next toggle will do.
-        return bool(self.cur and self._wanted and not state["ended"] and not state.get("error"))
+        return bool(self.cur and self._wanted and not state["ended"]
+                    and (not state.get("error") or state.get("outputWaiting")))
 
     def command(self, action, value=None):
         with self.lock:

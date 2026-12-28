@@ -1,0 +1,289 @@
+/* The lyric editor shares the player's type, accent and cut controls. */
+#modal:is(.cueSettings, .cueSources) {
+  --inset: clamp(16px, 3vw, 24px);
+  width: min(94vw, 488px);
+  max-height: 92vh;
+}
+#modal.cueSearch { width: min(94vw, 650px); }
+:is(.cueSettings,.cueSources:not(.cueSearch)) #fields {
+  padding: 0;
+  overscroll-behavior: contain;
+}
+:is(.cueSettings,.cueSources) #fields > section { padding: 0 var(--inset) 5px; }
+.cueSettings #fields > section:only-child { padding-block: 16px; }
+:is(.cueSettings,.cueSources) #fields > section + section {
+  border-top: 1px solid var(--border);
+  padding-block: 14px 12px;
+  margin-top: 4px;
+}
+:is(.cueSettings,.cueSources) h3 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: var(--sub);
+  letter-spacing: .06em;
+}
+.cueHeading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  background: var(--paper);
+  padding: 14px var(--inset);
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.cueHeading strong { flex: 1 1 35%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; }
+.cueHeading small { max-width: 100%; overflow-wrap: anywhere; }
+.cueSync {
+  position: relative;
+  width: 100%;
+  gap: 12px;
+  margin: 10px 0 6px;
+  padding: 12px 16px;
+  text-align: left;
+}
+.cueSync > span { flex: 1; }
+.cueSync strong { display: block; font-size: 17px; line-height: 1.35; }
+.cueSync small { display: block; margin-top: 2px; font-weight: 550; }
+.cueSync:enabled::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 62px;
+  background: currentColor;
+  opacity: .075;
+  clip-path: polygon(14px 0, 100% 0, 100% 100%, 0 100%);
+  pointer-events: none;
+}
+.cueSync:focus-visible { outline: 2px solid currentColor; outline-offset: -6px; }
+.cueSync:disabled { opacity: 1; color: var(--sub); background: var(--paper); transform: none; }
+.cueSync:disabled > svg:last-child { visibility: hidden; }
+@media (prefers-reduced-motion: no-preference) {
+  .cueSync > svg:last-child { transition: transform .24s var(--ease); }
+  .cueSync:enabled:is(:hover,:focus-visible) > svg:last-child { transform: translateX(4px); }
+  .cueSync:enabled:active { transform: scale(.985); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cueSync:active { transform: none; }
+}
+.cueSetting {
+  display: flex;
+  align-items: center;
+  width: calc(100% + 2 * var(--inset));
+  margin-inline: calc(-1 * var(--inset));
+  padding: 0 var(--inset);
+  gap: 12px;
+  min-height: 50px;
+  text-align: left;
+  font-size: 14px;
+  transition: background-color .18s;
+}
+.cueSetting strong { flex: 1 0 auto; }
+.cueSetting small { font-size: 12px; color: var(--sub); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.cueSetting > svg { flex: none; }
+.cueSetting > svg:last-child { color: var(--sub); transition: transform .22s var(--ease); }
+button.cueSetting:enabled:is(:hover,:focus-visible) { background: var(--shade); }
+button.cueSetting:enabled:hover > svg:last-child { transform: translateX(3px); }
+#cueShift { gap: 12px; }
+#cueShift > div {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
+}
+#cueShift .ib { min-width: 30px; height: 28px; }
+#cueShift > .ib { margin-inline: -7px; }
+#offset { min-width: 90px; font-size: 12px; text-align: center; font-weight: 650; font-variant-numeric: tabular-nums; }
+:is(.cueSettings,.cueSources) .switch { gap: 16px; border: 0; padding-block: 10px; }
+:is(.cueSettings,.cueSources) .switch small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--sub);
+}
+:is(.cueSettings,.cueSources) .switch i { flex: none; }
+:is(.cueSettings:has(#cueBack),.cueSources,.lyricEditor) .dialogHead { padding-left: 12px; gap: 7px; }
+:root:not(.still) :is(.cueSettings,.cueSources,.lyricEditor) #fields { animation: pref-enter .2s var(--ease); }
+@media (height < 660px) {
+  .cueSync { padding-block: 8px; margin: 6px 0 4px; }
+  .cueSetting { min-height: 41px; }
+  .cueHeading { padding-block: 10px; }
+  :is(.cueSettings,.cueSources) .switch { padding-block: 7px; }
+}
+@media (width < 420px) {
+  .cueSync { padding-inline: 10px; gap: 8px; }
+  .cueSetting, #cueShift { gap: 7px; }
+  #cueShift .ib { min-width: 24px; }
+  #offset { min-width: 78px; }
+}
+#modal.lyricEditor {
+  width: min(94vw, 740px);
+  max-height: 94vh;
+  --inset: clamp(14px, 3vw, 24px);
+  --cue-tint: color-mix(in srgb, var(--signal) 20%, var(--panel));
+}
+.lyricEditor #form { height: min(92vh - 57px, 719px); }
+.lyricEditor #fields {
+  display: grid;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0;
+  overflow: hidden;
+  flex: 1;
+}
+.cuePlayer {
+  display: grid;
+  grid-template-columns: 46px minmax(0,1fr);
+  column-gap: 16px;
+  align-items: center;
+  background: var(--paper);
+  padding: 14px var(--inset);
+}
+#cuePlay { grid-row: 1/3; height: 46px; }
+.cueSong { display: flex; align-items: baseline; gap: 6px; }
+.cueSong strong {
+  flex: 1;
+  font-size: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cueSong time { font-weight: 750; }
+.cueSong small, #cueHelp, #cueStatus, .cueNumber { color: var(--sub); }
+.cueSeek { position: relative; height: 32px; }
+.cueSeek svg { width: 100%; height: 100%; display: block; stroke: var(--sub); stroke-width: .56; }
+.cueSeek input {
+  appearance: none;
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  width: 100%;
+  background: linear-gradient(to right, transparent var(--at), color-mix(in srgb, var(--paper) 70%, transparent) var(--at));
+}
+.cueSeek input::-webkit-slider-thumb {
+  appearance: none;
+  height: 30px;
+  width: 4px;
+  background: var(--ink);
+  box-shadow: 0 0 0 2px var(--signal);
+}
+.cueInfo, .cueEdit, .lyricEditor .formEnd, .cueTools { padding-inline: var(--inset); }
+.cueTools { border-top: 1px solid var(--border); padding-block: 10px 0; }
+.cueTools .inline { gap: 5px; }
+.cueTools > .inline .action {
+  gap: 7px;
+  font-weight: 700;
+  border: 1px solid transparent;
+  transition: background-color .18s;
+  background: var(--cue-tint);
+}
+.cueTools > .inline .action:enabled:hover {
+  background: var(--signal);
+  color: #151718;
+}
+.cueInfo { justify-content: space-between; min-height: 38px; gap: 8px; border-bottom: 1px solid var(--border); }
+#cueCoverage { font-variant-numeric: tabular-nums; color: var(--sub); white-space: nowrap; }
+#cueStatus, #cueHelp { font-size: 12px; }
+#cueRows {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 6px 0;
+  outline: none;
+}
+.cueRow {
+  display: grid;
+  grid-template-columns: 26px 92px minmax(0,1fr) 36px;
+  align-items: center;
+  padding: 8px calc(var(--inset) - 7px) 8px var(--inset);
+  gap: clamp(6px, 1.6vw, 14px);
+  min-height: 54px;
+  transition: background-color .2s, box-shadow .2s;
+}
+.cueRow:hover { background: var(--paper); }
+.cueRow.selected { background: var(--cue-tint); box-shadow: inset 4px 0 var(--signal); }
+.cueRow input {
+  width: 100%;
+  background: transparent;
+  border: 1px solid var(--border);
+  padding: 4px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 650;
+}
+.cueRow.inferred input { border-style: dashed; }
+.cueRow input:focus { background: var(--panel); border-color: var(--ink); }
+#cueStatus.invalid, .cueRow input[aria-invalid=true] { color: #ce493d; border-color: currentColor; }
+[data-theme=dark] :is(#cueStatus.invalid,.cueRow input[aria-invalid=true]) { color: #ff998f; }
+.cueText {
+  display: block;
+  text-align: left;
+  overflow-wrap: anywhere;
+  font-weight: 650;
+  font-size: 15px;
+  padding-block: 4px;
+}
+.cueText small { display: block; color: var(--sub); margin-top: 3px; }
+.cueText .creditTag { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 500; }
+.cueRow.credit .cueText { color: var(--sub); }
+.cueWord {
+  background: linear-gradient(to right, var(--ink) var(--fill, 0%), color-mix(in srgb, var(--ink) 42%, transparent) 0%);
+  background-clip: text;
+  color: transparent;
+}
+.cueRow .ib { color: var(--sub); }
+.cueNumber { font-size: 12px; font-weight: 750; text-align: center; }
+.sounding .cueNumber { color: #15171a; background: var(--signal); }
+.sounding .cueText { font-weight: 850; }
+.cueEdit {
+  border-top: 1px solid var(--border);
+  padding-block: 12px;
+  gap: 6px;
+}
+.cueEdit label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--sub);
+}
+.cueEdit input { accent-color: var(--signal); cursor: pointer; margin: 0; }
+#cueSelected { font-size: 13px; font-weight: 700; margin-right: 6px; }
+.lyricEditor .formEnd { padding-block: 13px; }
+.lyricEditor [data-edit=reset] { padding: 0 5px; }
+.lyricEditor .action { padding-inline: 12px; }
+@media (width < 700px) {
+  #cueHelp { display: none; }
+  .cueRow { grid-template-columns: 21px 78px minmax(0,1fr) 30px; }
+  .cueRow input { font-size: 12px; }
+  .cueEdit .ib, .cueRow .ib { min-width: 30px; }
+  .lyricEditor .action { padding-inline: 8px; gap: 4px; }
+}
+@media (width < 590px) {
+  #cueSelected { display: none; }
+  .cueRow { gap: 6px; }
+  .cueText { font-size: 14px; }
+  .cueTools > .inline .action { flex: 1; padding: 0 3px; font-size: 12px; gap: 4px; }
+  .cueTools .action { font-size: 12px; }
+  .cueTools .inline { gap: 4px; }
+  .cueInfo { min-height: 34px; }
+  .cueEdit { gap: 3px; }
+  .cueEdit .action { font-size: 12px; padding-inline: 6px; }
+  .cueEdit [data-edit="mark"] svg { display: none; }
+}
+@media (width < 460px) {
+  .cueTools > .inline .action svg, .cueEdit .spacer { display: none; }
+  .cueEdit { justify-content: space-between; }
+  .cueEdit .action { padding-inline: 4px; }
+  .cueEdit label { gap: 2px; }
+  .lyricEditor .formEnd .action { min-width: 0; }
+}
+@media (height < 550px) {
+  .cuePlayer, .cueEdit, .lyricEditor .formEnd { padding-block: 5px; }
+  .cueRow { min-height: 42px; padding-block: 3px; }
+  .lyricEditor .dialogHead { min-height: 42px; }
+  .lyricEditor #form { height: calc(92vh - 42px); }
+  .cueTools { padding-top: 5px; }
+  .cueTools .action, .cueTools .ib { height: 29px; }
+  .cueInfo { min-height: 28px; }
+}

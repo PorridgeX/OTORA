@@ -90,6 +90,10 @@ function lines() {
 async function loadLyrics(id, revision) {
   const result = await api('lyrics', {id});
   if (snapshot.track?.id !== id || snapshot.lyricRevision !== revision) return;
+  if (result.hideLyricCredits && result.creditLines?.length) {
+    const hidden = new Set(result.creditLines);
+    result.lines = result.lines.filter((_, i) => !hidden.has(i));
+  }
   lyrics = result;
   lines();
 }

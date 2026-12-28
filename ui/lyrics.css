@@ -390,31 +390,31 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   font-weight: var(--lyric-weight, 550);
   opacity: .84;
 }
-.word {
+.wordSlot {
   position: relative;
   display: inline-block;
-  vertical-align: baseline;
+  vertical-align: top;
   max-width: 100%;
   white-space: pre-wrap;
+}
+.word {
+  display: block;
   transform-origin: center 72%;
 }
-.at .word::after {
+/* The glyph can lift and glow without moving or brightening a segment of the line. */
+.at .wordSlot::after {
   content: '';
   position: absolute;
-  left: 0;
+  /* Cover subpixel seams when the parent row is also moving or scaled. */
+  left: -1px;
+  right: 0;
   bottom: .075em;
   height: .104em;
-  width: 100%;
-  transform-origin: left center;
-  scale: var(--word, 0%) 1;
-  background: var(--signal);
-  opacity: .76;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--signal) 76%, var(--score-paper))
+    var(--word, 0%), transparent 0);
   transition: opacity .26s ease;
 }
-.ambientLyrics:not(.skinMotion) .word::after { content: none; }
-.at .word.lit::after {
-  opacity: 1;
-}
+.ambientLyrics:not(.skinMotion) .wordSlot::after { content: none; }
 .at .word:not(.lit, .done) {
   color: color-mix(in srgb, var(--ink) 42%, transparent);
 }
@@ -460,6 +460,122 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   align-items: center;
   mask-image: none;
 }
+#verses.waitingLyrics { padding-block: 0; }
+/* Share the lyric baseline and ink, but stay outside the scrolling mask. */
+#lyricActivity {
+  position: absolute;
+  pointer-events: none;
+  left: var(--page-x);
+  right: var(--gutter);
+  top: 44%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: .56em;
+  color: var(--ink);
+  font-size: clamp(17px, calc(.56 * var(--lyric) + .42vw), 30px);
+  font-weight: var(--lyric-weight, 690);
+  line-height: 1.42;
+  letter-spacing: -.015em;
+  text-wrap: balance;
+  opacity: .84;
+}
+#lyricActivity[hidden] { display: none; }
+#verses.emptyLyrics + #lyricActivity {
+  top: calc(50% + var(--head) * .32 - clamp(50px, 9cqh, 76px));
+}
+#lyricActivity.compact {
+  left: auto;
+  top: calc(var(--head) * .5);
+  max-width: 34vw;
+  font-size: clamp(12px, .88vw, 16px);
+  font-weight: 600;
+  letter-spacing: .015em;
+}
+#lyricActivity.compact > span:nth-child(2) {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+#lyricActivity.matched {
+  z-index: 2;
+  pointer-events: auto;
+  max-width: min(48vw, 48em);
+  opacity: 1;
+}
+/* Keep the right-hand result action above the transparent hover target. */
+#lyricToolZone:has(+ .listenBody #lyricActivity.matched:not([hidden])) {
+  right: 48%;
+}
+#lyricActivity button {
+  padding: 6px 10px;
+  flex-shrink: 0;
+  font-size: .94em;
+  font-weight: 700;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  transition: background-color .18s;
+}
+#lyricActivity button:hover { background: color-mix(in srgb, currentColor 17%, transparent); }
+.ambientLyrics #lyricActivity button { border-radius: 7px; }
+#lyricActivity > span:first-child {
+  display: flex;
+  gap: .1em;
+  color: var(--mark);
+  transform: skewX(-13deg);
+}
+#lyricActivity i {
+  width: .14em;
+  height: .94em;
+  background: currentColor;
+}
+#lyricActivity i:first-child { transform: scaleY(.42); }
+#lyricActivity i:nth-child(2) { --phase: -.94s; }
+#lyricActivity i:nth-child(3) { --phase: -.75s; transform: scaleY(.7); }
+#lyricActivity i:nth-child(4) { --phase: -.52s; transform: scaleY(.32); }
+#lyricActivity:not(.busy) i:nth-child(n+3) { display: none; }
+#lyricActivity:not(.busy) i:first-child { transform: none; background: var(--signal); }
+.ambientLyrics #lyricActivity > span:first-child { color: inherit; transform: none; }
+.ambientLyrics #lyricActivity i { border-radius: 1em; }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not(.still) #lyricActivity {
+    transition: opacity .2s ease, translate .32s var(--ease), color .26s ease;
+    @starting-style { opacity: 0; translate: 0 5px; }
+  }
+  :root:not(.still) #lyricActivity.matched {
+    transition: opacity .2s ease, translate .32s var(--ease), color .26s ease, display .2s allow-discrete;
+  }
+  :root:not(.still) #lyricActivity.matched[hidden] { opacity: 0; translate: 0 -3px; pointer-events: none; }
+  :root:not(.still) #listening:not([inert]) #lyricActivity.busy i {
+    animation: lyricPulse 1.18s var(--phase, 0s) ease-in-out infinite;
+  }
+}
+@keyframes lyricPulse {
+  0%, 100% { transform: scaleY(.32); opacity: .62; }
+  46% { transform: scaleY(1); opacity: 1; }
+}
+@media (aspect-ratio < 1/1) {
+  #lyricActivity:not(.compact) { justify-content: center; }
+}
+@media (width < 720px) {
+  /* Fit beneath the controls in their existing header space. */
+  #lyricActivity.compact {
+    top: calc(var(--head) * .5 + 30px);
+    max-width: 48vw;
+  }
+}
+@media (width < 960px) {
+  #lyricActivity.matched {
+    top: calc(var(--head) * .5 + 34px);
+    max-width: calc(100vw - 2 * var(--gutter));
+  }
+}
+@media (width < 720px) and (aspect-ratio < 1/1) {
+  #lyricActivity.compact {
+    left: var(--gutter);
+    max-width: none;
+    justify-content: center;
+  }
+}
 .blankLrc {
   flex-wrap: wrap;
   padding-left: var(--rail);
@@ -470,8 +586,6 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 .blankLrc .action { font-size: 13px; padding-inline: 9px; }
 .blankLrc .action:is(:hover, :focus-visible) { color: var(--ink); }
 body.lyricsIdle .blankLrc { opacity: 0; }
-.lyricPolicy { color: var(--sub); display: block; margin: 7px 0 14px; }
-.lyricButtons .action { padding-inline: 10px; }
 /* The lyric column stays visible at its true brightness while adjusting. */
 body[data-view='immersive'] #mask:has(#modal.lyricSettings) {
   backdrop-filter: none;
@@ -486,11 +600,6 @@ body[data-view='immersive'] #modal.lyricSettings {
 .lyricSettings .subhead { margin-block: 12px 6px; padding-top: 12px; }
 .lyricSettings #fields p { margin: 0 0 9px; }
 .lyricSettings .inline { gap: 7px; flex-wrap: wrap; }
-.lyricSettings .lyricButtons { margin-bottom: 6px; }
-#lyricTiming .inline { flex-wrap: nowrap; gap: 4px; }
-#lyricTiming .action { padding-inline: 10px; gap: 5px; }
-#lyricTiming .subhead button { height: 30px; }
-#offset { flex: 1; font-size: 13px; text-align: center; font-variant-numeric: tabular-nums; }
 #lyricAppearance .subhead { border: 0; padding: 0; margin-top: 0; }
 #resetAppearance { gap: 5px; color: var(--sub); font-size: 12px; padding: 4px 0 4px 8px; }
 #resetAppearance:hover { color: var(--ink); }
@@ -537,24 +646,15 @@ body[data-view='immersive'] #modal.lyricSettings {
 .lyricQuery .field { margin: 0; }
 .lyricQuery .action { height: 37px; }
 .lyricResult {
-  display: flex;
-  align-items: center;
-  padding-right: 7px;
-  border-top: 1px solid var(--border);
-}
-.lyricResult:hover { background: var(--shade); }
-.lyricResult > button:first-child {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 86px 47px 48px;
+  grid-template-columns: minmax(0, 1fr) 86px 52px auto;
   align-items: center;
   gap: 12px;
-  text-align: left;
-  padding: 12px 9px;
-  flex: 1;
-  min-width: 0;
-  margin-right: 64px;
+  padding: 11px 6px;
+  border-top: 1px solid var(--border);
+  transition: background-color .18s ease;
 }
-.lyricResult > button:first-child:not(:only-child) { margin-right: 0; }
+.lyricResult:is(:hover,:focus-within) { background: var(--shade); }
 .lyricResult span { min-width: 0; }
 .lyricResult :is(strong, small) {
   display: block;
@@ -574,15 +674,19 @@ body[data-view='immersive'] #modal.lyricSettings {
   font-weight: 700;
   vertical-align: 1px;
 }
-.lyricResult .provider, .lyricResult time, .lyricResult b { text-align: center; font-size: 12px; }
-.lyricResult .textOnly {
-  width: 64px;
-  height: 30px;
-  border: 1px solid var(--border);
-  font-size: 12px;
-  font-weight: 650;
+.lyricResult .provider, .lyricResult time { text-align: center; font-size: 12px; }
+.lyricResult time { font-variant-numeric: tabular-nums; }
+.lyricResult .action {
+  height: 32px;
+  padding-inline: 12px;
+  gap: 5px;
+  font-weight: 750;
+  background: color-mix(in srgb, var(--signal) 26%, var(--panel));
+  transition: color .16s, background-color .16s, transform .16s var(--ease);
 }
-.lyricResult .textOnly:hover { background: var(--signal); color: #151819; }
+.lyricResult .action:is(:hover,:focus-visible) { background: var(--signal); color: #151819; }
+.lyricResult .action:focus-visible { box-shadow: inset 0 0 0 2px currentColor; }
+.lyricResult .action:active { transform: scale(.96); }
 #lyricMatches .inline { margin-top: 18px; }
 #lyricCue {
   position: absolute;
@@ -719,7 +823,7 @@ body[data-view='immersive'] #modal.lyricSettings {
   transition: --ambient-light .54s ease;
 }
 .ambientLyrics #sleeve .seat::before, .ambientLyrics #sleeve .seat::after,
-.ambientLyrics #verses .original::before, .ambientLyrics #verses .word::after { opacity: 0; }
+.ambientLyrics #verses .original::before, .ambientLyrics #verses .wordSlot::after { opacity: 0; }
 /* The two backgrounds keep stable bounds while their content changes
    skins. Composite only the upper one and release the unused filters
    after the last frame, even if the direction reversed mid-transition. */
@@ -855,7 +959,7 @@ body[data-view='immersive'] #modal.lyricSettings {
   filter: none;
   transform: none;
 }
-#verses.calibrating .word::after { display: none; }
+#verses.calibrating .wordSlot::after { display: none; }
 #verses.dragging, #verses.dragging button { cursor: grabbing; }
 @media (max-width: 1080px) {
   .lyricModes button { padding-inline: 10px; }
@@ -1093,8 +1197,6 @@ body.ambientView.lyricsIdle, body.lyricsIdle #listening * { cursor: none; }
     margin-left: max(2vw, 22vw - 188px);
   }
   .lyricSettings #fields { padding: 12px 15px; }
-  #lyricTiming .action { padding-inline: 7px; }
-  .lyricSettings .lyricButtons .action { padding-inline: 7px; }
   .lyricSettings .switch { padding-block: 8px; }
 }
 @media (width < 680px) {
@@ -1107,9 +1209,14 @@ body.ambientView.lyricsIdle, body.lyricsIdle #listening * { cursor: none; }
   #lyricCue { gap: 4px; padding: 5px; font-size: 12px; }
   #lyricCue button { padding: 0 7px; height: 32px; gap: 4px; }
   #lyricCue [data-act='cancelCue'] svg { display: none; }
-  .lyricResult > button:first-child { padding-inline: 0; gap: 5px; grid-template-columns: minmax(0,1fr) 75px 40px 44px; }
+  .lyricResult { padding-inline: 0; gap: 8px; grid-template-columns: minmax(0,1fr) 70px 44px auto; }
+  .lyricResult .action { padding-inline: 9px; }
 }
 @media (width < 570px) {
+  .lyricResult { grid-template-columns: minmax(0,1fr) auto auto; gap: 2px 12px; }
+  .lyricResult > span { grid-row: span 2; }
+  .lyricResult .action { grid-column: 3; grid-row: 1 / span 2; }
+  .lyricResult .provider, .lyricResult time { text-align: right; }
   #listenTools .collapse { width: 34px; padding: 0; gap: 0; font-size: 0; }
 }
 @media (height < 540px) {

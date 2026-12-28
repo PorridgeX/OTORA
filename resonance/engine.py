@@ -7,7 +7,7 @@ by replacing a session or its immutable settings. They never open files/devices.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 import ctypes
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -21,6 +21,9 @@ import time
 import av
 import numpy as np
 
+from . import windows_outputs
+from .audio_source import open_audio
+
 try:
     import sounddevice as sd
 except (ImportError, OSError):
@@ -32,6 +35,10 @@ _WINDOW = np.hanning(4096).astype("f")[:, None]
 _RAMP = np.linspace(0, 1, 128, dtype="f")[:, None]
 _FRAME_INDEX = np.arange(4096, dtype="f")[:, None]
 FADE_FIELDS = ("fadeInMs", "fadeOutMs")
+_OUTPUT_POLL = 0.65
+_CALLBACK_TIMEOUT = 2.0
+_pa_lock = threading.RLock()
+_pa_users = 0
 
 
 def valid_fade_ms(value):
@@ -57,18 +64,23 @@ class _Settings:
     preamp: float = 0
     replaygain: bool = False
     eq: tuple = (0,) * 10
-    device: int = -1
+    device: int | str = -1
     fadeInMs: int = 0
     fadeOutMs: int = 0
 
     def changed(self, options):
         validate_fades(options)
         changes = {k: options[k] for k in FADE_FIELDS if k in options}
-        for field, lo, hi in [("volume", 0, 1), ("preamp", -24, 12), ("device", -1, 65535)]:
+        for field, lo, hi in [("volume", 0, 1), ("preamp", -24, 12)]:
             if field in options:
                 changes[field] = _clamp(options[field], lo, hi)
-        if "device" in changes:
-            changes["device"] = int(changes["device"])
+        if "device" in options:
+            device = options["device"]
+            if ((isinstance(device, str) and 0 < len(device) <= 1024)
+                    or (type(device) is int and -1 <= device <= 65535)):
+                changes["device"] = device
+            else:
+                raise ValueError("输出设备标识无效")
         if "eq" in options:
             if len(options["eq"]) != 10:
                 raise ValueError("均衡器需要 10 个增益值")
@@ -81,7 +93,7 @@ class _Settings:
         return self.preamp + (track.gain_db if track and self.replaygain else 0)
 
 
-def _outputs():
+def _portaudio_outputs():
     if sd is None:
         return []
     try:
@@ -112,17 +124,101 @@ def _outputs():
     return [d for d in result if d["api"] in ("MME", "Windows DirectSound")]
 
 
+def _outputs():
+    # Controls read Windows directly. PortAudio indexes are a snapshot and
+    # must never be refreshed from a WebView thread or during a callback.
+    if os.name == "nt" and sd is not None:
+        try:
+            return windows_outputs.endpoints()
+        except OSError as exc:
+            # An endpoint may disappear between EnumAudioEndpoints and
+            # GetValue. Never route to a stale PortAudio index on that race.
+            raise _ProbeFailed("正在重新检测音频设备") from exc
+    with _pa_lock:
+        return _portaudio_outputs()
+
+
+def migrate_device(device):
+    """Translate an older session's numeric WASAPI preference once at startup."""
+    if os.name != "nt" or sd is None or type(device) is not int or device < 0:
+        return device
+    with _pa_lock:
+        for item in _portaudio_outputs():
+            if item["id"] == device and "WASAPI" in item["api"]:
+                try:
+                    return windows_outputs.endpoint_id(sd, device)
+                except OSError:
+                    break
+    return -1
+
+
+class _OutputUnavailable(RuntimeError):
+    """The audio route failed. Keep the user's play request pending."""
+
+
+class _ProbeFailed(_OutputUnavailable):
+    """The system list is inconclusive. Leave a healthy stream alone."""
+
+
+class _RouteChanged(Exception):
+    """Rebuild the decoder after closing the current stream."""
+
+
 def _select(settings):
     devices = _outputs()
     if not devices:
-        raise RuntimeError("没有可用的播放设备，请连接扬声器或耳机后重试")
-    if settings.device == -1:
-        device = next((d for d in devices if d["default"]), devices[0])
-    else:
-        device = next((d for d in devices if d["id"] == settings.device), None)
-        if device is None:
-            raise RuntimeError("所选播放设备不可用，请在音频设置中切换设备")
-    return device
+        raise _OutputUnavailable("正在等待可用的播放设备，连接后将自动继续")
+    if settings.device != -1:
+        match = next((d for d in devices if d["id"] == settings.device), None)
+        if match:
+            return match
+        if isinstance(settings.device, int):
+            raise _OutputUnavailable("所选播放设备不可用，请在音频设置中切换设备")
+    # Retain the pinned endpoint in the settings so it wins again on replug.
+    return next((d for d in devices if d["default"]), devices[0])
+
+
+def _route(device):
+    return device["id"], device["sampleRate"], device["channels"]
+
+
+def _find_portaudio_device(endpoint):
+    for item in _portaudio_outputs():
+        if "WASAPI" not in item["api"]:
+            continue
+        try:
+            if windows_outputs.endpoint_id(sd, item["id"]) == endpoint:
+                return item
+        except OSError:
+            continue  # an endpoint may disappear while enumerating
+    return None
+
+
+@contextmanager
+def _claim_output(device, refresh=False):
+    """Only the decoder may renew PortAudio's process-wide device snapshot."""
+    global _pa_users
+    with _pa_lock:
+        if isinstance(device["id"], str):
+            item = None if refresh else _find_portaudio_device(device["id"])
+            if not item or _route(item)[1:] != _route(device)[1:]:
+                if _pa_users or sd is None or sd._initialized > 1:
+                    raise _OutputUnavailable("正在等待音频设备刷新")
+                # sounddevice 0.5.6's bundled PortAudio doesn't support live
+                # WASAPI list updates. Close the last stream *before* this.
+                if sd._initialized:
+                    sd._terminate()
+                sd._initialize()
+                item = _find_portaudio_device(device["id"])
+                if not item:
+                    raise _OutputUnavailable("音频设备正在连接，将自动重试")
+            device = item
+        _pa_users += 1
+    try:
+        yield device
+    finally:
+        with _pa_lock:
+            _pa_users -= 1
 
 
 def _equalizer(rate, layout, bands):
@@ -150,7 +246,7 @@ def _decode(track, session):
     """Yield metadata readiness, then chunks of interleaved float PCM."""
     # Pass local file handles, never user text as an FFmpeg protocol/URL.
     with (
-        open(track.path, "rb") as source,
+        open_audio(track.path) as source,
         av.open(
             source, options={"protocol_whitelist": "pipe,fd"}, metadata_errors="replace"
         ) as container,
@@ -298,9 +394,15 @@ class _Session:
         self.latency = 0.0
         self.fault = ""
         self.device = self.error = ""
+        self.route = None
         self.dac_until = 0.0
         self.ended = self.cancelled = self.draining = False
         self.loading = True
+        self.output_issue = ""
+        self.wait_position = None
+        self.refresh_output = False
+        self.retry_delay = 0.0
+        self.last_callback = 0.0
         self.meter = _Meter()
         self.last_gain = None
         self.ramp = np.empty_like(_RAMP)
@@ -327,7 +429,7 @@ class _Session:
         if limit_ms is not None:
             n = min(n, round(self.rate * limit_ms / 1000), self.current.produced - self.current.consumed)
         if (n > 1 and self.current.consumed and not
-                (self.paused or self.loading or self.draining or self.ended or self.error or self.fault)):
+                (self.paused or self.loading or self.draining or self.ended or self.error or self.output_issue or self.fault)):
             start = self.transport.level() if self.transport else 1.0
             self.transport = _Transition(n, start, 0.0)
             # A disconnected sink may stop calling us. Bound the worker's wait.
@@ -398,6 +500,7 @@ class _Session:
         self.last_gain = gain
 
     def callback(self, out, frames, timing, flags):
+        self.last_callback = time.monotonic()
         try:
             self._render(out, frames, timing, flags)
             if self.cancelled or (self.paused and not self.transport):
@@ -532,12 +635,17 @@ class Engine:
         self._settings = _Settings()
         self._session = None
         self._retiring = None
+        self._last_devices = []
         self._closed = False
         self._worker = threading.Thread(target=self._loop, name="PCM decoder", daemon=True)
         self._worker.start()
 
     def devices(self):
-        return _outputs()
+        try:
+            self._last_devices = _outputs()
+        except _ProbeFailed:
+            pass
+        return self._last_devices
 
     def _cancel_tail(self):
         if self._retiring:
@@ -580,7 +688,9 @@ class Engine:
         old = self._session
         track = old.current
         if at is None:
-            at = track.position(old.rate)
+            at = old.wait_position
+        if at is None:
+            at = max(track.start, track.position(old.rate) - max(0, old.dac_until - time.perf_counter()))
         new = _Track(track.path, track.gain_db, at, track.transitions)
         new.request = track.request
         new.duration = track.duration
@@ -596,7 +706,9 @@ class Engine:
             session = self._session
             if not session:
                 return
-            if not paused and (session.ended or session.draining or session.error):
+            if session.output_issue:
+                self._restart(paused=paused)
+            elif not paused and (session.ended or session.draining or session.error):
                 self._restart(0 if session.ended or session.draining else None, False)
             else:
                 if not paused and session.paused and not session.rate:
@@ -648,7 +760,7 @@ class Engine:
             active = bool(
                 session
                 and session.rate
-                and not (session.loading or session.paused or session.ended or session.error)
+                and not (session.loading or session.paused or session.ended or session.error or session.output_issue)
             )
             position = track.position(session.rate) if track else 0.0
             # The button changes immediately, but lyrics and the resume point
@@ -658,6 +770,8 @@ class Engine:
             if active or fading:
                 lead = max(0.0, session.dac_until - time.perf_counter())
                 position = max(track.start, position - lead)
+            if session and session.wait_position is not None:
+                position = session.wait_position
             result = dict(
                 path=track.path if track else "",
                 transitions=track.transitions if track else 0,
@@ -667,7 +781,8 @@ class Engine:
                 fadingOut=fading,
                 loading=bool(session and session.loading),
                 ended=bool(session and session.ended),
-                error=session.error if session else "",
+                error=(session.error or session.output_issue) if session else "",
+                outputWaiting=bool(session and session.output_issue and not session.error),
                 sampleRate=session.rate if session else 0,
                 sourceRate=track.source_rate if track else 0,
                 device=session.device if session else "",
@@ -703,11 +818,19 @@ class Engine:
                     continue
                 try:
                     self._play(session)
+                except _RouteChanged:
+                    with self._lock:
+                        if self._session is session and not session.cancelled:
+                            self._restart()
                 except Exception as exc:
-                    if session.fault:
-                        session.paused = True
-                    session.error = _message(exc)
-                    session.loading = False
+                    if not session.fault and (isinstance(exc, _OutputUnavailable)
+                                              or sd is not None and isinstance(exc, sd.PortAudioError)):
+                        self._recover_output(session, exc)
+                    else:
+                        if session.fault:
+                            session.paused = True
+                        session.error = _message(exc)
+                        session.loading = False
                 finally:
                     with self._lock:
                         if self._retiring is session:
@@ -716,11 +839,48 @@ class Engine:
             if com:
                 ctypes.windll.ole32.CoUninitialize()
 
+    def _recover_output(self, session, error):
+        # A disappearing sink can stop callbacks before Windows publishes
+        # its replacement. Keep the audible clock still, even over long gaps.
+        with self._lock:
+            if session is not self._session or session.cancelled:
+                return
+            if session.paused:
+                self._restart(paused=True)
+                return
+            session.wait_position = max(session.current.start, session.current.position(session.rate)
+                                        - max(0, session.dac_until - time.perf_counter()))
+            session.output_issue = str(error) if isinstance(error, _OutputUnavailable) else "音频输出已断开，正在重连"
+            session.loading = False
+        # On ordinary unplug the replacement may be available immediately.
+        # Don't keep rebuilding PortAudio if a driver is busy (e.g. another
+        # program has exclusive access). Still notice a new route promptly.
+        delay = 0.12 if session.last_callback else _OUTPUT_POLL
+        retry_at = time.monotonic() + session.retry_delay
+        while not session.cancelled:
+            self._wait(delay)
+            if session.cancelled:
+                return
+            delay = _OUTPUT_POLL
+            try:
+                device = _select(session.settings)
+            except _OutputUnavailable:
+                continue
+            if time.monotonic() < retry_at and session.route == _route(device):
+                continue
+            with self._lock:
+                if session is self._session and not session.cancelled:
+                    self._restart()
+                    self._session.refresh_output = True
+                    self._session.output_issue = session.output_issue
+                    self._session.retry_delay = min(5, 2 * session.retry_delay + _OUTPUT_POLL)
+                return
+
     def _play(self, session):
         with closing(_Producer(session)) as producer:
             next(producer.decoder)  # only read metadata until playback starts
             stream = None
-            try:
+            with ExitStack() as sink:
                 while not session.cancelled:
                     if session.fault:
                         raise RuntimeError(session.fault)
@@ -739,7 +899,7 @@ class Engine:
                             continue
                         if stream:
                             stream.stop()
-                            stream.close()
+                            sink.close()
                             stream = None
                         with self._lock:
                             if session is not self._session:
@@ -754,6 +914,12 @@ class Engine:
                     if stream is None:
                         session.loading = True
                         device = _select(session.settings)
+                        # A paused decoder may still hold PCM at the old rate.
+                        if session.route is not None and session.route != _route(device):
+                            raise _RouteChanged
+                        session.route = _route(device)
+                        device = sink.enter_context(_claim_output(device, session.refresh_output))
+                        session.refresh_output = False
                         session.channels = device["channels"]
                         session.device = device["name"]
                         session.rate = device["sampleRate"]
@@ -769,18 +935,23 @@ class Engine:
                         while not session.cancelled and not session.paused and producer.fill():
                             pass
                         if session.cancelled or session.paused:
+                            sink.close()
                             continue
-                        stream = _open_stream(session, device)
+                        stream = sink.enter_context(closing(_open_stream(session, device)))
                         if session.cancelled or session.paused:
-                            stream.close()
+                            sink.close()
                             stream = None
                             continue
+                        started = time.monotonic()
                         stream.start()
+                        check_at = started + _OUTPUT_POLL
                         if session.cancelled or session.paused:
-                            stream.close()
+                            sink.close()
                             stream = None
                             continue
                         session.latency = getattr(stream, "latency", 0.0)
+                        session.output_issue = ""
+                        session.retry_delay = 0.0
                         session.loading = False
                     if not session.draining and producer.fill():
                         continue
@@ -790,13 +961,24 @@ class Engine:
                         if session.fault:
                             raise RuntimeError(session.fault)
                         if not session.draining:
-                            raise RuntimeError("音频设备意外停止，请重新选择输出设备")
+                            raise _OutputUnavailable("音频输出已断开，正在重连")
                         session.ended = True
                         return
+                    now = time.monotonic()
+                    if now >= check_at:
+                        check_at = now + _OUTPUT_POLL
+                        if now - max(started, session.last_callback) > _CALLBACK_TIMEOUT:
+                            if session.draining:
+                                session.ended = True
+                                return
+                            raise _OutputUnavailable("音频设备无响应，正在重连")
+                        if not session.draining:
+                            try:
+                                if _route(_select(session.settings)) != session.route:
+                                    raise _RouteChanged
+                            except _ProbeFailed:
+                                pass
                     self._wait(0.016)
-            finally:
-                if stream:
-                    stream.close()
 
 
 def _message(exc):
@@ -827,4 +1009,4 @@ def _open_stream(session, device):
             callback=session.callback,
         )
     except sd.PortAudioError as exc:
-        raise RuntimeError("无法打开音频设备，请检查连接或切换输出") from exc
+        raise _OutputUnavailable("无法打开音频设备，正在重试，可在调音台切换输出") from exc

@@ -13,6 +13,8 @@ from urllib.parse import urlencode
 
 from PIL import Image, ImageOps
 
+from . import __version__
+
 _PLACEHOLDERS = {
     "unknown",
     "unknown artist",
@@ -45,7 +47,7 @@ def _read(host, path, limit):
     conn = HTTPSConnection(host, timeout=4)
     try:
         conn.request(
-            "GET", path, headers={"User-Agent": "OTORA/0.1 (Windows desktop player)"}
+            "GET", path, headers={"User-Agent": f"OTORA/{__version__} (Windows desktop player)"}
         )
         res = conn.getresponse()
         if res.status != 200 or (res.length or 0) > limit:

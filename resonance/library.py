@@ -23,6 +23,8 @@ import unicodedata
 import mutagen
 from PIL import Image, ImageOps
 
+from .audio_source import open_audio
+
 
 EXTENSIONS = frozenset(
     (
@@ -367,7 +369,7 @@ def _probe(path: Path, size: int, root=None):
 
         try:
             with (
-                path.open("rb") as handle,
+                open_audio(path) as handle,
                 av.open(
                     handle, options={"protocol_whitelist": "pipe,fd"}, metadata_errors="replace"
                 ) as container,

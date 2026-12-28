@@ -79,11 +79,11 @@ class OnlineBridgeTests(unittest.TestCase):
 
     def test_manual_refresh_and_selection_while_auto_off_then_read_offline(self):
         self.call("config", onlineLyrics=False)
-        listing = self.call("onlineLyrics", id=self.current, refresh=True)
+        listing = self.call("onlineLyrics", id=self.current, manual=True, refresh=True)
         self.assertEqual(listing["status"], "choices")
         self.assertEqual(listing["candidates"][0]["id"], 75)
         self.assertFalse(self.call("lyrics", id=self.current)["lines"])
-        chosen = self.call("onlineLyrics", id=self.current, choice=75)
+        chosen = self.call("onlineLyrics", id=self.current, manual=True, choice=75)
         self.assertEqual(chosen["status"], "matched")
         self.call("note", id=self.current, offset=0.137)
         self.reopen()
@@ -111,27 +111,121 @@ class OnlineBridgeTests(unittest.TestCase):
             self.assertEqual(self.call("lyrics", id=self.other)["offset"], 0.157)
         self.search.assert_not_called()
 
-    def test_automatic_first_version_and_user_correction_survive_restart(self):
+    def test_conflicting_plain_versions_auto_apply_best_and_manual_choice_survives_restart(self):
         self.search.return_value = [
-            dict(id=37, trackName="虚构样本", artistName="甲", duration=3, plainLyrics="第二个候选"),
+            dict(id=37, trackName="虚构样本", artistName="测试组", duration=3, plainLyrics="第二个候选"),
             dict(id=42, trackName="虚构样本", artistName="乙", duration=2, plainLyrics="第一个候选"),
         ]
         automatic = self.call("onlineLyrics", id=self.current)
         self.assertEqual(automatic["status"], "matched")
-        self.assertEqual(automatic["lyrics"]["lines"][0]["text"], "第一个候选")
-        self.assertEqual(automatic["lyrics"]["versionId"], 42)
-        self.assertFalse(automatic["lyrics"]["synced"])
-        listing = self.call("onlineLyrics", id=self.current, refresh=True)
+        self.assertTrue(automatic["approximate"])
+        self.assertEqual([item["id"] for item in automatic["candidates"]], [42, 37])
+        doc = automatic["lyrics"]
+        self.assertEqual(doc["versionId"], 42)
+        self.assertFalse(doc["manualChoice"])
+        self.assertFalse(doc["synced"])
+        self.assertTrue(doc["timingKey"])
+        self.assertTrue(doc["analysisKey"])
+        listing = self.call("onlineLyrics", id=self.current, refresh=True, manual=True)
         self.assertEqual(listing["status"], "choices")
         self.assertEqual([item["id"] for item in listing["candidates"]], [42, 37])
-        self.assertEqual(self.call("lyrics", id=self.current)["lines"], automatic["lyrics"]["lines"])
-        self.call("onlineLyrics", id=self.current, choice=37)
+        self.assertNotIn("lyrics", listing)
+        self.assertEqual(self.call("lyrics", id=self.current)["timingKey"], doc["timingKey"])
+        choice = self.call("onlineLyrics", id=self.current, choice=37, manual=True)["lyrics"]
+        self.assertTrue(choice["manualChoice"])
+        self.assertNotEqual(choice["timingKey"], doc["timingKey"])
         self.search.reset_mock()
         self.reopen()
         saved = self.call("onlineLyrics", id=self.current)
         self.assertEqual(saved["lyrics"]["lines"][0]["text"], "第二个候选")
         self.assertEqual(saved["lyrics"]["versionId"], 37)
+        self.assertTrue(saved["lyrics"]["manualChoice"])
         self.search.assert_not_called()
+
+    def test_close_timed_cover_wins_automatically_but_manual_version_stays_selected(self):
+        original = self.search.return_value[0]
+        self.search.return_value = [
+            dict(original, duration=26),
+            dict(original, id=76, syncedLyrics=None, plainLyrics="测试文本"),
+            dict(original, id=77, artistName="翻唱者", duration=1.5),
+        ]
+        automatic = self.call("onlineLyrics", id=self.current)
+        self.assertEqual(automatic["status"], "matched")
+        self.assertEqual(automatic["lyrics"]["versionId"], 77)
+        self.assertFalse(automatic["lyrics"]["manualChoice"])
+        self.assertEqual([item["id"] for item in automatic["candidates"]], [77, 76, 75])
+        self.assertEqual(self.call("lyrics", id=self.current)["versionId"], 77)
+        self.search.reset_mock()
+        manual = self.call("onlineLyrics", id=self.current, manual=True, choice=75)["lyrics"]
+        self.assertTrue(manual["manualChoice"])
+        self.assertTrue(manual["synced"])
+        self.assertEqual(manual["versionId"], 75)
+        self.reopen()
+        self.assertEqual(self.call("onlineLyrics", id=self.current)["lyrics"]["versionId"], 75)
+        self.search.assert_not_called()
+
+    def test_conflicting_live_version_uses_local_analysis_until_explicitly_selected(self):
+        self.search.return_value[0].update(trackName="虚构样本 (Live)")
+        self.call("config", autoAlignLyrics=True, audioWordTiming=False)
+        result = self.call("onlineLyrics", id=self.current)
+        self.assertEqual(result["status"], "matched")
+        self.assertTrue(result["approximate"])
+        doc = result["lyrics"]
+        self.assertTrue(doc["autoPlain"])
+        self.assertFalse(doc["synced"])
+        self.assertFalse(doc["manualChoice"])
+        self.assertNotIn("manualPlain", doc)
+        self.assertTrue(result["candidates"][0]["synced"])
+        self.search.reset_mock()
+        with patch("resonance.lyric_alignment.align_audio", return_value=[0.35]) as estimate:
+            aligned = self.call("lyricTiming", id=self.current, action="auto", key=doc["analysisKey"])
+        estimate.assert_called_once()
+        self.assertTrue(aligned["autoAligned"])
+        self.assertEqual(aligned["lines"][0]["start"], 0.35)
+        self.assertEqual(aligned["timingKey"], doc["timingKey"])
+        chosen = self.call("onlineLyrics", id=self.current, choice=75, manual=True)["lyrics"]
+        self.assertTrue(chosen["manualChoice"])
+        self.assertTrue(chosen["synced"])
+        self.assertNotIn("autoPlain", chosen)
+        self.assertEqual(chosen["lines"][0]["start"], 0.2)
+        self.reopen()
+        self.assertEqual(self.call("lyrics", id=self.current), chosen)
+        self.search.assert_not_called()
+
+    def test_alternate_timing_allows_automatic_analysis_but_legacy_manual_plain_does_not(self):
+        self.search.return_value = [dict(id=7, trackName="虚构样本", artistName="测试组",
+                                         duration=7, syncedLyrics="[00:00.2]模拟行\n[00:00.6]模拟行乙")]
+        self.call("config", autoAlignLyrics=True)
+        result = self.call("onlineLyrics", id=self.current)
+        self.assertEqual(result["status"], "matched")
+        self.assertTrue(result["approximate"])
+        self.assertEqual([hit["id"] for hit in result["candidates"]], [7])
+        doc = result["lyrics"]
+        self.assertFalse(doc["synced"])
+        self.assertTrue(doc["analysisKey"])
+        self.assertEqual(self.call("lyrics", id=self.current)["analysisKey"], doc["analysisKey"])
+        manual = self.call("onlineLyrics", id=self.current, choice=7, plain=True)["lyrics"]
+        self.assertFalse(manual["synced"])
+        self.assertTrue(manual["manualPlain"])
+        self.assertNotIn("analysisKey", manual)
+
+    def test_comparing_versions_is_visible_only_during_local_audio_analysis(self):
+        self.search.return_value[0].update(
+            duration=6, syncedLyrics="\n".join(f"[00:00.{i}]样本行{i}" for i in range(1, 7)))
+
+        def compare(*args):
+            job = self.call("status")["lyricJob"]
+            self.assertEqual(job["phase"], "comparing")
+            self.assertEqual(job["id"], self.current)
+            raise ValueError("本机音频不可用")
+
+        with patch("resonance.lyric_alignment.audio_features", side_effect=compare) as decode:
+            result = self.call("onlineLyrics", id=self.current)
+            decode.assert_called_once()
+        self.assertNotIn("lyricJob", self.call("status"))
+        self.assertTrue(result["approximate"])
+        self.assertTrue(result["lyrics"]["autoPlain"])
+        self.assertEqual(result["lyrics"]["versionId"], 75)
 
     def test_sidecar_and_manual_override_take_priority_even_over_cached_lyrics(self):
         self.call("onlineLyrics", id=self.current)
@@ -151,14 +245,97 @@ class OnlineBridgeTests(unittest.TestCase):
         self.assertEqual(result["lyrics"]["lines"][0]["text"], "手动行")
         self.search.assert_not_called()
 
+    def test_explicit_online_pick_keeps_local_attachment_and_edits_independent(self):
+        self.call("config", onlineLyrics=False)
+        local = self.home / "local.lrc"
+        local.write_text("[00:00.1]已关联", encoding="utf-8")
+        with patch.object(self.api, "_dialog", return_value=[str(local)]):
+            doc = self.call("lyrics", id=self.current, select=True)
+        self.call("lyricTiming", id=self.current, action="save", starts=[0.15], key=doc["timingKey"])
+        self.call("note", id=self.current, offset=0.08)
+        original = self.call("lyrics", id=self.current)
+        self.assertTrue(original["canSearchOnline"])
+        self.assertFalse(original["canSearch"])
+        self.assertEqual(self.call("onlineLyrics", id=self.current, refresh=True)["status"], "local")
+        self.search.assert_not_called()
+        listing = self.call("onlineLyrics", id=self.current, manual=True, refresh=True)
+        self.assertEqual(listing["status"], "choices")
+        self.assertEqual(self.call("lyrics", id=self.current), original)
+        self.assertEqual(self.call("onlineLyrics", id=self.current, manual=True, choice=76)["status"], "none")
+        self.assertEqual(self.call("lyrics", id=self.current), original)
+
+        revision = self.api._lyric_revision
+        chosen = self.call("onlineLyrics", id=self.current, manual=True, choice=75)["lyrics"]
+        self.assertGreater(self.api._lyric_revision, revision)
+        self.assertTrue(chosen["preferOnline"])
+        self.assertTrue(chosen["canSearchOnline"])
+        self.assertFalse(chosen["canSearch"])
+        self.assertEqual(chosen.get("offset", 0), 0)
+        self.assertEqual(chosen["lines"][0]["text"], "模拟行")
+        self.assertEqual(self.call("lyrics", id=self.current), chosen)
+        analyzed = self.call("lyricTiming", id=self.current, action="auto", key=chosen["analysisKey"])
+        self.assertNotIn("analysisKey", analyzed)
+        self.assertEqual(analyzed["lines"], chosen["lines"])
+        self.call("lyricTiming", id=self.current, action="save", starts=[0.35], key=chosen["timingKey"])
+        self.reopen()
+        saved = self.call("lyrics", id=self.current)
+        self.assertTrue(saved["preferOnline"])
+        self.assertEqual(saved["lines"][0]["start"], 0.35)
+        self.assertEqual(saved["lines"][0]["text"], "模拟行")
+        self.assertEqual(saved["file"], str(local))
+        self.assertEqual(self.search.call_count, 1)
+        self.call("lyrics", id=self.current, useLocal=True, offset=0)
+        self.reopen()
+        restored = self.call("lyrics", id=self.current)
+        self.assertEqual(restored["file"], str(local))
+        self.assertEqual(restored["lines"], original["lines"])
+        self.assertFalse(restored.get("preferOnline"))
+        self.assertEqual(local.read_text(encoding="utf-8"), "[00:00.1]已关联")
+
+    def test_new_attachment_supersedes_online_pick_and_reset_goes_back_to_sidecar(self):
+        sidecar = Path(self.song["path"]).with_suffix(".lrc")
+        sidecar.write_text("[00:00.1]本地匹配", encoding="utf-8")
+        self.call("onlineLyrics", id=self.current, manual=True, refresh=True)
+        self.call("onlineLyrics", id=self.current, manual=True, choice=75)
+        doc = self.call("lyrics", id=self.current)
+        self.assertTrue(doc["synced"])
+        self.assertTrue(doc["manualChoice"])
+        self.assertTrue(doc["preferOnline"])
+        with patch.object(self.api, "_dialog", return_value=None):
+            self.assertEqual(self.call("lyrics", id=self.current, select=True), doc)
+        another = self.home / "another.lrc"
+        another.write_text("[00:00.2]另一行", encoding="utf-8")
+        with patch.object(self.api, "_dialog", return_value=[str(another)]):
+            selected = self.call("lyrics", id=self.current, select=True)
+        self.assertFalse(selected.get("preferOnline"))
+        self.assertEqual(selected["lines"][0]["text"], "另一行")
+        self.call("onlineLyrics", id=self.current, manual=True, choice=75)
+        plain = self.call("lyrics", id=self.current, reset=True, offset=0)
+        self.assertFalse(plain.get("preferOnline"))
+        self.assertNotIn("file", plain)
+        self.assertEqual(plain["lines"][0]["text"], "本地匹配")
+        self.assertEqual(sidecar.read_text(encoding="utf-8"), "[00:00.1]本地匹配")
+
+    def test_uncached_online_choice_never_overwrites_local_preference(self):
+        Path(self.song["path"]).with_suffix(".lrc").write_text("[00:00.1]未改动", encoding="utf-8")
+        self.call("onlineLyrics", id=self.current, manual=True, refresh=True)
+        self.call("note", id=self.current, offset=0.02)
+        original = self.call("lyrics", id=self.current)
+        with patch.object(Path, "replace", side_effect=OSError("unavailable")):
+            result = self.call("onlineLyrics", id=self.current, manual=True, choice=75)
+        self.assertFalse(result["cached"])
+        self.assertNotIn("preferOnline", result["lyrics"])
+        self.assertEqual(self.call("lyrics", id=self.current), original)
+
     def test_manual_search_is_separate_from_library_tags_and_automatic_metadata(self):
         self.search.return_value = [dict(id=23, trackName="正确曲名", artistName="演示",
                                          duration=2, syncedLyrics="[00:00.1]手动测试")]
         original = self.api._lib.get(self.current)
-        self.call("onlineLyrics", id=self.current, refresh=True, query=dict(title="正确曲名", artist=""))
+        self.call("onlineLyrics", id=self.current, refresh=True, manual=True, query={"title": "正确曲名", "artist": ""})
         self.search.assert_called_once_with("正确曲名", "")
-        chosen = self.call("onlineLyrics", id=self.current, choice=23, plain=True)
-        self.assertFalse(chosen["lyrics"]["synced"])
+        chosen = self.call("onlineLyrics", id=self.current, manual=True, choice=23)
+        self.assertTrue(chosen["lyrics"]["synced"])
+        self.assertTrue(chosen["lyrics"]["manualChoice"])
         self.assertEqual(self.api._lib.get(self.current)["title"], original["title"])
         self.assertEqual(self.call("lyrics", id=self.current)["lines"][0]["text"], "手动测试")
 
@@ -172,7 +349,11 @@ class OnlineBridgeTests(unittest.TestCase):
             patch.object(self.api._lib, "get", return_value=dict(self.song, missing=True)),
         ):
             with guard:
-                self.assertFalse(self.call("lyrics", id=self.current)["canSearch"])
+                doc = self.call("lyrics", id=self.current)
+                self.assertFalse(doc["canSearch"])
+                self.assertFalse(doc["canSearchOnline"])
+                self.assertEqual(self.call("onlineLyrics", id=self.current, refresh=True, manual=True)["status"],
+                                 "unavailable")
                 result = self.call("onlineLyrics", id=self.current, refresh=True)
                 self.assertEqual(result["status"], "unavailable")
         self.search.assert_not_called()

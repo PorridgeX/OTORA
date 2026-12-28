@@ -43,6 +43,13 @@ _LYRIC_TAG = re.compile(
 )
 _MILLI_LINE = re.compile(r"\[(\d{1,10}),(\d{1,10})\]")
 _MILLI_WORD = re.compile(r"\((\d{1,10}),(\d{1,10})(?:,(-?\d{1,5}))?\)")
+_KANA = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9d]")
+_HAN = re.compile(r"[\u3400-\u9fff]")
+# A single shared kanji (的, 在, 和, ...) is not evidence of a language change.
+_MANDARIN = re.compile(
+    r"[你她它们們这這吗嗎呢吧啊没还过么麼让说对该见爱听开样时风给从为连门边经将]"
+    r"|我們|不是|還是|為了|沒有|我的|忘了"
+)
 
 
 @dataclass(slots=True)
@@ -313,8 +320,7 @@ def _ttml(text: str, duration: float) -> dict:
     return _finish(cues, duration) if cues else _plain(plain)
 
 
-def parse_lyrics(text: str, duration: float = 0) -> dict:
-    """Parse decoded lyrics without touching the filesystem. Untimed lines stay untimed."""
+def _parse_lyrics(text: str, duration: float) -> dict:
     if not text or len(text) > _MAX_SIZE:
         return _empty()
     text = text.lstrip("\ufeff \r\n\t").rstrip("\x00")
@@ -364,6 +370,63 @@ def parse_lyrics(text: str, duration: float = 0) -> dict:
     return result if result["lines"] else _plain(plain)
 
 
+def _separate_translations(doc: dict) -> dict:
+    """Recognize repeated original + Chinese columns after explicit translations merge."""
+    if not doc["synced"]:
+        return doc
+    rows = [row for row in doc["lines"] if not row["words"] and not row["translations"]]
+    if len(rows) < 3:
+        return doc
+    japanese, english = [], []
+    for row in rows:
+        text = row["text"]
+        if len(text) > 512 or not _HAN.search(text):
+            continue
+        # A source or a translation may contain several space-separated phrases.
+        # Start the second column at the first Han block after the last kana.
+        kana = False
+        cut = None
+        for block in re.finditer(r"\S+", text):
+            if _KANA.search(block[0]):
+                kana, cut = True, None
+            elif cut is None and _HAN.search(block[0]):
+                cut = block.start()
+        if not cut:
+            continue
+        original, translation = text[:cut].rstrip(), text[cut:]
+        if kana:
+            group = japanese
+            substantial = len(_KANA.findall(original)) >= 2
+        else:
+            # Reject isolated English interjections and Chinese with English inserts.
+            latin = original.replace("’", "'")
+            if not latin.isascii() or len(re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)*", latin)) < 3:
+                continue
+            if re.search(r"[A-Za-z]", translation):
+                continue
+            group = english
+            substantial = True
+        evidence = substantial and len(_HAN.findall(translation)) >= 3 and bool(_MANDARIN.search(translation))
+        group.append((row, original, translation, evidence))
+
+    for group in (japanese, english):
+        # A kanji-only ending is normal in Japanese. Require several distinct
+        # Mandarin phrases and a consistent pattern across the song, not repeats.
+        if len(group) * 2 <= len(rows) or len({s for _, s, _, _ in group}) < 3:
+            continue
+        if len({t for _, _, t, strong in group if strong}) < 2:
+            continue
+        for row, original, translation, _ in group:
+            row["text"] = original
+            row["translations"].append(translation)
+    return doc
+
+
+def parse_lyrics(text: str, duration: float = 0) -> dict:
+    """Parse decoded lyrics without touching the filesystem. Untimed lines stay untimed."""
+    return _separate_translations(_parse_lyrics(text, duration))
+
+
 def _decode(raw: bytes, lang: str = "") -> str:
     if not raw or len(raw) > _MAX_SIZE:
         return ""
@@ -409,7 +472,7 @@ def _sidecar(path: Path, duration: float) -> dict:
             text = _decode(stream.read(_MAX_SIZE + 1), path.stem.rpartition(".")[2])
         if any(ord(char) < 32 and char not in "\r\n\t" for char in text[:4096]):
             return _empty()
-        result = parse_lyrics(text, duration)
+        result = _parse_lyrics(text, duration)
         if path.suffix.lower() in (".qrc", ".yrc") and not result["synced"]:
             return _empty()
         if result["lines"]:
@@ -460,7 +523,7 @@ def _embedded(audio: Path, duration: float) -> dict:
                 value = getattr(value, "text", value)
                 strings = value if isinstance(value, (list, tuple)) else [value]
                 text = "\n".join(_decode(x) if isinstance(x, bytes) else str(x) for x in strings)
-                result = parse_lyrics(text, duration)
+                result = _parse_lyrics(text, duration)
             else:
                 continue
             if result["lines"]:
@@ -560,4 +623,4 @@ def load_lyrics(audio_path: str, override: str | None = None, duration: float = 
             main = extra
         else:
             _merge(main, extra)
-    return main
+    return _separate_translations(main)

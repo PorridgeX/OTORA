@@ -37,7 +37,7 @@
 }
 .preferences [role="tablist"] {
   display: grid;
-  grid-template-columns: 1fr 1fr 1.45fr 1.25fr;
+  grid-template-columns: 1fr 1fr 1.3fr 1.3fr;
   flex: none;
   border-bottom: 1px solid var(--border);
   background: var(--paper);
@@ -66,9 +66,10 @@
 }
 .preferences [role="tab"][aria-selected=true]::after { transform: scaleX(1); }
 .preferences [role="tabpanel"] {
+  --panel-top: 20px;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 20px 24px 24px;
+  padding: var(--panel-top) 24px 24px;
   animation: pref-enter .22s var(--ease);
 }
 @keyframes pref-enter {
@@ -78,8 +79,16 @@
 .preferences .subhead { white-space: nowrap; margin-block: 17px 5px; }
 .preferences .switch { gap: 10px; border: 0; padding-block: 9px; }
 .preferences .switch i { flex: none; }
+.preferences .subhead .switch { width: 100%; padding: 0; font: inherit; }
+#pref-visual > .subhead:first-child { margin-bottom: 12px; }
 .preferences .progressSetting { border: 0; padding-block: 6px; }
-.preferences .lyricPolicy { line-height: 1.65; margin: 1px 0 8px; }
+.preferences .lyricPolicy { color: var(--sub); display: block; line-height: 1.65; margin: 1px 0 8px; }
+#lyricTrack {
+  border-top: 1px solid var(--border);
+  margin-top: 14px;
+  padding-top: 6px;
+}
+#lyricTrack .cueSetting { width: 100%; margin: 0; padding-inline: 2px; }
 .preferences .lyricRange { padding-block: 8px; }
 .preferences .lyricRange output { min-width: 54px; }
 .preferences .lyricInkChoice .field {
@@ -95,14 +104,48 @@
 }
 .preferences summary { cursor: pointer; font-weight: 750; }
 .preferences summary svg { margin: 0 8px 0 4px; vertical-align: text-bottom; }
-.preferences #lyricTrackName {
-  margin-left: auto;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 #resetPulse { gap: 5px; color: var(--sub); font-size: 12px; padding: 4px 0 4px 8px; }
 #resetPulse:hover { color: var(--ink); }
+/* A short window can scroll past the preview before reaching the last slider. */
+#pref-visual { --preview-height: clamp(40px, 11vh, 96px); }
+.previewStrip {
+  position: sticky;
+  top: calc(-1 * var(--panel-top));
+  z-index: 2;
+  padding: 8px 0;
+  background: var(--panel);
+}
+.previewStrip:has([hidden]) { display: none; }
+.previewStrip ~ * :is(select, input) { scroll-margin-top: calc(var(--preview-height) + 20px); }
+#ambientPreview {
+  position: relative;
+  height: var(--preview-height);
+  background: #191c21;
+  color: white;
+  clip-path: polygon(0 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%);
+}
+#ambientPreview::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 33% 44% at 15% 27%, var(--wash), var(--reading-wash));
+}
+#ambientPreview canvas { width: 100%; height: 100%; display: block; }
+#ambientPreview span {
+  position: absolute;
+  inset: auto 16px 10px auto;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: .05em;
+  text-shadow: 0 1px 6px #12151aa1;
+}
+#ambientPreview.darkInk { color: #101321; }
+#ambientPreview.darkInk span { text-shadow: none; }
+#pref-visual .lyricRange {
+  display: grid;
+  grid-template-columns: 5em minmax(0, 1fr) auto;
+}
+#pref-visual .lyricRange input { width: 100%; }
 #pulseStatus {
   display: block;
   margin-top: 14px;
@@ -113,7 +156,7 @@
 @container preferences (width < 460px) {
   .preferences [role="tab"] { font-size: 13px; min-height: 42px; }
   .preferences [role="tab"] svg { display: none; }
-  .preferences [role="tabpanel"] { padding: 14px 15px 18px; }
+  .preferences [role="tabpanel"] { --panel-top: 14px; padding: var(--panel-top) 15px 18px; }
   .preferences .switch { font-size: 13px; }
   .preferences .miniPreference { gap: 10px; }
   .preferences .formGrid { gap: 0 12px; }
@@ -127,7 +170,5 @@
   .preferences .formGrid { grid-template-columns: 1fr; }
   .preferences .progressChoice span { padding: 5px 8px; }
   .preferences .miniPreference { flex-wrap: wrap; }
-  .preferences #lyricTiming .inline { flex-wrap: wrap; }
-  .preferences #lyricTiming .action svg { display: none; }
   .preferences #albumPalette .art { display: none; }
 }

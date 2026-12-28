@@ -53,11 +53,11 @@ class SharedStreamTests(unittest.TestCase):
         with patch.object(audio, "sd") as sd, patch.object(audio, "os", SimpleNamespace(name="nt")):
             sd.query_hostapis.return_value = apis
             sd.query_devices.return_value = devices
-            self.assertEqual([d["id"] for d in audio._outputs()], [4])
+            self.assertEqual([d["id"] for d in audio._portaudio_outputs()], [4])
             sd.query_devices.return_value = devices[:-1]
-            self.assertEqual([d["id"] for d in audio._outputs()], [2, 3])
+            self.assertEqual([d["id"] for d in audio._portaudio_outputs()], [2, 3])
             sd.query_devices.return_value = devices[:2]
-            self.assertEqual(audio._outputs(), [])
+            self.assertEqual(audio._portaudio_outputs(), [])
 
     def test_stream_uses_float_pcm_and_system_conversion(self):
         session = SimpleNamespace(rate=48000, channels=2, callback=object())
@@ -78,6 +78,35 @@ class SharedStreamTests(unittest.TestCase):
                 else:
                     sd.WasapiSettings.assert_not_called()
                     self.assertIsNone(params.get("extra_settings"))
+
+    def test_refreshes_missing_wasapi_id_only_after_last_stream_closes(self):
+        usb = dict(_DEVICE, id="endpoint-USB")
+        with (
+            patch.object(audio, "sd") as sd,
+            patch.object(audio, "_find_portaudio_device", side_effect=[None, _DEVICE]) as find,
+        ):
+            sd._initialized = 1
+            with audio._claim_output(_DEVICE), self.assertRaises(audio._OutputUnavailable):
+                with audio._claim_output(usb, refresh=True):
+                    self.fail("must not invalidate an open stream")
+            sd._terminate.assert_not_called()
+            with audio._claim_output(usb) as resolved:
+                self.assertEqual(resolved, _DEVICE)
+                self.assertEqual(find.call_count, 2)
+            sd._terminate.assert_called_once()
+            sd._initialize.assert_called_once()
+            self.assertEqual(audio._pa_users, 0)
+
+    def test_legacy_device_migrates_to_windows_identity(self):
+        with (
+            patch.object(audio, "os", SimpleNamespace(name="nt")),
+            patch.object(audio, "_portaudio_outputs", return_value=[_DEVICE]),
+            patch.object(audio.windows_outputs, "endpoint_id", return_value="usb-1"),
+        ):
+            self.assertEqual(audio.migrate_device(42), "usb-1")
+            self.assertEqual(audio.migrate_device(99), -1)
+            self.assertEqual(audio.migrate_device(-1), -1)
+            self.assertEqual(audio.migrate_device("usb-1"), "usb-1")
 
 
 class _Sink:
@@ -506,6 +535,126 @@ class AudioTests(unittest.TestCase):
         self.engine.configure(dict(device=43))
         wait_for(lambda: self.engine.status()["error"])
         self.assertIn("设备", self.engine.status()["error"])
+
+    @patch.object(audio, "_OUTPUT_POLL", 0.04)
+    def test_live_default_switch_rebuilds_pcm_and_retains_position_and_next(self):
+        self.engine.load(self.path)
+        self.engine.prepare(self.path)
+        first = self.ready()
+        first.render(4800)
+        # Do not interrupt for an unrelated insertion or a failed Windows probe.
+        usb = dict(_DEVICE, id=43, name="USB", sampleRate=96000, default=False)
+        self.devices.return_value = [_DEVICE, usb]
+        polls = self.devices.call_count
+        wait_for(lambda: self.devices.call_count > polls)
+        self.devices.side_effect = audio._ProbeFailed()
+        wait_for(lambda: self.devices.call_count > polls + 1)
+        self.assertTrue(first.active)
+        self.devices.return_value = [dict(usb, default=True), dict(_DEVICE, default=False)]
+        self.devices.side_effect = None
+        wait_for(lambda: len(self.sinks) > 1)
+        second = self.ready()
+        self.assertFalse(first.active)
+        self.assertEqual(self.engine.status()["sampleRate"], 96000)
+        self.assertAlmostEqual(self.engine.status()["position"], 0.1, delta=0.002)
+        self.assertEqual(second.session.current.request, (str(self.path), 0))
+        self.assertTrue(second.render(960).any())
+        wait_for(lambda: self.engine.status()["position"] >= 0.109)
+        self.assertAlmostEqual(self.engine.status()["position"], 0.11, delta=0.002)
+
+    @patch.object(audio, "_OUTPUT_POLL", 0.03)
+    def test_pinned_device_reconnects_after_fallback_even_if_index_changes(self):
+        # Both have the same friendly name. Only the endpoint IDs are stable.
+        usb = dict(_DEVICE, id="usb", default=False)
+        system = dict(_DEVICE, id="system")
+        self.devices.return_value = [system, usb]
+        indexes = {"system": 10, "usb": 11}
+        def find(endpoint):
+            return dict(_DEVICE, id=indexes[endpoint])
+
+        with patch.object(audio, "_find_portaudio_device", side_effect=find) as resolve:
+            self.engine.configure({"device": "usb"})
+            self.engine.load(self.path)
+            self.ready()
+            self.assertEqual(resolve.call_args.args, ("usb",))
+            self.devices.return_value = [system]
+            wait_for(lambda: len(self.sinks) == 2)
+            self.assertEqual(resolve.call_args.args, ("system",))
+            indexes["usb"] = 26
+            self.devices.return_value = [system, usb]
+            wait_for(lambda: len(self.sinks) == 3)
+            self.assertEqual(resolve.call_args.args, ("usb",))
+            self.assertEqual(self.ready().session.settings.device, "usb")
+
+    @patch.object(audio, "_OUTPUT_POLL", 0.03)
+    def test_wait_recover_and_cancel_without_advancing_clock(self):
+        self.engine.load(self.path)
+        first = self.ready()
+        first.render(4800)
+        self.devices.return_value = []
+        first.stop()
+        wait_for(lambda: self.engine.status()["outputWaiting"])
+        stopped = self.engine.status()
+        self.assertFalse(stopped["playing"] or stopped["ended"])
+        self.devices.return_value = [_DEVICE]
+        wait_for(lambda: len(self.sinks) > 1)
+        second = self.ready()
+        self.assertAlmostEqual(self.engine.status()["position"], stopped["position"])
+        self.devices.return_value = []
+        wait_for(lambda: self.engine.status()["outputWaiting"])
+        self.engine.pause(True)
+        self.devices.return_value = [_DEVICE]
+        wait_for(lambda: not self.engine.status()["loading"])
+        self.assertFalse(self.engine.status()["outputWaiting"] or second.active)
+        self.assertFalse(self.engine.status()["playing"])
+        self.assertEqual(len(self.sinks), 2)
+
+    def test_paused_output_changes_before_resume(self):
+        # The usual anti-phase fixture would cancel when downmixed to mono.
+        with wave.open(str(self.path), "wb") as out:
+            out.setparams((1, 2, 48000, len(self.data), "NONE", ""))
+            out.writeframes((self.data[:, 0] * 32768).astype("<i2").tobytes())
+        self.engine.load(self.path)
+        stream = self.ready()
+        stream.render(4800)
+        self.engine.pause(True)
+        wait_for(lambda: not stream.active)
+        self.devices.return_value = [dict(_DEVICE, id=11, sampleRate=96000, channels=1)]
+        self.engine.pause(False)
+        wait_for(lambda: len(self.sinks) > 1)
+        new = self.ready()
+        self.assertEqual(new.session.channels, 1)
+        self.assertEqual(new.session.rate, 96000)
+        self.assertAlmostEqual(self.engine.status()["position"], 0.1)
+        self.assertTrue(new.render(480).any())
+
+    @patch.object(audio, "_OUTPUT_POLL", 0.025)
+    @patch.object(audio, "_CALLBACK_TIMEOUT", 0.16)
+    def test_stalled_output_reopens_but_drained_track_ends(self):
+        self.engine.load(self.path)
+        first = self.ready()
+        first.render(4800)
+        # Simulate a driver that stopped calling back but still reports active.
+        wait_for(lambda: len(self.sinks) == 2)
+        second = self.ready()
+        self.assertFalse(first.active)
+        self.assertAlmostEqual(self.engine.status()["position"], 0.1)
+        second.session.draining = True
+        wait_for(lambda: self.engine.status()["ended"])
+        self.assertFalse(second.active)
+        self.assertEqual(len(self.sinks), 2)
+
+    @patch.object(audio, "_OUTPUT_POLL", 0.04)
+    def test_new_device_temporarily_busy_uses_pending_seek(self):
+        with patch.object(audio, "_open_stream", side_effect=audio._OutputUnavailable("设备忙")) as opening:
+            self.engine.load(self.path, position=0.3)
+            wait_for(lambda: self.engine.status()["outputWaiting"])
+            self.engine.seek(0.6)
+            wait_for(lambda: self.engine.status()["outputWaiting"] and opening.call_count >= 2)
+        wait_for(lambda: self.engine.status()["playing"])
+        self.assertFalse(self.engine.status()["outputWaiting"])
+        self.assertAlmostEqual(self.engine.status()["position"], 0.6)
+        self.assertTrue(self.ready().render(480).any())
 
     def test_shared_resamples_96_khz_and_splices_the_next_rate(self):
         original = signal(self.path, rate=96000, length=0.1)

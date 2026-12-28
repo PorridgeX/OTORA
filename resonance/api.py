@@ -6,11 +6,14 @@ import shutil
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .library import EXTENSIONS, Library
+from .lyric_credits import credit_indices
+from .lyric_timing import LyricTiming, resolve_source
 from .lyrics import load_lyrics
 from .online_lyrics import OnlineLyrics
 from .player import Player
@@ -27,6 +30,7 @@ class DesktopAPI:
         new = not (self._home / "library.sqlite3").exists()
         self._lib = Library(str(home))
         self._online = OnlineLyrics(self._home)
+        self._timing = LyricTiming(self._home)
         self._window = None
         self._development = False
         self._task = {"serial": 0, "busy": False}
@@ -36,6 +40,7 @@ class DesktopAPI:
         self._tray = None
         self._mini = None
         self._lyric_revision = 0
+        self._lyric_job = None
         self._mix_lock = threading.Lock()
         self._mixed = None
         if new:
@@ -186,8 +191,23 @@ class DesktopAPI:
         )
 
     def _status(self):
-        return dict(self._player.status(), scan=self._task, masterVolume=self._player.settings.get("volume"),
-                    mini=self._mini.status() if self._mini else None, **self._window_state())
+        state = dict(self._player.status(), scan=self._task, masterVolume=self._player.settings.get("volume"),
+                     mini=self._mini.status() if self._mini else None, **self._window_state())
+        job = self._lyric_job
+        if job and job["phase"] and state["track"] and state["track"]["id"] == job["id"]:
+            state["lyricJob"] = job.copy()
+        return state
+
+    @contextmanager
+    def _lyric_progress(self, track_id, key=None):
+        # Reuse the player's normal status updates. A late decoder can finish
+        # without updating or clearing the progress of the next track.
+        job = self._lyric_job = dict(id=track_id, key=key, phase=None)
+        try:
+            yield lambda phase: job.update(phase=phase)
+        finally:
+            if self._lyric_job is job:
+                self._lyric_job = None
 
     def _call(self, op, p):
         lib, player = self._lib, self._player
@@ -298,6 +318,8 @@ class DesktopAPI:
             player.start(p.get("opts", {}), id, p.get("random", False))
         elif op == "config":
             player.update(p)
+            if "autoAlignLyrics" in p or "hideLyricCredits" in p:
+                self._lyric_revision += 1
             if "artistPhotos" in p:
                 self._portraits.enable(player.settings["artistPhotos"])
             return player.settings
@@ -352,33 +374,120 @@ class DesktopAPI:
                 if track and player.cur and player.cur["id"] == id:
                     return waveform(track["path"], str(self._home / "wave"), rms=True)
                 return []
+        elif op == "lyricTiming":
+            track = lib.get(id) if type(id) is int else None
+            retry = p.get("action") == "rematch"
+            automatic = p.get("action") == "auto" or retry
+            with player.lock:
+                if not track or not player.cur or player.cur["id"] != id:
+                    if automatic:
+                        return
+                    raise ValueError("当前曲目已变化，请重新打开歌词对齐")
+                note = player.notes.get(str(id), {})
+                override, offset = note.get("file"), note.get("offset")
+                preferred = note.get("preferOnline") is True
+                revision = self._lyric_revision
+                options = {k: player.settings[k] for k in ("autoAlignLyrics", "audioWordTiming", "onlineLyrics")}
+                options.update(offset=offset, preferOnline=preferred)
+
+            def same_source(note):
+                return note.get("file") == override and (note.get("preferOnline") is True) == preferred
+
+            if automatic:
+                def still_current():
+                    with player.lock:
+                        current = player.notes.get(str(id), {})
+                        return (player.cur and player.cur["id"] == id
+                                and same_source(current)
+                                and (not retry or (player.settings["onlineLyrics"] and not override
+                                                   and self._lyric_revision == revision
+                                                   and not current.get("offset")))
+                                and player.settings["autoAlignLyrics"] == options["autoAlignLyrics"]
+                                and player.settings["audioWordTiming"] == options["audioWordTiming"])
+
+                if retry:
+                    if track["missing"] or Path(track["path"]).parent == self._scenes or not still_current():
+                        return
+                    if load_lyrics(track["path"], duration=track["duration"])["lines"]:
+                        return
+                    if not self._timing.rematch(track, self._online, p.get("key"), options, still_current):
+                        return
+                else:
+                    with self._lyric_progress(id, p.get("key")) as progress:
+                        self._timing.analyze(track, override, self._online, p.get("key"), options, still_current,
+                                             progress=progress)
+                if still_current():
+                    # Re-read corrections and preferences. Automatic work cannot
+                    # overwrite a manual save made while the decoder was running.
+                    doc = self._call("lyrics", {"id": id})
+                    if retry or doc.get("autoAligned"):
+                        self._lyric_revision += 1
+                    return doc
+                return
+            # Audio decoding and analysis run off the UI thread without the
+            # playback lock. Estimates are previews and do not change lyrics.
+            result = self._timing.edit(track, override, self._online, dict(p, preferOnline=preferred), options)
+            if p["action"] in ("estimate", "words"):
+                with player.lock:
+                    if not player.cur or player.cur["id"] != id or not same_source(player.notes.get(str(id), {})):
+                        raise ValueError("曲目或歌词已变化，请重新打开歌词对齐")
+            if p["action"] in ("save", "reset"):
+                with player.lock:
+                    note = player.notes.get(str(id), {})
+                    if same_source(note) and note.get("offset") == offset:
+                        note.pop("offset", None)
+                    self._lyric_revision += 1
+                    player._schedule()
+            return result
         elif op == "onlineLyrics":
             track = lib.get(id)
             refresh = p.get("refresh") is True
             choice = p.get("choice")
+            manual = p.get("manual") is True and (refresh or type(choice) is int)
             with player.lock:
                 if not track or not player.cur or player.cur["id"] != id or track["missing"] or Path(track["path"]).parent == self._scenes:
                     return {"status": "unavailable"}
                 if not refresh and choice is None and not player.settings["onlineLyrics"]:
                     return {"status": "disabled"}
-                override = player.notes.get(str(id), {}).get("file")
+                note = player.notes.get(str(id), {})
+                override = note.get("file")
+                preferred = note.get("preferOnline") is True
+                options = dict(player.settings, offset=note.get("offset"))
             # Disk and network reads must never hold the audio player's lock.
             local = load_lyrics(track["path"], override, track["duration"])
-            if local["lines"]:
-                return {"status": "local", "lyrics": local}
+            if local["lines"] and not manual:
+                return {"status": "local", "lyrics": self._call("lyrics", {"id": id})}
 
             def active():
                 # A search can span several providers. Do not start the next
                 # request after a track change, manual association or opt-out.
                 with player.lock:
+                    current = player.notes.get(str(id), {})
                     return (player.cur and player.cur["id"] == id
-                            and player.notes.get(str(id), {}).get("file") == override
+                            and current.get("file") == override
+                            and (current.get("preferOnline") is True) == preferred
                             and (refresh or choice is not None or player.settings["onlineLyrics"]))
 
-            result = self._online.lookup(track, refresh=refresh, choice=choice,
-                                         plain=p.get("plain") is True, query=p.get("query") if refresh else None,
-                                         active=active)
+            with self._lyric_progress(id) as progress:
+                result = self._online.lookup(track, refresh=refresh, choice=choice,
+                                             plain=p.get("plain") is True, query=p.get("query") if refresh else None,
+                                             active=active, progress=progress)
             if result.get("lyrics"):
+                if manual and choice is not None and result.get("cached") is not False:
+                    with player.lock:
+                        if not active():
+                            return {"status": "unavailable"}
+                        # Keep the previous local attachment for "useLocal".
+                        note = self._note(id)
+                        note["preferOnline"] = True
+                        note.pop("offset", None)
+                        player._schedule()
+                    result["lyrics"] = self._call("lyrics", {"id": id})
+                elif result.get("cached") is not False:
+                    result["lyrics"] = self._timing.apply(track, result["lyrics"], override, options)
+                if "creditLines" not in result["lyrics"]:
+                    result["lyrics"]["creditLines"] = credit_indices(track, result["lyrics"]["lines"])
+                result["lyrics"].update(canSearchOnline=True, canSearch=not local["lines"])
                 self._lyric_revision += 1
             return result
         elif op in ("lyrics", "note"):
@@ -392,19 +501,25 @@ class DesktopAPI:
                     note["file"] = path[0]
                 if p.get("reset"):
                     note.pop("file", None)
+                local_choice = path or p.get("reset") or p.get("useLocal")
+                if local_choice and note.pop("preferOnline", None):
+                    note.pop("offset", None)
                 if "offset" in p:
                     note["offset"] = p["offset"]
-                if op == "note" or path or p.get("reset"):
+                if op == "note" or local_choice:
                     self._lyric_revision += 1
                     player._schedule()
                 settings = {k: note[k] for k in ("file", "offset") if k in note}
+                preferred = note.get("preferOnline") is True
             if op == "note":
                 return settings
-            local = load_lyrics(track["path"], settings.get("file"), track["duration"])
-            can_search = not local["lines"] and not track["missing"] and Path(track["path"]).parent != self._scenes
-            if can_search:
-                local = self._online.cached(track) or local
-            return dict(local, canSearch=can_search, **settings)
+            can_search = not track["missing"] and Path(track["path"]).parent != self._scenes
+            source, has_local = resolve_source(track, settings.get("file"), self._online if can_search else None, preferred)
+            options = dict(player.settings, offset=settings.get("offset"))
+            doc = self._timing.apply(track, source, settings.get("file"), options)
+            return dict(doc, canSearch=can_search and not has_local, canSearchOnline=can_search,
+                        creditLines=credit_indices(track, doc["lines"]),
+                        hideLyricCredits=options["hideLyricCredits"], **settings)
         elif op == "window":
             return self._window_action(p["action"])
         else:

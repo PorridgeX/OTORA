@@ -1,5 +1,6 @@
 """Compare track labels from the library and lyric providers without editing tags."""
 
+from dataclasses import dataclass
 import math
 import re
 import unicodedata
@@ -47,6 +48,31 @@ def _aliases(artist):
             for name in (part, short_artist(part)) if norm(name)}
 
 
+@dataclass(frozen=True)
+class RecordingMatch:
+    gap: float
+    compatible: bool
+    artist_exact: bool
+    shared_artist: bool
+    album_exact: bool
+
+    @property
+    def close(self):
+        return self.compatible and self.gap <= 4
+
+    @property
+    def same_recording(self):
+        # A fast path for a likely original. Covers can still outrank it.
+        return self.close and self.shared_artist and (self.artist_exact or self.gap <= 2)
+
+    def priority(self, timed=False):
+        # Only equivalent titles reach this point. Prefer a usable timeline
+        # within four seconds, then compare durations before artist tags.
+        # Providers round lengths differently on the same recording.
+        return (self.compatible, self.close and timed, -round(self.gap, 1), timed,
+                self.artist_exact, self.shared_artist, self.album_exact)
+
+
 def quality(title, artist, album, duration, name, credit, release, length):
     """Rank matching titles for both automatic selection and manual correction."""
     base = norm(clean_title(title, artist))
@@ -59,14 +85,4 @@ def quality(title, artist, album, duration, name, credit, release, length):
     gap = abs(duration - length) if duration and length else math.inf
     conflict = bool((not full and (_VERSION.search(name) or _VERSION.search(title))) or
                     (not album_exact and (_VERSION.search(release) or _VERSION.search(album))))
-    # Prefer a close cover of a distinctive song to an ambiguous title match.
-    distinctive = len(_CJK.findall(base)) >= 6 or len(base) >= 16
-    confidence = 0
-    if not conflict:
-        if shared and gap <= (4 if artist_exact else 2):
-            confidence = 3                       # compatible timeline
-        elif artist_exact and (gap <= 10 or (gap == math.inf and full and distinctive)):
-            confidence = 2                       # same song, unreliable timing
-        elif distinctive and gap <= 4 and not shared:
-            confidence = 1                       # likely cover
-    return confidence, artist_exact, shared, full, not conflict, album_exact, -gap
+    return RecordingMatch(gap, not conflict, artist_exact, shared, album_exact)
