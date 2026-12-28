@@ -3,18 +3,21 @@
 </h1>
 
 <p align="center">
-  Windows 本地音乐播放器 · 让封面为每首歌配色
+  Windows 本地音乐播放器 · 让封面为每首歌配色，让歌词跟着人声走
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe">下载 OTORA.exe</a></strong>
-  &nbsp;·&nbsp; <a href="https://github.com/PorridgeX/OTORA/releases/latest">版本说明</a>
+  <strong><a href="https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe">下载 Windows x64 单文件版</a></strong>
+  &nbsp;·&nbsp; <a href="https://github.com/PorridgeX/OTORA/releases/tag/v0.2.0">v0.2.0 更新说明</a>
   &nbsp;·&nbsp; <a href="docs/guide.md">使用指南</a>
+  &nbsp;·&nbsp; <a href="docs/story.md">从 SONORA 到 OTORA</a>
 </p>
 
 [![OTORA 深色播放台，正在播放《月に吠える》，下方是随心听、播放队列和整首歌的响度波形](docs/screenshots/player.jpg)](docs/screenshots/player.jpg)
 
-把音乐文件夹拖进 **OTORA**，就能离线听歌，无需注册。从「随心听」里挑一张熟悉的封面，右侧的点阵随音乐跳动，底部的波形显示整首歌的起伏。想重听那段安静的间奏？试着把进度拖到波形变细的地方。
+把音乐文件夹拖进 **OTORA**，就能离线听歌，无需注册。在「随心听」里挑一张熟悉的封面，右侧的点阵随音乐跳动，底部的波形显示整首歌的起伏。想重听那段安静的间奏？试着把进度拖到波形变细的地方。
+
+**v0.2.0** 给没有时间轴的歌词补上滚动，为翻唱寻找合拍的版本。拔下耳机、切到音箱，或插入 USB 解码器，都能在播放器里接着听。下方截图均可点击查看原图。
 
 ## 点开封面，跟着歌词听
 
@@ -26,7 +29,22 @@
 
 [![同一首《春日影》的沉浸歌词模式，青蓝色背景中高亮当前一句，远处歌词逐渐虚化](docs/screenshots/lyrics-immersive.jpg)](docs/screenshots/lyrics-immersive.jpg)
 
-按 **L** 随时打开或收起歌词，按 **F11** 进入全屏。歌词快了半拍？打开「按句校准」，在歌手唱出第一个字时点一下对应的句子，整首歌词就会跟着对齐。
+按 **L** 随时打开或收起歌词，按 **F11** 进入全屏。来回切换两种风格时，封面和每句歌词都会从当前位置滑向新的位置。动画走到一半，也可以反向切回。
+
+## 只有一份纯文本，歌词也能滚起来
+
+打开一首只有文字的歌，OTORA 会在本机估算每句的起点。已有逐字时间会优先保留，缺失的部分再从发声和停顿中估算。把握不大的句子会保留逐行显示。
+
+<p align="center">
+  <a href="docs/screenshots/lyrics-adjust.jpg"><img src="docs/screenshots/lyrics-adjust.jpg" width="42%" alt="歌词调整首页，点句同步整首、偏移、逐句校正与歌词来源"></a>
+  <a href="docs/screenshots/lyrics-editor.jpg"><img src="docs/screenshots/lyrics-editor.jpg" width="54%" alt="逐句校正《春日影》，对照波形试听第 13 句并调整时间"></a>
+</p>
+
+- **整首快了半拍**　点歌词页左上角的魔棒，选「点句同步整首」。听到某句的第一个字时点一下这句，整首歌词就会一起对齐。
+- **只有几句没跟上**　打开「逐句校正」，对着波形试听。听到句首按回车，播放器会记下时间并选中下一句。自动逐字对齐会沿用你校正的句首。
+- **听的是翻唱**　缺少本地歌词时，OTORA 会优先寻找同名、时长接近、带时间轴的版本。歌手不同也能匹配。想换一版，点「歌词来源」里的「联网搜索」，选好后点「应用」。
+
+还可以隐藏作词、编曲等署名，编辑时仍能看到完整内容。[了解歌词匹配和校正](docs/lyrics.md)
 
 ## 记得封面，忘了歌名？
 
@@ -65,12 +83,27 @@
   <a href="docs/screenshots/mini-expanded.png"><img src="docs/screenshots/mini-expanded.png" width="48%" alt="鼠标悬停后，迷你播放条展开收藏、播放、切歌和音量控件"></a>
 </p>
 
-## 挑一个颜色，调一种声音
+## 想让颜色浓一点，光影动得轻一点？
 
-| 专辑配色 | 十段均衡器 |
-| :--- | :--- |
-| [![从封面中提取五个候选色，已为专辑保存橙色](docs/screenshots/palette.jpg)](docs/screenshots/palette.jpg) | [![音频控制台的人声清晰预设和前级增益调节](docs/screenshots/equalizer.jpg)](docs/screenshots/equalizer.jpg) |
-| 开启「强调色跟随封面」，波形、按钮和歌词就会一起换色。你也可以为每张专辑单独指定颜色。 | 从「人声清晰」或「低频增强」开始微调，为耳机保存一套预设。淡入淡出的时长也可以单独设置。 |
+在「偏好设置 → 外观设置」里分别拖动**色彩丰富度**和**呼吸幅度**，就能实时预览。开启「强调色跟随封面」，按钮、波形和歌词会一起换色。遇到特别喜欢的专辑，还能从封面色板里给它指定一个颜色。
+
+<table>
+  <tr>
+    <td width="39%"><a href="docs/screenshots/appearance.jpg"><img src="docs/screenshots/appearance.jpg" alt="外观设置，实时预览沉浸背景，独立调节亮度、色彩丰富度和呼吸幅度"></a></td>
+    <td width="61%">
+      <a href="docs/screenshots/palette.jpg"><img src="docs/screenshots/palette.jpg" alt="从封面中提取五个候选色，已为专辑保存橙色"></a><br>
+      <a href="docs/screenshots/equalizer.jpg"><img src="docs/screenshots/equalizer.jpg" alt="音频控制台的人声清晰预设和十段均衡器"></a>
+    </td>
+  </tr>
+</table>
+
+**从耳机换到音箱**　默认跟随 Windows 输出，切换设备后从原进度继续。新接入的 USB 解码器会出现在「音频控制台」里。手动指定的设备断开时会暂用系统默认输出，可能切到外放，接回后自动切回。你也可以调节十段均衡器、保存预设，或单独设置播放和暂停的淡入淡出时长。[了解音频输出](docs/audio.md)
+
+## 开发手记
+
+最早的 SONORA 装在另一台电脑上。后来，一个源码压缩包把它带了过来。一首《世末歌者》、一份不会滚动的歌词，又让我们开始研究歌手究竟在哪儿换气。
+
+**[等下一句滚上来 · 从 SONORA 到 OTORA](docs/story.md)**
 
 ## 开始使用
 
@@ -78,6 +111,6 @@
 2. 拖入音乐文件或文件夹，也可以按 **Ctrl + O** 导入。截图使用演示曲库，播放器不附带音乐。
 3. 按 **Ctrl + K** 搜索第一首想听的歌。已有的同名歌词文件可以和音频放在一起。
 
-**关于联网**　曲库、歌单和播放记录保存在本机。默认开启的[歌词匹配](docs/lyrics.md#联网匹配和缓存)会在缺少本地歌词和缓存时用曲名与艺名搜索，艺术家图片只用艺名查询。两项都能在偏好设置中关闭。
+**关于联网**　曲库、歌单和播放记录保存在本机。默认开启的[歌词匹配](docs/lyrics.md#联网匹配和缓存)会在缺少本地歌词和缓存时用曲名与艺名搜索，必要时只用曲名再查一次。音频留在本机分析。艺术家图片只用艺名查询。两项都能在偏好设置中关闭。
 
 [快捷键](docs/guide.md#快捷键)　·　[从源码启动](docs/guide.md#开发中直接启动)　·　[可选测试信号](docs/scenes.md)　·　[数据与备份](docs/guide.md#数据与边界)　·　[打包说明](docs/packaging.md)　·　[依赖许可](licenses/NOTICE.md)
