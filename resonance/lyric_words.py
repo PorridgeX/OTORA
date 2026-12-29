@@ -391,9 +391,10 @@ def _consonants(words, bands, start):
                 words[i - 1]["end"] = min(words[i - 1]["end"], word["start"])
 
 
-def align_words(lines: list[dict], bands: np.ndarray, duration: float, *, offset=0) -> list[list[dict]]:
+def align_words(lines: list[dict], bands: np.ndarray, duration: float, *, offset=0,
+                active=lambda: True) -> list[list[dict]]:
     """Return one overlay per cue. An empty overlay leaves the source cue intact."""
-    if (not 0 < duration <= _MAX_SECONDS or len(lines) > 2000 or bands.ndim != 2
+    if (not active() or not 0 < duration <= _MAX_SECONDS or len(lines) > 2000 or bands.ndim != 2
             or not 0 < len(bands) <= _MAX_SECONDS * _FPS or bands.shape[1] != 32
             or not np.isfinite(bands).all()):
         return [[] for _ in lines]
@@ -403,7 +404,9 @@ def align_words(lines: list[dict], bands: np.ndarray, duration: float, *, offset
         # real audio interval, then return timestamps in the original timebase.
         adjusted = [dict(row, start=max(0, row["start"] - offset), end=row["end"] - offset)
                     for row in lines]
-    result = _estimate_words(adjusted, bands, duration)
+    result = _estimate_words(adjusted, bands, duration, active)
+    if result is None:
+        return [[] for _ in lines]
     if offset:
         for row, words in zip(lines, result):
             for word in words:
@@ -413,6 +416,8 @@ def align_words(lines: list[dict], bands: np.ndarray, duration: float, *, offset
     # Extend only the last token when the recording supports a longer note.
     # Enhanced LRC can also supply a last onset without an explicit end.
     for i, row in enumerate(lines):
+        if i % 16 == 0 and not active():
+            return [[] for _ in lines]
         words = row.get("words") if row.get("inferredWordEnd") else result[i]
         if not words:
             continue
@@ -428,7 +433,7 @@ def align_words(lines: list[dict], bands: np.ndarray, duration: float, *, offset
     return result
 
 
-def _estimate_words(lines, bands, duration):
+def _estimate_words(lines, bands, duration, active):
     result = [[] for _ in lines]
     # A title followed by a credit block is not a sung phrase.
     prefix = _intro([line["text"] for line in lines])
@@ -440,6 +445,8 @@ def _estimate_words(lines, bands, duration):
     repeated = {}
     pending = []
     for index, line in enumerate(lines[prefix:], prefix):
+        if index % 8 == 0 and not active():
+            return None
         if line.get("words"):
             continue
         start, end = line["start"], line["end"]
@@ -476,6 +483,8 @@ def _estimate_words(lines, bands, duration):
     repeats = {text: np.median(repeated[text], axis=0) for text in
                {lines[i]["text"] for i, *_ in pending} if text in repeated}
     for index, tokens, offset, start, end in pending:
+        if not active():
+            return None
         pattern = repeats.get(lines[index]["text"], typical.get(len(tokens)))
         if pattern is not None and pattern[-1] <= end - start + 0.4:
             # Allow a held final syllable, but don't include a long interlude.

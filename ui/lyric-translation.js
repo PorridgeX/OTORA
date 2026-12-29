@@ -69,6 +69,7 @@ async function retranslateLyrics(feedback, line) {
       throw Error('歌曲或设置已变更，未应用重译结果。');
     request.values = result.translations;
     applyLocalTranslations(request.values);
+    return result.warning || '';
   } finally {
     request.loading = false;
     request.message = '';

@@ -30,10 +30,16 @@ def _clean(value, original):
     return value if value != original else ""
 
 
-def _load(path, keys):
-    if not path.is_file():
-        return {}
+class CacheUnavailable(Exception):
+    """A read failure is not a cache miss for billable requests."""
+
+
+def _load(path, keys, *, strict=False):
     try:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return {}
         with closing(sqlite3.connect(path, timeout=.1)) as db:
             # Read the whole song under one snapshot instead of reacquiring a
             # file lock on every line. Close it before touching either model.
@@ -45,6 +51,8 @@ def _load(path, keys):
                     cached[key] = hit[0]
             return cached
     except (sqlite3.Error, OSError):
+        if strict:
+            raise CacheUnavailable from None
         return {}
 
 
@@ -59,7 +67,8 @@ def _store(path, pairs):
             db.execute("DELETE FROM translations WHERE rowid <= "
                        "(SELECT rowid FROM translations ORDER BY rowid DESC LIMIT 1 OFFSET ?)", (_MAX_ENTRIES,))
     except (sqlite3.Error, OSError):
-        pass  # A read-only or damaged cache must not interrupt the current display.
+        return False  # Local model results are disposable. Paid callers retry.
+    return True
 
 
 def _candidates(doc):

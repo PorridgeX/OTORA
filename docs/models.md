@@ -1,6 +1,6 @@
 # OTORA 离线模型包
 
-只听歌，下载 [OTORA.exe](https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe) 就够了。想跟唱或看中文译文，再选需要的包。v0.5.0 沿用 v0.4.0 的五个离线包，已经装好的模型可以继续用。
+只听歌，下载 [OTORA.exe](https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe) 就够了。想跟唱或看中文译文，再选需要的包。v0.5.1 沿用 v0.4.0 的五个离线包，已经装好的模型可以继续用。
 
 ## 在播放器里下载
 

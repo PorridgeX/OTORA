@@ -55,7 +55,7 @@ LIBRARY = """() => {
       return {data:{items,total:count,initials,duration:count*220,coverId:1}};
     }
     if (op === 'groups') return {data:Array.from({length:p.kind==='album' && window.emptyAlbums ? 0 : 2500}, (_,i) =>
-      ({name:p.kind+' '+(i+1), artist:'午后',count:i+(p.kind==='album'?2:1),coverId:(i%9)+1,initial:i<1555?'A':'Z'}))};
+      ({name:p.kind+' '+(i+1), releaseKey:'release-'+i, artist:'午后',count:i+(p.kind==='album'?2:1),coverId:(i%9)+1,initial:i<1555?'A':'Z'}))};
     if (op === 'start') { starts.push(p); return api.invoke('status',{}); }
     if (op === 'favoriteArtist') return {data:p.value};
     if (op === 'favorite') return {data:{...track(p.id-1),favorite:p.value}};
@@ -72,11 +72,11 @@ def verify_selection(tab):
         assert tab.locator(".selectionActions strong").inner_text() == f"已选 {count} 首"
         assert tab.evaluate("!starts.length && document.querySelectorAll('#space > *').length < 100")
 
-    def batch(action, indices):
-        tab.wait_for_function("layoutOps.length===2 && !document.querySelector('.selectionActions')")
-        request, change = tab.evaluate("layoutOps.splice(0)")
-        assert request == dict(op="selectedTracks", opts=tab.evaluate("list.opts"), total=12345,
-                               indices=indices), request
+    def batch(action, indices, *, unloaded=False):
+        tab.wait_for_function("layoutOps.at(-1)?.op==='changeQueue' && !document.querySelector('.selectionActions')")
+        *requests, change = tab.evaluate("layoutOps.splice(0)")
+        expected = dict(op="selectedTracks", opts=tab.evaluate("list.opts"), total=12345, indices=indices)
+        assert requests == ([expected] if unloaded else []), requests
         assert change == dict(op="changeQueue", action=action, value=[i + 1 for i in indices]), change
 
     pick(3, "Control")
@@ -98,10 +98,11 @@ def verify_selection(tab):
     selected(217)
     tab.locator('#results [data-row="220"].picked .rowTitle').click(button="right")
     tab.locator('#menu button').filter(has_text="下一首播放").click()
-    batch("insertMany", list(range(4, 221)))
+    batch("insertMany", list(range(4, 221)), unloaded=True)
     tab.keyboard.press("Control+a")
     selected(12345)
     tab.keyboard.press("Escape")
+    assert tab.evaluate("layoutOps.splice(0).map(o => [o.op, o.indices.length])") == [["selectedTracks", 12345]]
     assert not tab.locator(".selectionActions, #results .picked").count()
 
     tab.locator('[data-act="layout.grid"]').click()
@@ -251,7 +252,8 @@ def verify(tab):
             tab.locator(".tile.album").first.click(button="right")
             tab.locator('#menu button').filter(has_text="插播整张专辑").click()
             tab.wait_for_function("v=>state.queueVersion===v+1", arg=version)
-            assert tab.evaluate("layoutOps.splice(0)") == [dict(op="insertAlbum", album="album 1", version=version)]
+            assert tab.evaluate("layoutOps.splice(0)") == [
+                dict(op="insertAlbum", album="album 1", releaseKey="release-0", version=version)]
         if kind != "folder":
             tab.locator('[data-letter="Z"]').click()
             tab.locator('#groups [data-row="1555"]').wait_for()
@@ -264,10 +266,11 @@ def verify(tab):
         ready(kind+"Detail", "list")
         assert tab.evaluate("!libraryOptions().albumGroups")
         if kind == "album":
-            version, name = tab.evaluate("[state.queueVersion,page.opts.album]")
+            version, name, release = tab.evaluate("[state.queueVersion,page.opts.album,page.opts.releaseKey]")
             click("insertAlbum")
             tab.wait_for_function("v=>state.queueVersion===v+1", arg=version)
-            assert tab.evaluate("layoutOps.splice(0)") == [dict(op="insertAlbum", album=name, version=version)]
+            assert tab.evaluate("layoutOps.splice(0)") == [
+                dict(op="insertAlbum", album=name, releaseKey=release, version=version)]
         toggle(kind+"Detail", "grid")
         tab.evaluate("back()")
         ready(kind, "list")

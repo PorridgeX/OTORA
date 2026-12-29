@@ -119,6 +119,7 @@ class WindowController:
         self._webview_visible = True
         self._memory_timer = None
         self._memory_low = False
+        self._pure_listening = False
         self.on_settings_change = None
         self.on_open_files = None
         self._handoff = None
@@ -232,23 +233,39 @@ class WindowController:
         if self._memory_timer is not None and sender.Enabled:
             self._update_memory(elapsed=True)
 
+    def listening_mode(self, enabled):
+        """Apply WebView's memory policy on the WinForms owner thread."""
+        from System import Action
+
+        def update():
+            self._pure_listening = enabled
+            self._update_memory()
+
+        try:
+            self._window.native.BeginInvoke(Action(update))
+        except Exception:  # The window may already be closing.
+            _log.debug("Cannot update WebView memory policy", exc_info=True)
+
     def _update_memory(self, *, elapsed=False):
         timer = self._memory_timer
         if timer is None:
             return
-        low = bool(_user.IsIconic(self._hwnd) or not _user.IsWindowVisible(self._hwnd))
-        if low == self._memory_low:
-            if timer.Enabled:
-                timer.Stop()
-            return
-        if low and not elapsed:
+        shelved = bool(_user.IsIconic(self._hwnd) or not _user.IsWindowVisible(self._hwnd))
+        # A visible low-memory view still needs the normal minimization grace
+        # period before we detach its compositor surface.
+        if shelved and not elapsed and self._webview_visible:
             if not timer.Enabled:
                 timer.Start()
             return
         # Only hide the child after the grace period. Its dock layout stays
         # suspended, so showing it again won't rebuild a zero-sized viewport.
-        if low:
+        if shelved:
             self._show_content(False)
+        low = shelved or self._pure_listening
+        if low == self._memory_low:
+            if timer.Enabled:
+                timer.Stop()
+            return
         try:
             # A low memory hint keeps JS timers, downloads and transport alive.
             # If the SDK is still initializing, leave the timer armed to retry.

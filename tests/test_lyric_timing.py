@@ -6,12 +6,13 @@ import wave
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import numpy as np
 
 from resonance.api import DesktopAPI
 from resonance.library import Library
+from resonance.lyric_cache import read_timings, write_timings
 from resonance.player import Player
 
 _LINES = ["红砖塔", "风铃", "夜灯"]
@@ -72,6 +73,88 @@ class LyricTimingTests(unittest.TestCase):
         data = {"source": "LRCLIB", "text": text, "versionId": version}
         path.write_text(json.dumps(data), encoding="utf-8")
         return path
+
+    def word_overlay(self):
+        self.txt.write_text(_PLAIN, encoding="utf-8")
+        starts = [2, 4, 8]
+        words = [[{"text": text, "start": t, "end": t + .5}] for text, t in zip(_LINES, starts)]
+        return self.lyrics()["analysisKey"], {"starts": starts, "words": words, "offset": 0}
+
+    def test_pure_listening_releases_saved_words_and_restores_without_analysis(self):
+        key, entry = self.word_overlay()
+        timing = self.api._timing
+        timing._remember(key, entry, persist=True)
+        original = self.lyrics()
+        for _ in range(2):  # Cover both a new estimate and a disk cache hit.
+            self.assertIn(key, timing.results)
+            self.api._call("config", {"pureListening": True})
+            quiet = self.lyrics()
+            self.assertEqual([row["start"] for row in quiet["lines"]], entry["starts"])
+            self.assertNotIn("estimatedWords", quiet["lines"][0])
+            self.assertNotIn(key, timing.results)
+            self.api._call("config", {"pureListening": False})
+            self.assertEqual(self.lyrics(), original)
+        self.audio.assert_not_called()
+
+    def test_pure_listening_keeps_unsaved_estimates_on_disk_failure(self):
+        key, entry = self.word_overlay()
+        with patch("resonance.lyric_cache.NamedTemporaryFile", side_effect=PermissionError):
+            self.api._timing._remember(key, entry, persist=True)
+        self.api._call("config", {"pureListening": True})
+        self.assertEqual([row["start"] for row in self.lyrics()["lines"]], entry["starts"])
+        self.api._call("config", {"pureListening": False})
+        self.assertEqual([row["estimatedWords"] for row in self.lyrics()["lines"]], entry["words"])
+
+    def test_pure_listening_keeps_line_only_estimates_and_active_rematch_cooldowns(self):
+        key, entry = self.word_overlay()
+        timing = self.api._timing
+        timing._remember(key, {"starts": entry["starts"], "lineCount": 3, "offset": 0}, persist=True)
+        timing._remember("other", dict(entry, retryAfter=float("inf")), from_disk=True)
+        self.api._call("config", {"pureListening": True})
+        self.assertIn(key, timing.results)
+        self.assertIn("retryAfter", timing.results["other"])
+        self.assertEqual([row["start"] for row in self.lyrics()["lines"]], entry["starts"])
+
+    def test_switch_during_overlay_io_cannot_refill_pure_listening_cache(self):
+        key, entry = self.word_overlay()
+        timing = self.api._timing
+
+        def switch_during_write(*args):
+            self.api._call("config", {"pureListening": True})
+            return write_timings(*args)
+
+        with patch("resonance.lyric_timing.write_timings", side_effect=switch_during_write):
+            timing._remember(key, entry, persist=True)
+        self.assertNotIn(key, timing.results)
+        self.api._call("config", {"pureListening": False})
+
+        def switch_during_read(*args, **kwargs):
+            self.api._call("config", {"pureListening": True})
+            return read_timings(*args, **kwargs)
+
+        with patch("resonance.lyric_timing.read_timings", side_effect=switch_during_read):
+            self.lyrics()
+        self.assertNotIn(key, timing.results)
+        self.reopen()
+        self.assertTrue(self.api._player.settings["pureListening"])
+        self.api._timing._remember(key, entry, from_disk=True)
+        self.assertNotIn(key, self.api._timing.results)
+
+    def test_pure_listening_save_moves_phrases_without_changing_per_song_word_opt_in(self):
+        self.wav.with_suffix(".lrc").write_text(_TIMED, encoding="utf-8")
+        self.api._call("config", {"audioWordTiming": False})
+        key = self.lyrics()["timingKey"]
+        self.edit("save", key, starts=[1, 5, 9], forceWords=True)
+        self.api._call("config", {"pureListening": True})
+        self.assertNotIn("forceWords", self.lyrics())
+        self.edit("save", key, starts=[1, 5.1, 9], forceWords=False)
+        self.assertNotIn("analysisKey", self.lyrics())
+        self.api._call("config", {"pureListening": False})
+        restored = self.lyrics()
+        self.assertTrue(restored.get("forceWords"))
+        self.assertIn("analysisKey", restored)
+        self.assertEqual(restored["lines"][1]["start"], 5.1)
+        self.assertFalse(self.api._player.settings["audioWordTiming"])
 
     def test_automatic_application_is_optional_and_manual_edits_win(self):
         self.txt.write_text(_PLAIN, encoding="utf-8")
@@ -159,7 +242,8 @@ class LyricTimingTests(unittest.TestCase):
         self.txt.write_text(_PLAIN, encoding="utf-8")
         doc = self.lyrics()
 
-        def find_lines(*args, features):
+        def find_lines(*args, features, active):
+            self.assertTrue(active())
             features()
             return [2, 4, 8]
 
@@ -265,8 +349,9 @@ class LyricTimingTests(unittest.TestCase):
         self.wav.with_suffix(".lrc").write_text(_TIMED, encoding="utf-8")
         doc = self.lyrics()
 
-        def change_track(*args):
+        def change_track(*args, active):
             self.api._call("start", {"id": self.other})
+            self.assertFalse(active())
             return [[], [], []]
 
         with patch("resonance.lyric_words.align_words", side_effect=change_track), self.assertRaises(ValueError):
@@ -564,7 +649,7 @@ class LyricTimingTests(unittest.TestCase):
         fallback = self.edit("estimate", key)
         self.assertEqual(fallback["method"], "audio")
         self.assertEqual(fallback["starts"], [2, 4, 8])
-        self.audio.assert_called_once_with(str(self.wav), _LINES, 12)
+        self.audio.assert_called_once_with(str(self.wav), _LINES, 12, active=ANY)
         self.assertFalse(self.lyrics()["synced"])
 
     def test_cached_plain_lyrics_are_editable_offline_and_version_specific(self):

@@ -386,6 +386,7 @@ function stageScore() {
   immersive(true);
 }
 function scheduleLyricPrep() {
+  if (cfg.pureListening) return;
   if (!track || lyricActivityLevel !== 'active' || lyricRetired ||
       visual.warming != null || document.hidden || !window.requestIdleCallback) return;
   scheduleLyricRetirement();
@@ -417,6 +418,7 @@ function syncSpectrum(opening = false) {
   canvasDirty = true;
   visual.settled = false;
   const button = $('#listenTools [data-act="spectrum"]');
+  if (button) button.disabled = !!cfg.pureListening;
   button?.classList.toggle('engaged', !!cfg.spectrum);
   button?.setAttribute('aria-pressed', String(!!cfg.spectrum));
   // When leaving ambient, the parent layer carries the fade. Keep the
@@ -870,8 +872,8 @@ function trackMenu(t, e, el) {
     ...(detail ? [['play', '从这首开始插播当前列表', () => play(t.id, detail)]] : []),
     ['list-start', '下一首播放', () => enqueue('insert', t)],
     ['list-end', '加入队列', () => enqueue('append', t)],
-    ...(portraitWindow.matches && t.album ? [['album', '查看专辑', () => openGroup('album', t.album)]] : []),
-    ...(t.album ? [['disc-3', '插播整张专辑', () => insertAlbum(t.album)]] : []),
+    ...(portraitWindow.matches && t.album ? [['album', '查看专辑', () => openGroup('album', t.album, t.releaseKey)]] : []),
+    ...(t.album ? [['disc-3', '插播整张专辑', () => insertAlbum(t.album, t.releaseKey)]] : []),
     ['list-plus', '添加到歌单', () => pickPlaylist([t.id])],
     ['info', '音频信息', () => audioInfo(t)],
     ...(t.albumKey ? [['palette', '专辑配色', () => AlbumColors.open(t)]] : []),
@@ -904,147 +906,6 @@ function trackMenu(t, e, el) {
 async function enqueue(action, t) {
   await command('changeQueue', { action, value: t.id });
   notify(action === 'insert' ? '已设为下一首' : '已加入播放队列');
-}
-// One scroll surface. Only the visible slots and a few neighbours own DOM nodes.
-const queueHeight = 62, queueBatch = 64;
-let queueView;
-const queueResize = new ResizeObserver(() => paintQueue());
-
-function releaseQueue() {
-  if (!queueView) return;
-  queueView.cancelDrag?.();
-  queueResize.disconnect();
-  queueView.root.onscroll = null;
-  for (const art of $$('.art', queueView.root)) artWatch?.unobserve(art);
-  queueView = null;
-}
-function closeQueue() {
-  releaseQueue();
-  hide('#drawer');
-}
-function openQueue(center = true) {
-  const scroll = queueView?.root.scrollTop || 0, total = state.count;
-  releaseQueue();
-  const drawer = $('#drawer');
-  // Keep the outgoing skin until the drawer has slid offscreen, even on navigation.
-  drawer.classList.toggle('glass', document.body.classList.contains('ambientView'));
-  drawer.innerHTML = `<div class="dialogHead"><i class="slashes"></i><h2>播放队列</h2><small>${total}</small>
-    <span class="spacer"></span>${total ? btn('saveQueue', 'save', '队列保存为歌单') + btn('locateQueue', 'list-restart', '定位当前曲目') + btn('clearQueue', 'trash-2', '清空队列') : ''}
-    ${btn('queue', 'x', '关闭')}</div>
-    ${total ? '<div class="queueActions"></div>' : ''}
-    <div class="queueList" tabindex="0" aria-label="播放队列">
-      ${total ? `<div class="queueSpace" role="list" style="height:${total * queueHeight}px;--queue-row:${queueHeight}px;--queue-index:${String(total).length}ch"></div>` : '<p>队列为空</p>'}
-    </div>`;
-  show('#drawer');
-  const root = $('.queueList', drawer);
-  queueView = {
-    root, space: $('.queueSpace', root), total, index: state.index, version: state.queueVersion,
-    selection: createSongSelection(), interludes: new Set(),
-    pages: new Map(), pending: new Set(), rows: new Map(),
-  };
-  if (total) setupQueueActions(queueView);
-  if (center) locateQueue();
-  else root.scrollTop = scroll;
-  root.onscroll = () => paintQueue();
-  queueResize.observe(root);
-  paintQueue();
-}
-function locateQueue() {
-  const { root } = queueView;
-  root.scrollTop = (state.index + .5) * queueHeight - root.clientHeight / 2;
-}
-function syncQueue(replaced) {
-  const q = queueView;
-  if (!q) return;
-  // Follow playback only if the user was still looking at the old selection.
-  const top = q.root.scrollTop, bottom = top + q.root.clientHeight;
-  const visible = i => i * queueHeight >= top && (i + 1) * queueHeight <= bottom;
-  const dragging = q.root.classList.contains('dragging');
-  const follow = !dragging && visible(q.index) && !visible(state.index);
-  if (replaced || q.total !== state.count || q.version !== state.queueVersion || q.index === state.index) {
-    // Retiring a long interlude can move the next original slot far above
-    // the viewport. A user browsing elsewhere keeps their scroll position.
-    const retired = q.interludes.has(q.index) && state.count < q.total;
-    return openQueue((replaced && !dragging) || (retired && follow));
-  }
-  if (follow) locateQueue();
-  q.index = state.index;
-  paintQueue(true);
-}
-async function loadQueueBatch(q, page) {
-  if (q.pages.has(page) || q.pending.has(page) || q.pending.size >= 2) return;
-  q.pending.add(page);
-  try {
-    const res = await api('queue', { offset: page * queueBatch, limit: queueBatch });
-    if (q !== queueView || q.total !== res.total || q.version !== res.version) return;
-    for (const i of res.interludes || []) q.interludes.add(i);
-    q.pages.set(page, res.items);
-    // Evict by distance, so a delayed response cannot displace visible slots.
-    if (q.pages.size > 5) {
-      const here = Math.floor(q.first / queueBatch);
-      const farthest = [...q.pages.keys()].sort((a, b) => Math.abs(b - here) - Math.abs(a - here))[0];
-      q.pages.delete(farthest);
-    }
-  } catch {
-    return; // api() reports the failure. Retry on the next scroll, not in a loop.
-  } finally {
-    q.pending.delete(page);
-  }
-  paintQueue(true);
-}
-function paintQueue(force = false) {
-  const q = queueView;
-  if (!q?.total) return;
-  const top = Math.floor(q.root.scrollTop / queueHeight);
-  const first = Math.max(0, top - 5);
-  const end = Math.min(q.total, top + Math.ceil(q.root.clientHeight / queueHeight) + 6);
-  if (!force && q.first === first && q.end === end) return;
-  q.first = first;
-  q.end = end;
-  loadQueueBatch(q, Math.floor(top / queueBatch));
-  const last = Math.floor(Math.min(q.total - 1, end + 8) / queueBatch);
-  for (let page = Math.floor(Math.max(0, first - 8) / queueBatch); page <= last; page++)
-    loadQueueBatch(q, page);
-
-  for (const [i, row] of q.rows) {
-    if (i >= first && i < end) continue;
-    const art = $('.art', row);
-    if (art) artWatch?.unobserve(art);
-    row.remove();
-    q.rows.delete(i);
-  }
-  let next = null;
-  for (let i = end - 1; i >= first; i--) {
-    let row = q.rows.get(i);
-    if (!row) {
-      row = document.createElement('div');
-      row.className = 'qrow';
-      row.dataset.slot = i;
-      row.style.top = i * queueHeight + 'px';
-      row.setAttribute('role', 'listitem');
-      row.setAttribute('aria-posinset', i + 1);
-      row.setAttribute('aria-setsize', q.total);
-      q.space.insertBefore(row, next);
-      q.rows.set(i, row);
-    }
-    next = row;
-    row.classList.toggle('qcur', i === q.index);
-    row.classList.toggle('picked', q.selection.items.has(i));
-    row.setAttribute('aria-current', String(i === q.index));
-    const batch = q.pages.get(Math.floor(i / queueBatch));
-    if (!batch || row.hasChildNodes()) continue;
-    // Store the context-menu track on the mounted row, not in the global track cache.
-    const t = row.queueTrack = batch[i % queueBatch];
-    if (t) row.dataset.id = t.id;
-    row.innerHTML = `<button data-act="jump.${i}" ${t ? '' : 'disabled'}>
-      <small class="qnum">${pad(i + 1)}</small>
-      ${q.interludes.has(i) ? '<b class="interlude">插播</b>' : ''}
-      ${t ? img(t.id) : ''}<span class="qinfo"><strong>${esc(t?.title ?? '曲目已失效')}</strong>
-      <small>${esc(t?.artist)}</small></span></button>
-      <span class="dragGrip" title="拖动调整顺序">${icon('grip-vertical', 16)}</span>
-      ${btn('dequeue.' + i, 'x', '移出队列', '', 15)}`;
-  }
-  mountArts(q.space);
 }
 const rateText = hz => hz ? hz / 1000 + ' kHz' : '—';
 const dbText = db => Number.isFinite(db) ? (db > 0 ? '+' : '') + db.toFixed(2) + ' dB' : '—';
@@ -1249,109 +1110,6 @@ function sleepMenu() {
     'narrow',
   );
 }
-function syncLyricTypography() {
-  listening.classList.toggle('diagonalLyrics', cfg.lyricLayout === 'diagonal');
-  listening.style.setProperty('--lyric', cfg.lyricSize + 'px');
-  listening.style.setProperty('--lyric-zh', cfg.lyricWeight ?? '');
-  listening.style.setProperty('--lyric-en', cfg.lyricWeightEn ?? '');
-  listening.style.setProperty('--lyric-ja', cfg.lyricWeightJa ?? '');
-  listening.style.setProperty('--lyric-blur', cfg.lyricBlur / 100);
-  listening.style.setProperty('--lyric-glow', cfg.lyricGlow / 100);
-  listening.classList.toggle('glowingLyrics', cfg.lyricGlow > 0);
-  listening.classList.toggle('clearLyrics', !cfg.lyricBlur);
-}
-function preferenceRange(key, title, min, max, step) {
-  return `<label class="lyricRange">${title}
-    <input type="range" id="${key}" name="${key}" min="${min}" max="${max}" step="${step}">
-    <output for="${key}"></output></label>`;
-}
-function lyricPreferences() {
-  return `<div id="lyricAppearance">
-    <div class="subhead">歌词外观<span class="spacer"></span>
-      <button id="resetAppearance" type="button">${icon('rotate-ccw', 14)}恢复默认</button>
-    </div>
-    ${preferenceRange('lyricSize', '歌词字号', 16, 48, 1)}
-    ${preferenceRange('lyricWeight', '中文粗细', 300, 900, 10)}
-    ${preferenceRange('lyricWeightEn', '英文粗细', 300, 900, 10)}
-    ${preferenceRange('lyricWeightJa', '日语粗细', 300, 900, 10)}
-    ${preferenceRange('lyricBlur', '远句模糊', 0, 200, 5)}
-    ${preferenceRange('lyricGlow', '高亮流光', 0, 200, 5)}
-  </div>
-  <div class="lyricInkChoice">
-    ${select('lyricLayout', '经典歌词排列', {diagonal:'沿斜线',vertical:'竖直'}, cfg.lyricLayout)}
-  </div>
-  ${toggle('autoHideLyrics', '自动隐藏歌词控件')}
-  ${toggle('lyricCountIn', '前奏和长间奏结束前倒数四拍')}
-  ${toggle('translations', '显示译文和音译')}
-  ${readingPreferences()}
-  <section id="lyricTrack">
-    ${cueLink('alignLyrics', 'wand-sparkles', '歌词调整', '时间校正、歌词来源与自动对齐')}
-    ${typeof cfg.deepseekTranslation === 'boolean' ? cueLink('translationPacks', 'captions', '歌词翻译', 'DeepSeek · 离线翻译') :
-      typeof cfg.japaneseTranslation === 'boolean' ? cueLink('translationPacks', 'captions', '离线翻译', '日译中与英译中模型') : ''}
-    ${typeof cfg.deepseekTranslation === 'boolean' ? cueLink('retranslateLyrics', 'rotate-ccw', '重新翻译', '向 DeepSeek 提交翻译建议') : ''}
-  </section>`;
-}
-async function changeLyricPreference({name, checked}) {
-  if (name === 'onlineLyrics') return setLyricNetwork(checked);
-  if (name === 'hideLyricCredits' || name === 'deepseekCredits') return toggleCredits(checked, name);
-  if (translationPacks.some(p => p.field === name)) {
-    await configure({[name]:checked});
-    if (cfg[name] === checked) await refreshLocalTranslations();
-    return;
-  }
-  if (name === 'autoAlignLyrics' || name === 'audioWordTiming' || recognitionPacks.some(p => p.field === name)) {
-    await configure({[name]: checked});
-    if (cfg[name] === checked) await refreshAutomaticLyrics();
-  }
-}
-function bindLyricPreferences(panel) {
-  syncReadingTools();
-  syncRetranslateTools();
-  const appearance = $('#lyricAppearance');
-  const defaults = {lyricSize: 29, lyricWeight: null, lyricWeightEn: null, lyricWeightJa: null,
-    lyricBlur: 100, lyricGlow: 100};
-  const populate = () => {
-    const defaultWeight = !lyrics.synced ? 600 : cfg.lyricStyle === 'ambient' ? 740 : 790;
-    for (const input of $$('input', appearance)) {
-      input.value = cfg[input.name] ?? defaults[input.name] ?? defaultWeight;
-      displayLyricRange(input);
-    }
-  };
-  const preview = values => {
-    const reflow = view === 'immersive' &&
-      Object.keys(values).some(key => key === 'lyricSize' || key.startsWith('lyricWeight'));
-    const restore = reflow && rememberReadingPosition();
-    Object.assign(cfg, values);
-    syncLyricTypography();
-    if (restore) restore();
-    else if (reflow && !browsingLyrics) scrollLine(true);
-  };
-  populate();
-  appearance.oninput = ({target}) => {
-    displayLyricRange(target);
-    preview({[target.name]: target.valueAsNumber});
-  };
-  $('#resetAppearance').onclick = () => {
-    preview(defaults);
-    populate();
-    configure(defaults);
-  };
-  panel.onchange = ({target: el}) => {
-    if (appearance.contains(el)) return configure({[el.name]: el.valueAsNumber});
-    if (el.name === 'lyricLayout') return configure({ [el.name]: el.value });
-    if (el.name === 'japaneseReading') return setJapaneseReading(el.value);
-    if (el.name === 'translations') return setTranslations(el.checked).then(syncRetranslateTools);
-    const restore = rememberReadingPosition();
-    configure({ [el.name]: el.checked });
-    if (el.name === 'autoHideLyrics') return syncLyricControls();
-    if (el.name === 'lyricCountIn') return refreshCountIns();
-    if (view === 'immersive') writeLines();
-    restore?.();
-  };
-}
-function lyricOptions() {
-  preferences('lyrics');
-}
 async function setLyricOffset(value, confirm = false) {
   const id = track?.id, doc = lyrics;
   if (!id || !doc.synced) return;
@@ -1464,7 +1222,7 @@ function syncMini(options) {
   };
   put('strong', song?.title || 'OTORA');
   put('b', line?.text || (song ? song.artist || '' : '夜色轻落在窗前'));
-  put('small', live.bilingual ? line?.translations?.[0] || line?.localTranslation || (!song ? 'Night falls by the window' : '') : '');
+  put('small', !cfg.pureListening && live.bilingual ? line?.translations?.[0] || line?.localTranslation || (!song ? 'Night falls by the window' : '') : '');
 }
 
 async function changeMini(action, input) {
@@ -1532,7 +1290,19 @@ function openMiniSettings() {
     <small class="miniHint">鼠标移入可展开控制，拖动封面或歌词可移动迷你条。开启鼠标穿透后，悬停和点击都会停用，可在这里或系统托盘菜单中恢复。</small>`,
     '', null, 'miniSettings');
   syncMini(state.mini);
-  $('#miniReset').onclick = () => updateMiniSettings(miniDefaults);
+  if (cfg.pureListening) {
+    const bilingual = $('#form [data-mini=bilingual]');
+    bilingual.checked = false;
+    bilingual.disabled = true;
+    const row = bilingual.closest('label');
+    row.classList.add('pureDisabled');
+    row.closest('.formGrid').insertAdjacentHTML('afterend', `<small class="miniHint">双语歌词 · ${pureHint}</small>`);
+  }
+  $('#miniReset').onclick = () => {
+    const defaults = {...miniDefaults};
+    if (cfg.pureListening) delete defaults.bilingual;
+    updateMiniSettings(defaults);
+  };
   $('#form').oninput = ({target:el}) => {
     if (el.dataset.miniRange) updateMiniSettings({[el.dataset.miniRange]:el.valueAsNumber}, true);
   };
@@ -1550,309 +1320,6 @@ $('#tools').addEventListener('contextmenu', e => {
   e.stopPropagation();
   openMiniSettings();
 });
-function fadeSettings() {
-  if (cfg.fadeInMs == null || cfg.fadeOutMs == null) return '';
-  const slider = (key, title) => `<label class="lyricRange">${title}
-    <input type="range" name="${key}" min="0" max="5000" step="100" value="${cfg[key]}" data-fade>
-    <output></output></label>`;
-  return `<div class="subhead">音乐淡入淡出</div>
-    ${slider('fadeInMs', '淡入') + slider('fadeOutMs', '淡出')}
-    <small class="lyricPolicy">暂停时淡出，继续播放时淡入。设为 0 可关闭对应效果。自然切歌沿用这两个时长，手动切歌时淡出最多 0.15 秒。</small>`;
-}
-const accentLabel = cover => cover ? '备用强调色' : '强调色';
-
-function interfacePreferences() {
-  return `<div class="subhead">界面外观</div>
-  <div class="formGrid">
-    ${select('theme', '主题', { light: '亮色', dark: '深色' }, cfg.theme)}
-    ${select('accent', accentLabel(cfg.coverAccent), { '#ffe334': '信号黄', '#a8f346': '青柠绿', '#70dcff': '冰川蓝', '#ff9361': '柿橙' }, cfg.accent)}
-    ${select('font', '中文字体', { auto: '思源黑体 · Noto Sans SC', yahei: '微软雅黑' }, cfg.font)}
-    ${select('density', '列表密度', { normal: '标准', compact: '紧凑' }, cfg.density)}
-  </div>
-  ${toggle('coverAccent', '强调色跟随封面') + AlbumColors.panel}
-  ${toggle('motion', '界面动效')}
-  <div class="progressSetting">
-    进度条样式
-    <div class="progressChoice" role="radiogroup" aria-label="进度条样式">
-      <label><input type="radio" name="progressStyle" value="wave" ${cfg.progressStyle !== 'line' ? 'checked' : ''}>
-        <span>${icon('audio-lines', 16)}波形</span></label>
-      <label><input type="radio" name="progressStyle" value="line" ${cfg.progressStyle === 'line' ? 'checked' : ''}>
-        <span><svg width="18" height="16" viewBox="0 0 18 16" aria-hidden="true">
-          <path stroke="currentColor" stroke-width="1.6" d="M0 8H18"/><circle cx="11" cy="8" r="2.6" fill="currentColor"/>
-        </svg>直线</span></label>
-    </div>
-  </div>`;
-}
-
-function generalPreferences() {
-  return `<div class="subhead">窗口行为</div>
-  ${toggle('tray', '点击关闭时收起到系统托盘')}
-  ${miniSettings()}
-  <div class="subhead">性能</div>
-  ${toggle('adaptiveGpu', '其他应用占用大量 GPU 时降低渲染负载')}
-  <div class="lyricInkChoice">
-    ${select('adaptiveFps', '高负载时帧率上限', {30:'30 FPS',45:'45 FPS',60:'60 FPS'}, cfg.adaptiveFps)}
-  </div>
-  <small class="lyricPolicy">游戏等应用持续占用 GPU 时，即使播放器在前台也会限帧。歌词优先刷新，背景和频谱降低帧率。负载回落后自动解除限制。</small>
-  <div class="subhead">文件关联<span class="spacer"></span>${label('defaultPlayer', 'file-audio', '设为默认播放器')}</div>
-  <small class="lyricPolicy">在 Windows「默认应用」中选择用 OTORA 打开 MP3、FLAC、WAV 等格式。双击歌曲即可插播，播完接回原队列。</small>
-  <div class="subhead">音乐库<span class="spacer"></span>${label('import', 'folder', '曲库管理')}</div>
-  ${artistPortraitsAvailable ? toggle('artistPhotos', '自动获取艺术家图片') +
-    '<small class="lyricPolicy">浏览时仅用艺术家名称查询 QQ 音乐和网易云音乐。关闭后仍可显示本机缓存。</small>' : ''}
-  <details><summary>${icon('keyboard', 17)}快捷键</summary>
-    <p>空格 播放或暂停　 ← / → 快进退 5 秒　 Ctrl + ← / → 切歌<br>Ctrl + K 搜索　Ctrl + O 导入　L / F 展开或收起歌词　Q 队列<br>A 选段循环　M 静音　F11 切换全屏　Esc 退出全屏或返回</p>
-  </details>
-  <small class="version">OTORA　/　0.5.0　 ·　 音乐播放器</small>`;
-}
-
-function playbackPreferences() {
-  return `<div class="subhead">播放行为</div>
-    ${toggle('resume', '启动时恢复上次进度')}
-    ${fadeSettings()}
-    <div class="subhead">播放工具</div>
-    <div class="inline">${label('eq', 'sliders-vertical', '音频控制台') + label('sleepMenu', 'timer', '睡眠定时')}</div>`;
-}
-
-function visualPreferences() {
-  return `${interfacePreferences()}
-    <div class="subhead">${toggle('spectrum', '音乐可视化')}</div>
-    <small class="lyricPolicy">播放台和经典歌词显示频谱，沉浸歌词的背景随音乐起伏。</small>
-    <div class="subhead">沉浸背景与文字<span class="spacer"></span>
-      <button id="resetPulse" type="button">${icon('rotate-ccw', 14)}重置色彩与呼吸</button>
-    </div>
-    <div class="previewStrip" aria-hidden="true">
-      <div id="ambientPreview"><i class="ambientShade"></i><span></span></div>
-    </div>
-    <div class="lyricInkChoice">
-      ${select('lyricInk', '沉浸歌词颜色', {auto:'自动',white:'白色',black:'黑色'}, cfg.lyricInk)}
-    </div>
-    ${toggle('autoBrightness', '根据封面自动调整背景亮度')}
-    ${preferenceRange('lyricBrightness', '背景亮度', 0, 100, 1)}
-    ${toggle('ambientDimming', '暂停或持续静音时调暗背景')}
-    <small class="lyricPolicy">音乐可视化和界面动效开启时生效。关闭此项后，光影仍会减速停住，背景保持原有亮度。</small>
-    ${preferenceRange('ambientRichness', '色彩丰富度', 0, 200, 5)}
-    <small class="lyricPolicy" id="richnessHelp">调高可突出封面中的不同颜色。</small>
-    ${preferenceRange('ambientPulse', '呼吸幅度', 0, 200, 5)}
-    <small class="lyricPolicy" id="pulseHelp">随节拍增强，缓慢回落。设为 0% 保持静态。</small>
-    <small id="pulseStatus" role="status" hidden></small>`;
-}
-
-// A short grace period keeps switching preference tabs instant.
-function stopAmbientPreview() {
-  if (!visual.preview) return;
-  cancelAnimationFrame(visual.previewFrame);
-  visual.previewObserver?.disconnect();
-  visual.previewObserver = null;
-  if (lyricActivityLevel !== 'hidden') visual.preview.canvas.remove();
-  later('previewRetire', () => {
-    visual.preview.canvas.remove();
-    visual.preview.dispose();
-    visual.preview = null;
-  }, 6000);
-}
-function previewAmbient(panel, restoring = false) {
-  if (lyricActivityLevel === 'hidden') return;
-  clearTimeout(timers.previewRetire);
-  const holder = $('#ambientPreview', panel), caption = $('span', holder);
-  const mask = $('#mask');
-  const sample = new Uint8ClampedArray([
-    74, 100, 192, 255, 204, 99, 69, 255, 122, 66, 136, 255, 62, 160, 166, 255,
-  ]);
-  try {
-    visual.preview ??= new AmbientLight(document.createElement('canvas'));
-  } catch {
-    holder.hidden = true;
-    return;
-  }
-  const light = visual.preview;
-  cancelAnimationFrame(visual.previewFrame);
-  holder.prepend(light.canvas);
-  // The appearance controls can fill the whole viewport above the sample.
-  // Don't keep drawing a second animated background while it is offscreen.
-  let visible = restoring;
-  visual.previewObserver?.disconnect();
-  const observer = new IntersectionObserver(entries => {
-    visible = entries.at(-1).isIntersecting;
-  }, {root: panel});
-  visual.previewObserver = observer;
-  observer.observe(holder);
-  let settled = false, last = 0, richness, strength, reduced, wasLive;
-  function tick(now) {
-    if (!panel.isConnected || panel.hidden || mask.hidden || light.canvas.parentNode !== holder) {
-      stopAmbientPreview();
-      return;
-    }
-    visual.previewFrame = requestAnimationFrame(tick);
-    if (!visible || (last && !renderDue(now))) return;
-    const pixels = Artwork.pixels || sample;
-    const pulse = cfg.motion && cfg.spectrum ? cfg.ambientPulse / 100 : 0;
-    const live = !!cfg.motion && !!cfg.spectrum && playRequested(state);
-    const limited = reduceGraphics();
-    if (pixels === light.samples && richness === cfg.ambientRichness && strength === pulse &&
-        reduced === limited && wasLive === live &&
-        ((settled && ambientAtRest(light, live, pulse)) || now - last < (limited ? 125 : 45))) return;
-    if (!last || pixels !== light.samples) caption.textContent = Artwork.pixels ? '封面预览' : '示例配色';
-    strength = pulse;
-    reduced = limited;
-    wasLive = live;
-    richness = cfg.ambientRichness;
-    settled = light.render(cfg.motion ? now / 1000 : 0, live ? state.spectrum : null,
-      live ? state.peak : 0, pixels, !last, strength, richness / 100, reduced);
-    syncAmbientShade(light.canvas, light.rest);
-    last = now;
-  }
-  tick(performance.now());
-}
-
-function bindVisualPreferences(panel) {
-  const brightness = $('#lyricBrightness', panel);
-  const ranges = [$('#ambientPulse', panel), $('#ambientRichness', panel)];
-  const status = $('#pulseStatus');
-  const sync = () => {
-    status.textContent = !cfg.spectrum ? '开启「音乐可视化」后，色彩丰富度和呼吸幅度会应用到沉浸背景。' :
-      !cfg.motion ? '开启「界面动效」后，背景会随音乐变化。' : '';
-    status.hidden = !status.textContent;
-    for (const input of ranges) {
-      input.value = cfg[input.name];
-      displayLyricRange(input);
-    }
-  };
-  $('#ambientPulse').setAttribute('aria-describedby', 'pulseHelp pulseStatus');
-  $('#ambientRichness').setAttribute('aria-describedby', 'richnessHelp pulseStatus');
-  brightness.oninput = () => {
-    cfg.autoBrightness = false;
-    cfg.lyricBrightness = brightness.valueAsNumber;
-    brightness.form.elements.autoBrightness.checked = false;
-    applyLyricTone();
-  };
-  for (const input of ranges) {
-    input.oninput = () => {
-      cfg[input.name] = input.valueAsNumber;
-      displayLyricRange(input);
-      canvasDirty = true;
-      visual.settled = false;
-    };
-  }
-  $('#resetPulse').onclick = () => {
-    configure({ambientPulse: 125, ambientRichness: 100});
-    visual.settled = false;
-    sync();
-  };
-  panel.onchange = ({target: el}) => {
-    if (el === brightness) return configure({autoBrightness: false, lyricBrightness: el.valueAsNumber});
-    if (el.type === 'range') return configure({[el.name]: el.valueAsNumber});
-    configure({[el.name]: el.type === 'checkbox' ? el.checked : el.value});
-    if (el.name === 'coverAccent')
-      el.form.elements.accent.previousElementSibling.textContent = accentLabel(el.checked);
-    if (el.name === 'density') draw();
-    if (el.name === 'font') fitTitle();
-    if (el.name === 'spectrum') syncSpectrum();
-    if (['motion', 'ambientDimming', 'spectrum'].includes(el.name)) {
-      syncAmbientShade(lightCanvas, visual.light?.rest || 0);
-      if (visual.preview) syncAmbientShade(visual.preview.canvas, visual.preview.rest);
-    }
-    if (el.name === 'spectrum' || el.name === 'motion') sync();
-  };
-  applyLyricTone();
-  sync();
-  return () => { sync(); previewAmbient(panel); };
-}
-
-function bindPreferenceTabs(initial, syncVisual) {
-  const opener = document.activeElement;
-  const form = $('#form');
-  const tabs = $$('[data-pref-tab]');
-  let resize;
-  function activate(tab) {
-    if (tab.getAttribute('aria-selected') === 'true') return;
-    const animate = canMove() && tabs.some(t => t.getAttribute('aria-selected') === 'true');
-    const height = animate && form.offsetHeight;
-    resize?.cancel();
-    for (const button of tabs) {
-      const current = tab === button;
-      button.setAttribute('aria-selected', current);
-      button.tabIndex = current ? 0 : -1;
-      document.getElementById(button.getAttribute('aria-controls')).hidden = !current;
-    }
-    if (tab.dataset.prefTab === 'visual') syncVisual();
-    if (animate && height !== form.offsetHeight) {
-      // Read the current height before retargeting so a rapid second click
-      // can reverse an unfinished expansion without moving the tab strip.
-      resize = form.animate([{height: height + 'px'}, {height: form.offsetHeight + 'px'}],
-        {duration: 240, easing: 'cubic-bezier(.2,.75,.2,1)'});
-    }
-    tab.focus({preventScroll:true});
-  }
-  tabs.forEach((tab, i) => {
-    tab.onclick = () => activate(tab);
-    tab.onkeydown = e => {
-      const to = {ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1}[e.key];
-      if (to == null) return;
-      e.preventDefault();
-      activate(tabs[(to + tabs.length) % tabs.length]);
-    };
-  });
-  // Both nodes are replaced when another dialog opens. A subsequent
-  // dialog (e.g. the lyric picker) must not inherit this focus loop.
-  $('.preferences .dialogHead').onkeydown = form.onkeydown = e => {
-    if (e.key === 'Escape') {
-      setTimeout(() => {
-        if ($('#mask').hidden && opener?.isConnected) opener.focus({preventScroll:true});
-      });
-      return;
-    }
-    if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey) return;
-    const controls = $$('.preferences :is(button, input, select, summary)').filter(el =>
-      !el.disabled && el.tabIndex >= 0 && el.offsetParent && (el.type !== 'radio' || el.checked));
-    const first = controls[0], last = controls.at(-1);
-    if (e.target !== (e.shiftKey ? first : last)) return;
-    e.preventDefault();
-    (e.shiftKey ? last : first).focus();
-  };
-  activate(tabs.find(tab => tab.dataset.prefTab === initial));
-}
-
-function preferences(initial = 'general', popover = initial === 'lyrics' && view === 'immersive') {
-  const sections = [
-    ['general', '常规', 'settings', generalPreferences],
-    ['playback', '播放', 'circle-play', playbackPreferences],
-    ['visual', '外观设置', 'palette', visualPreferences],
-    ['lyrics', '歌词设置', 'captions', lyricPreferences],
-  ];
-  const tabs = sections.map(([id, name, glyph]) =>
-    `<button id="tab-${id}" type="button" role="tab" aria-controls="pref-${id}" data-pref-tab="${id}">${icon(glyph, 16)}${name}</button>`).join('');
-  const panels = sections.map(([id, , , content]) =>
-    `<section role="tabpanel" id="pref-${id}" aria-labelledby="tab-${id}" data-pref-panel="${id}" hidden>${content()}</section>`).join('');
-  modal('偏好设置', `<div role="tablist" aria-label="设置分类">${tabs}</div>${panels}`, '', null,
-    popover ? 'preferences lyricSettings fromLyrics' : 'preferences lyricSettings');
-  bindLyricPreferences($('#pref-lyrics'));
-  const syncVisual = bindVisualPreferences($('#pref-visual'));
-  bindPreferenceTabs(initial, syncVisual);
-  AlbumColors.refresh();
-  if (state.mini) syncMini(state.mini);
-  for (const input of $$('#form [data-fade]')) {
-    input.oninput = () => {
-      const ms = input.valueAsNumber;
-      input.style.setProperty('--at', ms / 50 + '%');
-      const text = ms ? (ms / 1000).toFixed(1) + ' 秒' : '关闭';
-      input.nextElementSibling.value = text;
-      input.setAttribute('aria-valuetext', text);
-    };
-    input.oninput();
-  }
-  $('#pref-playback').onchange = ({target: el}) => {
-    configure({[el.name]: el.hasAttribute('data-fade') ? el.valueAsNumber : el.checked});
-  };
-  const cap = $('#pref-general [name="adaptiveFps"]');
-  cap.disabled = !cfg.adaptiveGpu;
-  $('#pref-general').onchange = ({target: el}) => {
-    if (el === cap) return configure({adaptiveFps: Number(el.value)});
-    if (el.name === 'adaptiveGpu') cap.disabled = !el.checked;
-    if (el.dataset.mini === 'visible') return changeMini(el.checked ? 'show' : 'hide', el);
-    if (el.name === 'artistPhotos') return configure({artistPhotos: el.checked}).then(refreshPortraits);
-    configure({[el.name]: el.checked});
-  };
-}
 const curves = {
   平直: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   低频增强: [4, 3, 2, 1, 0, 0, 0, 0, 0, 0],

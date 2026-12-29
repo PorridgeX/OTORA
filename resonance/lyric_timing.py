@@ -70,8 +70,15 @@ def _complete_words(rows):
     return all(row.get("words") and not row.get("inferredWordEnd") for row in rows)
 
 
-def _analysis_key(track, doc, offset, model=None, *, repair=True):
+def _movable(doc):
+    """Never shift hand-corrected clocks, automatic estimates or native word cues."""
+    return (doc["synced"] and not doc.get("timedLocally") and not doc.get("autoAligned")
+            and not any(row.get("words") for row in doc["lines"]))
+
+
+def _analysis_key(track, doc, offset, model=None, *, repair=None):
     # Keep the portable correction key separate from audio-dependent estimates.
+    # repair=None identifies shared acoustic traces, independent of UI options.
     try:
         stamp = Path(track["path"]).stat().st_mtime_ns
     except OSError:
@@ -85,8 +92,11 @@ def _analysis_key(track, doc, offset, model=None, *, repair=True):
             source.append([model, "en-words-v2"])
             if model == "japanese+english":
                 source.append(_JAPANESE_REVISION)
-        if not repair and bounds and not doc.get("timedLocally"):
+        if repair is False and bounds and not doc.get("timedLocally"):
             source.append("keep-source-lines")
+        elif repair is True and model == "english" and _movable(doc):
+            # Invalidate only final overlays affected by stale English shift checks.
+            source.append("english-shift-v2")
     return sha256(json.dumps(source).encode()).hexdigest()
 
 
@@ -140,6 +150,11 @@ def _repaired(doc, starts, duration):
     return dict(timed, timedLocally=False, autoAligned=True, repaired=True)
 
 
+def _can_release_words(result):
+    # An unsaved estimate or a provider cooldown only exists in this process.
+    return result.get("_on_disk") and "words" in result and result.get("retryAfter", 0) <= monotonic()
+
+
 class LyricTiming:
     def __init__(self, home):
         self.folder = Path(home) / "lyric-timing"
@@ -155,6 +170,7 @@ class LyricTiming:
         self.analyzing = Lock()
         # Hot overlays include the text. The disk cache keeps only timings.
         self.results = OrderedDict()
+        self._pure = False
 
     @staticmethod
     def _reading_key(track, doc, offset):
@@ -278,6 +294,8 @@ class LyricTiming:
         return primary
 
     def _recognize(self, track, doc, settings, active=lambda: True, progress=lambda _: None, *, session=None):
+        if settings.get("pureListening") or not active():
+            return None, {}
         model = self._enhanced(doc, settings)
         if not model:
             return None, {}
@@ -310,7 +328,9 @@ class LyricTiming:
                     return base
                 key = _analysis_key(track, doc, offset, model)
                 return recognize_english(self._en_cache, key, self.english_pack, track, rows, english,
-                                         offset, active, progress, base, session=session)
+                                         offset, active, progress, base, session=session,
+                                         check_shift=(session is not None and not offset and _movable(doc)
+                                                      and settings.get("autoAlignLyrics", True)))
             return base
         except Exception:
             # Unsupported runtime, unreadable media or model failure must never
@@ -322,6 +342,17 @@ class LyricTiming:
 
     def _file(self, track, key):
         return self.folder / f"{track['id']}-{key}.json"
+
+    def _cache_phrase_anchors(self, track, doc, model, traces):
+        # A whole-song search just established a new clock. Keep its numeric
+        # anchors addressable by that clock if word display is enabled later.
+        # Mixed-language traces belong to separate models and tokenizations.
+        folder = {"mandarin": self._cache, "japanese": self._ja_cache, "english": self._en_cache}.get(model)
+        if folder is not None:
+            from .mandarin_ctc import save_traces
+
+            key = _analysis_key(track, doc, 0, model)
+            save_traces(folder / f"{key}.json", None, traces)
 
     def _manual(self, track, doc, key):
         try:
@@ -341,58 +372,100 @@ class LyricTiming:
             corrected["forceWords"] = True
         return corrected
 
-    def _remember(self, key, result, *, persist=False):
+    def sync_listening_mode(self, settings):
         with self.writing:
-            self.results[key] = result
+            # Read the live preference here in case two bridge calls overlapped.
+            self._pure = bool(settings.get("pureListening"))
+            if not self._pure:
+                return
+            # Release the old word lists after leaving the lock. Readers may
+            # still hold individual entries, so never strip fields in place.
+            old = self.results
+            self.results = OrderedDict((k, r) for k, r in old.items() if not _can_release_words(r))
+
+    def _remember(self, key, result, *, persist=False, from_disk=False):
+        with self.writing:
+            # A disk read may have started before the switch or a newer edit.
+            if self._pure or (from_disk and key in self.results):
+                return
+            entry = self.results[key] = dict(result, _on_disk=from_disk)
             self.results.move_to_end(key)
             if len(self.results) > 12:
                 self.results.popitem(last=False)
-        if persist:
-            write_timings(self._overlays, key, result)
+        if persist and write_timings(self._overlays, key, result):
+            with self.writing:
+                # The switch can also happen during the atomic disk write.
+                entry["_on_disk"] = True
+                if self._pure and self.results.get(key) is entry and _can_release_words(entry):
+                    del self.results[key]
 
-    def _cached(self, key, doc, duration):
+    def _cached(self, key, doc, duration, *, lines_only=False):
         with self.writing:
             result = self.results.get(key)
             if result is not None:
                 self.results.move_to_end(key)
                 return result
-        result = read_timings(self._overlays, key, doc, duration)
-        if result is not None:
-            self._remember(key, result)
+        result = read_timings(self._overlays, key, doc, duration, lines_only=lines_only)
+        # A partial read must never displace the complete word overlay.
+        if result is not None and not lines_only:
+            self._remember(key, result, from_disk=True)
         return result
 
     def apply(self, track, doc, override, settings=None):
         """Fast read for both windows and the background worker. Never start a decoder here."""
-        if not doc["lines"] or not track["duration"]:
-            return doc
         settings = settings or {}
-        key = _key(track, doc, override)
-        doc = self._manual(track, dict(doc, timingKey=key, sourceSynced=doc["synced"]), key)
-        words = doc.get("forceWords") or settings.get("audioWordTiming", True)
+        if doc["lines"] and track["duration"]:
+            doc = self._resolved(track, doc, _key(track, doc, override), settings)
+        if settings.get("pureListening"):
+            # Keep original rows and the user's forced-word preference intact
+            # when temporarily switching to the lightweight view.
+            doc = dict(doc, lines=[{k: row[k] for k in ("text", "start", "end", "translations") if k in row}
+                                   for row in doc["lines"]])
+            for field in ("forceWords", "analysisKey", "rematchKey", "timingWarning", "readingRevision"):
+                doc.pop(field, None)
+        return doc
+
+    def _resolved(self, track, doc, key, settings):
+        """Keep per-song preferences available to the editor before view filtering."""
+        manual = self._manual(track, dict(doc, timingKey=key, sourceSynced=doc["synced"]), key)
+        return self._automatic(track, manual, settings)
+
+    def _automatic(self, track, doc, settings):
+        pure = settings.get("pureListening")
+        words = not pure and (doc.get("forceWords") or settings.get("audioWordTiming", True))
         offset = settings.get("offset") or 0
-        check = automatic_version(doc) and settings.get("onlineLyrics", False) and not offset
+        repair = settings.get("autoAlignLyrics", True)
+        check = not pure and automatic_version(doc) and settings.get("onlineLyrics", False) and not offset
         if doc["synced"]:
-            if (not words and not check) or len(doc["lines"]) > 2000 or _complete_words(doc["lines"]):
+            if len(doc["lines"]) > 2000 or _complete_words(doc["lines"]):
                 return doc
-        elif doc.get("manualPlain") or not settings.get("autoAlignLyrics", True):
+            if not words and not check and not (repair and _movable(doc)):
+                return doc
+        elif doc.get("manualPlain") or not repair:
             return doc
         enhanced = self._enhanced(doc, settings)
-        repair = settings.get("autoAlignLyrics", True)
+        if doc["synced"] and not words and not check and not enhanced:
+            return doc
         key = _analysis_key(track, doc, offset, enhanced, repair=repair)
-        result = self._cached(key, doc, track["duration"])
+        result = self._cached(key, doc, track["duration"], lines_only=pure)
         if result is None:
             # Nudging a repaired timeline must not snap back to the bad source.
             if offset and enhanced and repair and doc["synced"] and not doc.get("timedLocally"):
-                base = self._cached(_analysis_key(track, doc, 0, enhanced), doc, track["duration"])
+                base = self._cached(_analysis_key(track, doc, 0, enhanced, repair=True), doc, track["duration"],
+                                    lines_only=True)
                 if base and base.get("repaired"):
                     doc = _repaired(doc, base["starts"], track["duration"])
-            return dict(doc, analysisKey=key)
+                if not words:
+                    return doc
+            return doc if pure else dict(doc, analysisKey=key)
         if check and result.get("suspect") and monotonic() >= result.get("retryAfter", 0):
             doc = dict(doc, rematchKey=key)
         if result.get("repaired"):
             doc = _repaired(doc, result["starts"], track["duration"])
         elif not doc["synced"]:
             if not result.get("starts"):
+                if pure:
+                    return doc
                 failed = dict(doc, alignmentFailed=True)
                 if enhanced:
                     failed["timingWarning"] = {"checked": 0, "suspect": 0}
@@ -413,6 +486,8 @@ class LyricTiming:
 
     def analyze(self, track, override, online, key, settings, active, *, progress=lambda _: None, background=False):
         """Run on the bridge worker, outside the playback lock. Serialize decoders."""
+        if settings.get("pureListening"):
+            return
         from .lyric_alignment import audio_features
         from .lyric_fit import timing_fit
         from .lyric_words import align_words
@@ -437,7 +512,7 @@ class LyricTiming:
             # A failed integrity check changes the installed state. Never
             # persist that fallback under the original model's cache key.
             enhanced = self._enhanced(doc, settings)
-            result = {}
+            result = {"offset": settings.get("offset") or 0}
             traces = None
             persist = False
             session = {}
@@ -467,13 +542,14 @@ class LyricTiming:
                         progress("checking")
                         fit = timing_fit(doc["lines"], features(), duration)
                         result["suspect"] = fit.suspect
-                    if doc.get("forceWords") or settings.get("audioWordTiming", True):
+                    words = doc.get("forceWords") or settings.get("audioWordTiming", True)
+                    repair = enhanced and settings.get("autoAlignLyrics", True) and _movable(doc)
+                    if words or repair:
                         if traces is None or (not traces and (session.get("emissions") or
                                                               str(enhanced).endswith("english"))):
                             _, traces = self._recognize(track, doc, settings, active, progress, session=session)
                         if not active():
                             return
-                        result["offset"] = settings.get("offset") or 0
                         if traces and (not doc.get("timedLocally") or result.get("starts")):
                             doc, traces = self._verify_lines(track, doc, traces, features(), result, settings,
                                                              session, active, progress)
@@ -481,19 +557,28 @@ class LyricTiming:
                         session.pop("english_scores", None)
                         if not active():
                             return
+                    if words:
                         progress("words")
-                        result["words"] = align_words(doc["lines"], features(), duration, offset=result["offset"])
+                        result["words"] = align_words(doc["lines"], features(), duration,
+                                                      offset=result["offset"], active=active)
                         if traces and active():
                             from .mandarin_ctc import overlay
 
                             result["words"], result["matched"] = overlay(
                                 doc["lines"], traces, result["words"], duration, result["offset"], bands=features()
                             )
-                        # A temporary model failure must not turn lightweight
-                        # fallback timings into a permanent enhanced result.
-                        persist = not session.get("failed") and (bool(traces) or bool(session.get("completed")) or not enhanced)
-                        if background and not persist:
-                            return
+                    else:
+                        result["lineCount"] = len(doc["lines"])
+                        if result.get("starts") and traces and not result["offset"] and active():
+                            self._cache_phrase_anchors(track, doc, enhanced, traces)
+                    # A temporary model failure must not turn lightweight
+                    # fallback timings into a permanent enhanced result.
+                    persist = not session.get("failed") and (
+                        bool(traces) or bool(session.get("completed")) or not enhanced or
+                        (not words and bool(result.get("starts")))
+                    )
+                    if background and not persist:
+                        return
                 except ValueError:
                     if background:
                         return
@@ -508,8 +593,7 @@ class LyricTiming:
         if not settings.get("autoAlignLyrics", True) or result.get("repaired"):
             return doc, traces
         lines = doc["lines"]
-        movable = (not result["offset"] and not result.get("starts") and not doc.get("timedLocally")
-                   and not any(r.get("words") for r in lines))
+        movable = not result["offset"] and not result.get("starts") and _movable(doc)
         if movable and getattr(traces, "english", ()):
             from .english_ctc import recover_shift
 
@@ -558,9 +642,11 @@ class LyricTiming:
             if not active():
                 return False
             try:
-                bands = audio_features(track["path"], duration)
+                bands = audio_features(track["path"], duration, active=active)
             except ValueError:
                 return False
+        if not active():
+            return False
         old = timing_fit(previous["lines"] if previous["synced"] else [], bands, duration)
 
         def accept(candidate):
@@ -591,8 +677,8 @@ class LyricTiming:
         key = _analysis_key(track, draft, 0, enhanced)
         persist = False
         try:
-            bands = audio_features(track["path"], duration)
-            overlay = align_words(rows, bands, duration)
+            bands = audio_features(track["path"], duration, active=active)
+            overlay = align_words(rows, bands, duration, active=active)
             session = {}
             _, traces = self._recognize(track, draft, dict(settings, offset=0), active, session=session)
             if traces:
@@ -622,7 +708,7 @@ class LyricTiming:
             # A global offset may move credits before zero, and some LRCs
             # include extra lines after the last sample. Only carry through
             # unmodified outliers from the actual score on the playback clock.
-            current = self.apply(track, doc, override, settings)
+            current = self._resolved(track, doc, key, settings or {})
             offset = (settings or {}).get("offset") or 0
             retained = [round(row["start"] - offset, 3) for row in current["lines"]] if current["synced"] else None
             times = _starts(request.get("starts"), len(lines), duration, retained=retained)
@@ -649,7 +735,8 @@ class LyricTiming:
                 times = []
             elif action == "save":
                 outside = times[0] < 0 or times[-1] >= duration
-                force_words = request.get("forceWords") is True
+                preferences = current if (settings or {}).get("pureListening") else request
+                force_words = preferences.get("forceWords") is True
                 if force_words or outside:
                     times = {"starts": times, "forceWords": force_words, "keepOutside": outside}
             else:
@@ -695,7 +782,7 @@ class LyricTiming:
             if not active():
                 return {}
         try:
-            times = align_audio(track["path"], lines, duration, **options)
+            times = align_audio(track["path"], lines, duration, active=active, **options)
             return {"starts": _starts(times, len(lines), duration), "method": "audio"}
         except ValueError as exc:
             # No discernible phrase boundaries is an expected result. Leave

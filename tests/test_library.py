@@ -247,6 +247,59 @@ class LibraryTests(unittest.TestCase):
             api._call("albumAccent", dict(id=1, albumKey=key, color=None))
         self.assertEqual(self.db.album_accents(), {key: "#123456"})
 
+    def test_transient_read_error_does_not_remove_a_known_track(self):
+        self.db.scan([self.music])
+        _wav(self.two, seconds=3)
+        with patch("resonance.library._probe", side_effect=PermissionError("in use")):
+            report = self.db.scan([self.music])
+            self.assertEqual((report["failed"], report["missing"]), (1, 0))
+            self.assertEqual(set(self.db.present_ids()), {1, 2})
+            self.assertEqual(self.db.scan([self.two], files_only=True)["ids"], [])
+        self.assertEqual(self.db.scan([self.music])["updated"], 1)
+        self.assertEqual(self.db.get(2)["duration"], 3)
+        self.two.unlink()
+        self.assertEqual(self.db.scan([self.music])["missing"], 1)
+
+    def test_release_groups_use_album_credit_and_skip_unknown_releases(self):
+        self.db.scan([self.music])
+        for i, credit in enumerate(("One", "Two"), 1):
+            self.db.edit(i, {"album": "Same", "albumArtist": credit})
+        self.assertEqual(self.db.groups("album"), [])
+        self.assertEqual(self.db.query_ids({"albumGroups": True}), [])
+        self.assertEqual(self.db.stats()["albums"], 2)
+        one = self.db.get(1)
+        two = self.db.edit(2, {"album": "ＳＡＭＥ", "albumArtist": " Ｏne "})
+        self.assertEqual(one["releaseKey"], two["releaseKey"])
+        self.assertEqual(self.db.query_ids({"album": "Same", "releaseKey": one["releaseKey"]}), [1, 2])
+        self.assertEqual(self.db.groups("album")[0]["count"], 2)
+        self.assertEqual(self.db.groups("album")[0]["artist"], "One")
+        for i in (1, 2):
+            self.db.edit(i, {"album": "未知专辑"})
+        self.assertEqual(self.db.groups("album"), [])
+        self.assertEqual(self.db.query_ids({"albumGroups": True}), [])
+        self.assertEqual(self.db.query_ids({"album": "未知专辑", "releaseKey": self.db.get(2)["releaseKey"]}), [2])
+
+    def test_album_order_matches_wall_after_legacy_migration(self):
+        for name in ("c", "d"):
+            _wav(self.music / (name + ".wav"))
+        self.db.scan([self.music])
+        for i, album in enumerate(("A", "A", "A Part 2", "A Part 2"), 1):
+            self.db.edit(i, {"album": album, "trackNumber": i})
+        with self.db._db() as db:
+            db.execute("DROP INDEX track_release")
+            db.execute("ALTER TABLE tracks DROP COLUMN releaseKey")
+        with patch("resonance.library._probe", side_effect=AssertionError):
+            migrated = Library(str(self.index))
+        self.assertEqual([g["name"] for g in migrated.groups("album")], ["A", "A Part 2"])
+        opts = dict(albumGroups=True, sort="album")
+        self.assertEqual(migrated.query_ids(opts), [1, 2, 3, 4])
+        self.assertEqual(migrated.query_ids(dict(opts, desc=True)), [3, 4, 1, 2])
+
+    def test_scroll_page_skips_summary_and_keeps_order(self):
+        self.db.scan([self.music])
+        opts = dict(sort="title", desc=True, limit=1, offset=1)
+        self.assertEqual(self.db.query(dict(opts, pageOnly=True)), {"items": self.db.query(opts)["items"]})
+
     def test_incremental_and_missing(self):
         (self.music / "bad.mp3").write_bytes(b"not audio")
         events = []

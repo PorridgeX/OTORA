@@ -130,7 +130,10 @@ def verify(page):
     assert not picked() and evaluate("!$('#drawer').hidden && !queueView.selection.items.size")
     assert page.locator(".queueActions").is_hidden()
     page.keyboard.press("Control+a")
-    assert evaluate("queueView.selection.items.size === 12345 && queueTest.valid()")
+    assert evaluate("queueView.selection.items.size === 12345")
+    # The selection bar changes the viewport height. ResizeObserver retires
+    # the last overscan row at the next layout, after the synchronous keydown.
+    wait("queueTest.valid()")
     page.keyboard.press("Escape")
     assert evaluate("state.index === 6172 && !queueTest.edits.length")
     click("saveQueue")

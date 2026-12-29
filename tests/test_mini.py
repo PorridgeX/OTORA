@@ -433,6 +433,29 @@ class MiniTests(unittest.TestCase):
         self.assertEqual(restored._opacity, .83)
         self.assertEqual((self.form.Width, self.form.Height), (920, 136))
 
+    def test_wake_observes_visible_state_across_pure_listening_switches(self):
+        settings = self.api._player.settings
+        settings.update(motion=True, pureListening=True)
+        strip = self.controller()
+        wakes = []
+        notify = self.form.webview.CoreWebView2.ExecuteScriptAsync
+        notify.side_effect = lambda script: wakes.append(("miniShown" in script, strip.status()["visible"]))
+        strip.action({"action": "show"})
+        self.assertIsNone(strip._fade_timer)
+        strip.action({"action": "hide"})
+        self.form.Hide.assert_called_once()
+        settings["pureListening"] = False
+        strip.action({"action": "show"})
+        fade = strip._fade_timer
+        self.assertTrue(fade.running)
+        settings["pureListening"] = True
+        strip.action({"action": "hide"})
+        self.assertTrue(fade.disposed)
+        self.assertIsNone(strip._fade_timer)
+        self.assertEqual(wakes, [(True, True), (True, True)])
+        self.main.events.closing.fire()
+        self.assertFalse(json.loads(self.file.read_text())["visible"])
+
     def test_rapid_hide_reopen_reverses_fade_and_disposes_timers(self):
         self.api._player.settings["motion"] = True
         strip = self.controller()

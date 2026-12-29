@@ -61,12 +61,17 @@ class LyricPrefetch:
 
     def _state(self):
         p = self.player
-        if not p.cur or not p._wanted or p.dead.is_set() or p.loop:
+        if not p.cur or not p._wanted or p.dead.is_set() or p.loop or p.settings.get("pureListening"):
             return None
         # Don't use player.revision: volume adjustments and seeks don't change
         # upcoming songs. No database or file access while holding the lock.
         return _Plan(p.cur["id"], (p.index, p.queue_version, p.settings["repeat"]),
                      (self.pack_revision, *(p.settings[k] for k in _OPTIONS)))
+
+    def invalidate(self):
+        with self.player.lock:
+            self._pending.clear()
+            self._plan = None
 
     def _note(self, track_id):
         note = self.player.notes.get(str(track_id), {})
@@ -76,7 +81,7 @@ class LyricPrefetch:
         p = self.player
         with p.lock:
             plan = self._state()
-            if plan != self._plan:
+            if plan is None or plan != self._plan:
                 self._plan = plan
                 self._pending = list(p.upcoming_ids(3)) if plan else []
                 return
@@ -98,7 +103,7 @@ class LyricPrefetch:
                 # request reuse the same decoder, even across a gapless splice.
                 key = self.analyzing_key
                 promoted = key and now and now.current == track_id and now.settings == plan.settings
-                valid = (now == plan or promoted) and self._note(track_id) == note
+                valid = self._plan == plan and (now == plan or promoted) and self._note(track_id) == note
                 if not valid or any(not promoted or k != key for k in self._requests):
                     cancelled = True
                 return not cancelled
@@ -110,7 +115,7 @@ class LyricPrefetch:
             if cancelled:
                 # Rebuild once foreground work has settled, even if only a
                 # manual edit (no queue change) interrupted the decoder.
-                self._plan = None
+                self.invalidate()
 
     def _prepare(self, track_id, note, options, active):
         track = self.player.lib.get(track_id)

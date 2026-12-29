@@ -10,8 +10,9 @@ from threading import Lock
 from time import monotonic
 
 from . import deepseek_translation as client
+from .billed_cache import BilledCache
 from .lyric_match import norm
-from .lyric_translation import _load, _store
+from .lyric_translation import CacheUnavailable
 
 _LABEL = re.compile(r"^(.{1,32}?)(?:\s*[:：]\s*|\s+[-–—]\s+|\s+by\s+)(.{1,80})$", re.IGNORECASE)
 _PART = re.compile(r"^(?:男|女|合|男女|男声|女声|独白|旁白|对白|合唱|齐唱|领唱|和声|主歌|副歌|"
@@ -68,21 +69,22 @@ class CreditReview:
     def __init__(self, home):
         self._path = Path(home) / "cache" / "lyric-translation" / "credits.sqlite3"
         self._worker = Lock()
-        self._last = None
+        self._responses = BilledCache(self._path)
         self._failure = None
         self.revision = 0
 
     def _read(self, digest, rows):
-        if self._last and self._last[0] == digest:
-            return self._last[1]
-        raw = _load(self._path, [digest]).get(digest)
-        if raw:
-            try:
+        try:
+            raw, _ = self._responses.read(digest)
+            if raw is not None:
                 values = json.loads(raw)
                 if isinstance(values, list) and all(type(i) is int and i in rows for i in values):
                     return sorted(set(values))
-            except (TypeError, ValueError, RecursionError):
-                pass
+                return []
+        except (CacheUnavailable, TypeError, ValueError, RecursionError):
+            # Only an actual miss authorizes a billable review. A later read
+            # can retry the cache without treating this as a persisted decision.
+            return []
         return None
 
     @staticmethod
@@ -129,8 +131,7 @@ class CreditReview:
                 return []
             if not active():
                 return []
-            _store(self._path, {digest: json.dumps(result)})
-            self._last = (digest, result)
+            self._responses.save(digest, json.dumps(result))
             if result:
                 self.revision += 1
             return result

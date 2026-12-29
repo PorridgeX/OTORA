@@ -156,7 +156,7 @@ def vocabulary(file):
             (line.rsplit(" ", 1) for line in file.read_text(encoding="utf8").splitlines())}
 
 
-def _trace(scores, chars, sounds, vocab, groups):
+def _trace(scores, chars, sounds, vocab, groups, *, active=lambda: True):
     """Select an ordered sequence of CTC spikes, ignoring instrumental gaps."""
     columns, boundaries, indices = {}, [], []
     alternatives, syllables = [], {}
@@ -199,6 +199,8 @@ def _trace(scores, chars, sounds, vocab, groups):
     cost[0] = 0
     blank = np.maximum(scores[:, 0].astype(np.float32), -2.0)
     for t in range(frames):
+        if t % 256 == 0 and not active():
+            return None
         advance = cost[:-1] + emissions[t, indices] - blank[t]
         path[t] = advance > cost[1:]
         if alternatives:
@@ -415,8 +417,10 @@ def _calibrate(lines, traces):
     return {i: (times + delta, q) for i, (times, q) in traces.items()}
 
 
-def locate(scores, vocab, lines, duration, *, offset=None, skip=()):
+def locate(scores, vocab, lines, duration, *, offset=None, skip=(), active=lambda: True):
     """Find phrase anchors globally, or respect every supplied time boundary."""
+    if not active():
+        return None, {}
     groups = _homophones(vocab)
     items = {}
     for index, row in enumerate(lines):
@@ -433,7 +437,7 @@ def locate(scores, vocab, lines, duration, *, offset=None, skip=()):
     if offset is None:
         chars = [ch for part in items.values() for ch in part]
         sounds = [sound for part in items.values() for sound in readings(part)]
-        aligned = _trace(scores, chars, sounds, vocab, groups)
+        aligned = _trace(scores, chars, sounds, vocab, groups, active=active)
         if aligned is None or not _credible(aligned[1]):
             return None, {}
         pos = 0
@@ -445,6 +449,8 @@ def locate(scores, vocab, lines, duration, *, offset=None, skip=()):
         starts = _fill(anchors, len(lines), duration) if anchors else None
         return (starts, traces) if starts else (None, {})
     for index, chars in items.items():
+        if not active():
+            return None, {}
         row = lines[index]
         start = row["start"] - offset
         end = min(duration, row["end"] - offset, start + min(24, len(chars) * 1.1 + 3))
@@ -454,7 +460,7 @@ def locate(scores, vocab, lines, duration, *, offset=None, skip=()):
             continue
         a = max(0, round((start - 0.24) / _STEP))
         b = round(end / _STEP)
-        aligned = _trace(scores[a:b], chars, readings(chars), vocab, groups)
+        aligned = _trace(scores[a:b], chars, readings(chars), vocab, groups, active=active)
         if aligned is not None:
             traces[index] = (a + aligned[0]) * _STEP + latency + offset, aligned[1]
     return None, _calibrate(lines, traces)
@@ -610,7 +616,7 @@ def recognize(folder, key, pack, track, rows, offset, active, progress, *, sessi
                 store, revision = guides
                 store.save_auto(revision, guesses)
     else:
-        starts, traces = locate(scores, vocab, rows, track["duration"], offset=offset, skip=skip)
+        starts, traces = locate(scores, vocab, rows, track["duration"], offset=offset, skip=skip, active=active)
     if active():
         if session is not None:
             session["completed"] = True

@@ -18,7 +18,7 @@ from tests.test_player import Clock
 _SCORE = "[00:01]甲乙\n[00:04]丙丁"
 
 
-def estimates(lines, frames, duration, *, offset):
+def estimates(lines, frames, duration, *, offset, active=None):
     return [[{"text": row["text"], "start": row["start"], "end": row["start"] + .3}] for row in lines]
 
 
@@ -54,6 +54,59 @@ class PrefetchTests(unittest.TestCase):
     def run_steps(self, n=5):
         for _ in range(n):
             self.warm.step()
+
+    def test_pure_listening_disables_expensive_work_without_overwriting_preferences(self):
+        call = self.api._call
+        prefs = {"motion": True, "spectrum": True, "onlineLyrics": True, "audioWordTiming": True,
+                 "lyricGlow": 135, "ambientPulse": 75, "japaneseReading": "romaji", "englishTiming": False}
+        call("config", prefs)
+        self.warm.step()
+        quiet = call("config", {"pureListening": True})
+        self.assertFalse(quiet["motion"] or quiet["spectrum"] or quiet["audioWordTiming"] or quiet["onlineLyrics"])
+        self.assertEqual(quiet["progressStyle"], "line")
+        self.assertFalse(call("miniStatus", {})["motion"])
+        self.assertFalse(call("init", {})["settings"]["motion"])
+        self.run_steps()
+        self.align.assert_not_called()
+        with (patch.object(self.api._timing, "analyze", side_effect=AssertionError),
+              patch.object(self.api._online, "lookup", side_effect=AssertionError),
+              patch.object(self.api._cloud, "apply", side_effect=AssertionError),
+              patch("resonance.api.waveform_with_bpm", side_effect=AssertionError)):
+            doc = self.read(self.a)
+            self.assertTrue(doc["synced"] and doc["lines"])
+            self.assertNotIn("analysisKey", doc)
+            self.assertIsNone(call("lyricTiming", {"id": self.a, "action": "auto"}))
+            self.assertEqual(call("onlineLyrics", {"id": self.a})["status"], "disabled")
+            self.assertIsNone(call("translateLyrics", {"id": self.a, "key": doc["timingKey"]}))
+            self.assertEqual(call("wave", {"id": self.a}), [])
+        with self.assertRaises(ValueError):
+            call("config", {"motion": False})
+        call("config", {"volume": .3})
+        self.player.close()
+        other = DesktopAPI(self.home, media=False)
+        self.addCleanup(other._player.close)
+        self.assertTrue(other._call("init", {})["settings"]["pureListening"])
+        restored = other._call("config", {"pureListening": False})
+        self.assertEqual({k: restored[k] for k in prefs}, prefs)
+        self.assertEqual(restored["volume"], .3)
+
+    def test_entering_pure_mode_drops_pending_work_even_during_decode(self):
+        calls = []
+
+        def interrupt(track_id, note, options, active):
+            calls.append(track_id)
+            if track_id == self.b:
+                self.assertTrue(active())
+                self.api._call("config", {"pureListening": True})
+                self.assertFalse(active())
+
+        with patch.object(self.warm, "_prepare", side_effect=interrupt):
+            self.run_steps(7)
+        self.assertEqual(calls, [self.b])
+        self.assertFalse(self.warm._pending)
+        self.api._call("config", {"pureListening": False})
+        self.run_steps(6)
+        self.assertEqual(self.align.call_count, 3)
 
     def test_quiet_three_track_window_slides_without_redecoding(self):
         self.warm.step()

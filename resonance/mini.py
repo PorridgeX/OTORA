@@ -251,7 +251,8 @@ class MiniPlayer:
         form = self._window.native
         start = self._opacity
         end = state["opacity"] / 100 if state["visible"] else 0.0
-        if not self._api._player.settings["motion"] or start == end:
+        settings = self._api._player.settings
+        if settings.get("pureListening") or not settings["motion"] or start == end:
             self._opacity = end
             _style(form, state, end)
             if not end:
@@ -379,7 +380,6 @@ class MiniPlayer:
         if not state["visible"] or state["passthrough"]:
             self._stop_drag()
         showing = state["visible"] and not previous["visible"]
-        reopening = showing and self._window is not None
         if state["visible"]:
             if not self._window:
                 self._create()
@@ -401,9 +401,10 @@ class MiniPlayer:
         self._state = state
         if name != "expand":
             self._save()
-        if reopening:
-            # The first navigation boots via pywebviewready. Wake the panel
-            # immediately on later opens without a synchronous run_js call.
+        if showing:
+            # Publish visibility before waking the strip. Even the first
+            # navigation could have polled while still hidden. A page that
+            # hasn't loaded yet will start via pywebviewready.
             try:
                 core = form.webview.CoreWebView2
                 if core is not None:

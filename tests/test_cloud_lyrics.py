@@ -3,9 +3,11 @@
 import io
 import json
 import logging
+import sqlite3
 import unittest
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -133,6 +135,50 @@ class CloudLyricsTests(unittest.TestCase):
         result = self.api._call("translateLyrics", self.request)
         self.assertEqual(result["translations"], ["新译首句", "", "旧版末句"])
         self.translate.assert_called_once_with(KEY, ROWS, METADATA)
+
+    def test_locked_cache_never_triggers_an_extra_billable_request(self):
+        self.action("save")
+        first = self.api._call("translateLyrics", self.request)
+        self.restart()
+        with closing(sqlite3.connect(self.api._cloud._cache)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            result = self.api._call("translateLyrics", self.request)
+            self.assertTrue(result["warning"])
+            self.assertNotIn(KEY, repr(result))
+            self.assertNotIn(str(self.home), repr(result))
+        self.assertEqual(self.api._call("translateLyrics", self.request), first)
+        self.translate.assert_called_once()
+
+    def test_locked_cache_preserves_paid_revision_for_next_session(self):
+        self.action("save")
+        self.api._call("translateLyrics", self.request)
+        revised = {0: "列车已抵达", 2: "灯在树上方"}
+        self.translate.return_value = revised
+        with closing(sqlite3.connect(self.api._cloud._cache)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            result = self.api._call("translateLyrics", dict(self.request, refresh=True))
+            self.assertEqual(result["translations"], [revised[0], "", revised[2]])
+            self.assertTrue(result["warning"])
+            self.assertEqual(self.api._call("translateLyrics", self.request)["translations"], result["translations"])
+        self.restart()
+        restored = self.api._call("translateLyrics", self.request)
+        self.assertEqual(restored, dict(result, warning=""))
+        self.restart()
+        self.assertEqual(self.api._call("translateLyrics", self.request), restored)
+        self.assertEqual(self.translate.call_count, 2)
+
+    def test_full_disk_keeps_response_in_memory_until_only_the_write_can_retry(self):
+        self.action("save")
+        with patch("resonance.billed_cache._store", return_value=False), \
+                patch("resonance.billed_cache.NamedTemporaryFile", side_effect=PermissionError):
+            first = self.api._call("translateLyrics", self.request)
+            self.assertTrue(first["warning"])
+            self.assertEqual(first["translations"], [TRANSLATED[0], "", TRANSLATED[2]])
+            self.assertEqual(self.api._call("translateLyrics", self.request), first)
+        self.assertEqual(self.api._call("translateLyrics", self.request), dict(first, warning=""))
+        self.restart()
+        self.assertEqual(self.api._call("translateLyrics", self.request), dict(first, warning=""))
+        self.translate.assert_called_once()
 
     def test_credential_lifecycle_controls_visibility_and_persists_only_the_flag(self):
         init = self.api._call("init", {})
@@ -270,6 +316,34 @@ class CloudLyricsTests(unittest.TestCase):
         self.action("enable")
         self.api._call("translateLyrics", self.request)
         self.assertEqual(self.translate.call_count, 2)
+
+    def test_pure_listening_during_key_verification_cannot_save_or_enable(self):
+        self.api._call("config", {"translations": False})
+        for switch_back in (False, True):
+            with self.subTest(switch_back=switch_back):
+                entered, release = Event(), Event()
+
+                def verify(_key):
+                    entered.set()
+                    self.assertTrue(release.wait(3))
+
+                self.verify.side_effect = verify
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(self.api.invoke, "translationKey", {"action": "save", "key": KEY})
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        self.api._call("config", {"pureListening": True})
+                        if switch_back:
+                            self.api._call("config", {"pureListening": False})
+                    finally:
+                        release.set()
+                    response = future.result(timeout=4)
+                self.assertIn("error", response)
+                self.assertNotIn(KEY, repr(response))
+                self.assertFalse(self.api._cloud.secret.exists())
+                self.assertFalse(self.api._player.settings["deepseekTranslation"])
+                self.assertFalse(self.api._player.settings["translations"])
+                self.api._call("config", {"pureListening": False})
 
     def test_network_failure_uses_local_pack_and_does_not_retry_on_another_window_request(self):
         self.action("save")
@@ -412,6 +486,20 @@ class CloudLyricsTests(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.api.invoke("lyricCredits", request), {"data": {"reviewedCredits": []}})
         self.assertEqual(review.call_count, 2)
+
+    def test_locked_credit_cache_does_not_repeat_review(self):
+        self.action("save")
+        self.api._call("config", {"deepseekCredits": True})
+        self.lrc.write_text("[00:00]字幕校对：小林\n[00:01]今天好晴朗", encoding="utf-8")
+        request = self.query(self.track)
+        with patch("resonance.deepseek_translation.classify_credits", return_value=[0]) as review:
+            self.api._call("lyricCredits", request)
+            self.restart()
+            with closing(sqlite3.connect(self.api._credits._path)) as writer:
+                writer.execute("BEGIN EXCLUSIVE")
+                self.api._call("lyricCredits", request)
+            self.assertEqual(self.api._call("lyricCredits", request), {"reviewedCredits": [0]})
+            review.assert_called_once()
 
 
 class CreditCandidatesTests(unittest.TestCase):

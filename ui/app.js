@@ -647,6 +647,7 @@ function syncAccent() {
 }
 function syncTheme() {
   const root = document.documentElement;
+  root.classList.toggle('pureListening', !!cfg.pureListening);
   syncAccent();
   syncLyricTypography();
   root.dataset.theme = cfg.theme;
@@ -662,8 +663,9 @@ function syncTheme() {
   updateButtons();
 }
 async function configure(p) {
+  if (Object.keys(p).some(pureLocked)) return;
   Object.assign(cfg, p);
-  if ('adaptiveGpu' in p || 'adaptiveFps' in p) syncRenderBudget();
+  if ('adaptiveGpu' in p || 'adaptiveFps' in p || 'pureListening' in p) syncRenderBudget();
   syncTheme();
   await api('config', p);
   if ('shuffle' in p) {
@@ -717,290 +719,6 @@ function updateVolume() {
   if (speaker.dataset.glyph !== glyph) {
     speaker.dataset.glyph = glyph;
     speaker.innerHTML = icon(glyph, 19);
-  }
-}
-// WebView2 can continue reporting a visible document while its native host
-// is minimized. Losing focus alone never reduces quality.
-let activityLevel = 'active', activityRevision = 0, pollTimer, frameRequest, releaseMeters;
-let renderInterval = 0, nextRender = 0, lastVsync, due;
-function syncRenderBudget() {
-  const reduced = reduceGraphics();
-  renderInterval = reduced ? 1000 / (cfg.adaptiveFps || 60) : 0;
-  nextRender = 0;
-  lastVsync = undefined;
-  document.documentElement.classList.toggle('gpuLimited', reduced);
-  if (titlePan) {
-    if (reduced) titlePan.pause();
-    else titlePan.play();
-  }
-  visual.settled = false;
-  canvasDirty = true;
-  if (!reduced) scheduleLyricPrep();
-}
-// Keep fractional deadlines across refreshes (e.g. 45 fps on a 144 Hz
-// display). Skip missed frames, never replay them or slow the audio clock.
-// All animation callbacks in the same vsync share one decision.
-function renderDue(now) {
-  if (!renderInterval) return true;
-  if (now === lastVsync) return due;
-  lastVsync = now;
-  due = now + .5 >= nextRender;
-  if (due) {
-    if (now - nextRender >= renderInterval) nextRender = now;
-    nextRender += renderInterval;
-  }
-  return due;
-}
-function getActivityLevel() { return activityLevel; }
-function requestPaint() {
-  if (activityLevel !== 'hidden' && !frameRequest) frameRequest = requestAnimationFrame(frame);
-}
-function syncActivity(s) {
-  const level = document.hidden || s?.hidden || s?.minimized ? 'hidden'
-    : s?.foreground === false ? 'background' : 'active';
-  if (activityLevel === level) return;
-  const waking = activityLevel === 'hidden';
-  activityLevel = level;
-  setArtActivityLevel(level);
-  setLyricActivityLevel(level);
-  if (level === 'hidden') {
-    scrubTrail = hoverTrail = null;
-    releaseIntro?.();
-    cancelAnimationFrame(frameRequest);
-    frameRequest = 0;
-    clearTimeout(portraitTimer);
-    releaseMeters = setTimeout(() => {
-      if (activityLevel !== 'hidden') return;
-      for (const canvas of $$('#meter, #wave canvas')) {
-        canvas.width = canvas.height = 1;
-        meterRows.delete(canvas);
-      }
-      visual.waveFrom = [];
-    }, 6000);
-  } else if (waking) {
-    clearTimeout(releaseMeters);
-    canvasDirty = waveDirty = true;
-    visual.settled = false;
-    schedulePortraits(0);
-    requestPaint();
-  }
-}
-function onVisibility(hidden = document.hidden) {
-  if (!window.otoraReady) return;
-  // Resume painting with the local clock. A pending standby reply must not
-  // put the window back to sleep after this edge.
-  activityRevision++;
-  syncActivity({hidden, foreground: document.hasFocus()});
-  clearTimeout(pollTimer);
-  if (!busy) pollTimer = setTimeout(poll, activityLevel === 'hidden' ? 1500 : 0);
-}
-document.addEventListener('visibilitychange', () => onVisibility());
-window.addEventListener('focus', () => onVisibility());
-window.chrome?.webview?.addEventListener('message', ({data}) => {
-  if (data === 'otora:hidden' || data === 'otora:visible') onVisibility(data === 'otora:hidden');
-});
-let busy = false;
-async function poll() {
-  if (busy) return;
-  const activity = activityRevision;
-  try {
-    if (!pendingCommand) {
-      busy = true;
-      const serial = commandNo, revision = windowRevision;
-      try {
-        const r = await api('status', activityLevel === 'hidden'
-          ? {standby:true, trackId:track?.id, playing:state?.playing} : {});
-        if (serial === commandNo && activity === activityRevision && !r.standby) applyStatus(r, revision);
-      } finally {
-        busy = false;
-      }
-    }
-  } catch (err) {
-    console.warn('Status update', err);
-  }
-  pollTimer = setTimeout(
-    poll,
-    activityLevel === 'hidden'
-      ? 1500
-      : activity !== activityRevision ? 0
-      : clockRunning(state) || state?.loading
-        ? view === 'immersive' || view === 'home'
-          ? 75
-          : 190
-        : state?.scan.busy
-          ? 300
-          : 650,
-  );
-}
-let commandNo = 0;
-async function command(op, p = {}, replaceQueue = op === 'start' || op === 'playArtist' || op === 'playAlbum') {
-  const n = ++commandNo, revision = windowRevision, activity = activityRevision;
-  pendingCommand++;
-  try {
-    const s = await api(op, p);
-    if (s && n === commandNo) {
-      // A new selection can replace the rest of the queue without changing its size or cursor.
-      const sameSlot = s.index === state.index && s.count === state.count && s.track?.id === track?.id;
-      applyStatus(s, revision, replaceQueue, activity);
-      if (op === 'start' && sameSlot) renderDeskQueue();
-    }
-  } finally {
-    pendingCommand--;
-  }
-}
-function control(action, value) {
-  if (!track && !summary.stats.tracks) return openImport();
-  if (!track && ['play', 'toggle'].includes(action)) return play();
-  return command('control', { action, value });
-}
-// Only detail views have a singular scope. The artists filter and album
-// overview (albumGroups) still start regular queues.
-function playbackCollection(opts) {
-  return opts?.artist ? 'artist' : opts?.album ? 'album' : '';
-}
-function play(id, opts = {}, random = false) {
-  if (id && tracks.get(id)?.missing) return notify('文件不在原位置，请检查所在磁盘');
-  const collection = playbackCollection(opts);
-  if (collection) {
-    const op = collection === 'artist' ? 'playArtist' : 'playAlbum';
-    return command(op, random ? { id, opts, random } : { id, opts });
-  }
-  if (random) cfg.shuffle = true;
-  return command('start', { id, opts, random });
-}
-async function loadTrackWave(id, previousWave = samples) {
-  const wave = await api('wave', { id, withTempo: true });
-  const a = Array.isArray(wave) ? wave : wave.samples;
-  if (track?.id !== id || (id < 0 && !a.length && samples.length && visual.buffered === id)) return;
-  setLyricTempo(wave.bpm);
-  visual.buffered = a.length ? id : null;
-  visual.waveFrom = canMove() ? previousWave : [];
-  samples = a;
-  canvasDirty = true;
-  visual.settled = false;
-  visual.waveStart = performance.now();
-}
-function applyStatus(s, revision = windowRevision, replaceQueue = false, activity = activityRevision) {
-  if (!s) return;
-  const prev = state;
-  if ((revision !== windowRevision || windowPending) && prev) {
-    s.fullscreen = prev.fullscreen;
-    s.maximized = prev.maximized;
-  }
-  const now = performance.now();
-  const sameTrack = track?.id === s.track?.id && prev?.index === s.index;
-  if (!sameTrack || !!prev?.queueFinished !== !!s.queueFinished) {
-    endGlowAt = s.queueFinished && canMove() ? now : -Infinity;
-    waveDirty = true;
-  }
-  if (!sameTrack) {
-    cancelScrub();
-    scrubTrail = hoverTrail = null;
-    pendingSeek = null;
-  }
-  // A delayed poll can trail the animation clock by a few milliseconds. Hold
-  // the last frame until audio catches up, but honor explicit seeks and loops.
-  clockFloor = sameTrack && clockRunning(prev) && clockRunning(s) && !pendingCommand && s.position >= prev.position
-    ? playbackTime(now)
-    : 0;
-  state = s;
-  if (activity === activityRevision) syncActivity(s);
-  if (!!prev?.gpuBusy !== !!s.gpuBusy && cfg.adaptiveGpu !== false) syncRenderBudget();
-  if (s.mini) syncMini(s.mini);
-  const heartChanged = sameTrack && track && track.favorite !== s.track.favorite;
-  const albumChanged = track?.albumKey !== s.track?.albumKey;
-  const changed =
-    track?.id !== s.track?.id ||
-    track?.title !== s.track?.title ||
-    track?.artist !== s.track?.artist ||
-    track?.album !== s.track?.album;
-  const orderChanged = prev?.queueVersion !== s.queueVersion;
-  const volumeChanged = s.masterVolume != null && cfg.volume !== s.masterVolume && !volumePending;
-  if (volumeChanged) cfg.volume = s.masterVolume;
-  const switcher =
-    changed || orderChanged || volumeChanged ||
-    playRequested(prev) !== playRequested(s) ||
-    prev?.playing !== s.playing ||
-    prev?.fadingOut !== s.fadingOut ||
-    track?.favorite !== s.track?.favorite ||
-    prev?.count !== s.count ||
-    prev?.index !== s.index;
-  playingTime = s.position;
-  stamp = now;
-  track = remember(s.track);
-  if (s.lyricJob && !changed) showLyricProgress(s.lyricJob);
-  if (heartChanged) showFavorite(track);
-  if (!$('#mask').hidden) updateAudioRoute();
-  if (changed) {
-    discardStagedScore();
-    const previousWave = samples;
-    if (!track || !canMove()) samples = [];
-    localRequest = null;
-    readingRequest = null;
-    lyrics = track ? {status: 'reading'} : {};
-    setLyricTempo(null);
-    if ($('#mask:not([hidden]) :is(.cueSettings,.cueSources,.lyricEditor)')) hide('#mask');
-    let localLyrics;
-    abStart = null;
-    if (track) {
-      loadTrackWave(track.id, previousWave);
-      localLyrics = fetchLyrics();
-    }
-    const ready = warmCover(track?.id);
-    if (!track && view === 'immersive') go('home');
-    if (surface.childElementCount && ['home', 'immersive'].includes(view))
-      changeTrack(track?.id, ready, localLyrics);
-    $$('.song').forEach((el) => el.classList.toggle('current', +el.dataset.id === track?.id));
-    if (surface.className && surface.className !== 'home') deckTrack();
-  }
-  // A saved colour is available even before the cover has decoded. A tag
-  // edit may also change the album without changing the playing track ID.
-  if (albumChanged && (!Artwork.pending || AlbumColors.choice(track))) syncAccent();
-  else if (changed) AlbumColors.refresh();
-  if (switcher) {
-    if (s.playing) scheduleOnlineLyrics();
-    updateButtons();
-    canvasDirty = true;
-    visual.settled = false;
-    $$('.indexRead').forEach((el) => (el.textContent = digits(s.index + 1) + ' / ' + digits(s.count)));
-    if (changed || orderChanged || prev?.count !== s.count || prev?.index !== s.index) {
-      renderDeskQueue();
-    }
-  }
-  if (!$('#drawer').hidden && (orderChanged || replaceQueue || changed || prev?.count !== s.count || prev?.index !== s.index))
-    syncQueue(replaceQueue);
-  if (!windowPending) syncWindow(s);
-  // A plug change often resolves before there is anything to act on.
-  if (s.outputWaiting && !prev?.outputWaiting) {
-    later('outputWaiting', () => {
-      if (state?.outputWaiting && state.error) notify(state.error, 3500);
-    }, 1200);
-  } else if (!s.outputWaiting && s.error && s.error !== prev?.error) notify(s.error, 6500);
-  if (s.scan.busy) {
-    $('#scanFlag')?.remove();
-    $('#nav').insertAdjacentHTML('afterend', `<small id="scanFlag">扫描中 · ${s.scan.scanned}</small>`);
-  }
-  if (!s.scan.busy && scanDone !== s.scan.serial) {
-    if (scanDone >= 0 || s.scan.serial > 0) {
-      $('#scanFlag')?.remove();
-      const r = s.scan;
-      if (r.serial && (!r.opened || r.failed))
-        notify(
-          `扫描 ${r.scanned || 0} 首  ·  新增 ${r.added || 0}  ·  更新 ${r.updated || 0}${r.failed ? '  ·  失败 ' + r.failed + ' ' + r.errors?.[0] : ''}`,
-          5100,
-        );
-      if (!r.opened || r.added || r.updated) {
-        if (!r.opened || r.updated) {
-          artGeneration++;
-          artPixels = 0;
-          arts.clear();
-          Artwork.reset();
-        }
-        // The updated summary supplies atlas indices on a first-time import.
-        refresh(true).then(() => warmCover(track?.id));
-      }
-    }
-    scanDone = s.scan.serial;
   }
 }
 let refreshNo = 0;
@@ -1593,7 +1311,7 @@ function setShelf(tab) {
   );
   renderShelf();
 }
-function openGroup(kind, name) {
+function openGroup(kind, name, releaseKey) {
   go('library', {
     title: name,
     outsideLibrary: !canFilterArtists(),
@@ -1601,6 +1319,7 @@ function openGroup(kind, name) {
     search: canFilterArtists() && kind !== 'folder' ? page.search : undefined,
     opts: {
       [kind]: name,
+      ...(kind === 'album' && releaseKey ? { releaseKey } : {}),
       ...(kind === 'folder' ? { recursive: false } : {}),
       sort: kind === 'album' ? 'album' : 'id',
     },
@@ -1632,14 +1351,14 @@ function useAction(el, e) {
   if (act === 'group') {
     if (view === 'playlists') return go('library', { playlist: summary.playlists[key].id });
     const g = window.groups[key];
-    return openGroup(page.tab, g.name);
+    return openGroup(page.tab, g.name, g.releaseKey);
   }
   if (act === 'tab') return go('library', { ...page, tab: key, scroll: 0 });
   if (act === 'sort' && key)
     return go(view, { ...page, scroll: 0, sort: key, desc: key === page.sort ? !page.desc : false }, false);
   if (act === 'artist') return openArtists(el, el.artistCredit || t);
-  if (act === 'album') return openGroup(act, t.album);
-  if (act === 'thisAlbum') return openGroup('album', track.album);
+  if (act === 'album') return openGroup(act, t.album, t.releaseKey);
+  if (act === 'thisAlbum') return openGroup('album', track.album, track.releaseKey);
   if (act === 'thisArtist') return openArtists(el, track);
   if (act === 'playAll' || act === 'playRandom') {
     if (playbackCollection(list?.opts)) return play(null, list.opts, act === 'playRandom');
@@ -1684,6 +1403,7 @@ document.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   if (e.target.closest('#wave')) {
     cancelScrub();
+    if (cfg.pureListening) return;
     return pop(null, [
       ['audio-lines', '波形进度条', () => configure({progressStyle: 'wave'}), cfg.progressStyle === 'wave'],
       ['minus', '直线进度条', () => configure({progressStyle: 'line'}), cfg.progressStyle === 'line'],
@@ -1691,7 +1411,10 @@ document.addEventListener('contextmenu', (e) => {
   }
   if (selectionMenu(e)) return;
   const album = e.target.closest('.tile.album,.groupRow.album');
-  if (album) return pop(null, [['list-start', '插播整张专辑', () => insertAlbum(album.title)]], e);
+  if (album) {
+    const group = window.groups[album.dataset.act.split('.')[1]];
+    return pop(null, [['list-start', '插播整张专辑', () => insertAlbum(album.title, group?.releaseKey)]], e);
+  }
   const row = e.target.closest('[data-id]');
   const t = row && (row.queueTrack || tracks.get(+row.dataset.id));
   if (t) trackMenu(t, e);
@@ -1803,6 +1526,7 @@ addEventListener('resize', () => {
   flight?.finish();
   indicate();
   canvasDirty = true;
+  if (cfg?.pureListening) requestPaint(true);
   later(
     'resize',
     () => {
@@ -1826,7 +1550,7 @@ const wave = $('#wave'),
 const litSurfaces = [listening, $('#bar'), $('#deck')];
 let playLight = 1, lightPhase, lightTick;
 function updatePlayLight(now) {
-  const target = Number(playRequested(state));
+  const target = Number(!cfg.pureListening && playRequested(state));
   if (lightPhase !== target) {
     if (lightPhase == null || !canMove() || !document.body.classList.contains('ambientView')) {
       lightPhase = target;
@@ -1889,7 +1613,7 @@ let hoverPos = null,
 // retraces the same heights, glow and marker without replacing the canvas.
 let linePhase = 0, lineTarget = 0, lineTick = 0;
 function syncProgressStyle() {
-  const target = Number(cfg.progressStyle === 'line');
+  const target = Number(cfg.pureListening || cfg.progressStyle === 'line');
   if (lineTarget === target && (linePhase === target || canMove())) return;
   if (!window.otoraReady || !canMove()) linePhase = target;
   lineTarget = target;
@@ -1980,6 +1704,11 @@ function waveform(pos, dur) {
     now = dur ? clamp(pos / dur) : 0,
     x = now * w,
     tint = glass === 0 ? signal : glass === 1 ? '#f5f4ff' : mixChannels(channels(signal), [245,244,255], glass);
+  if (cfg.pureListening) {
+    c.setTransform(1, 0, 0, 1, bleed, 0);
+    drawProgressLine(c, now, dur, tint, 1, thickness, trackWidth, 0);
+    return;
+  }
   const time = performance.now();
   // A queue ending has its own fade in both skins. Combine the two limits
   // without double-dimming the last beat. Pointer feedback stays independent.
@@ -2117,14 +1846,15 @@ function frame(now) {
     !lightChanged && !scrubTrail && !hoverTrail &&
     !ending &&
     !(visual.waveStart && cfg.motion && now < visual.waveStart + 480) &&
-    (visual.settled || (view !== 'home' && view !== 'immersive')) &&
+    (cfg.pureListening || visual.settled || (view !== 'home' && view !== 'immersive')) &&
     !clockRunning(state) &&
     position === prevTime &&
     (now >= deckHiddenAt || now - lastPaint < 450)
   )
     return;
   if (view === 'immersive' && $('#verses')) syncLines(position);
-  if ((view === 'home' || view === 'immersive') && (canvasDirty || clockRunning(state) || !visual.settled)) {
+  if (!cfg.pureListening && (view === 'home' || view === 'immersive') &&
+      (canvasDirty || clockRunning(state) || !visual.settled)) {
     audioPaint(now, position);
   }
   if (canvasDirty || waveDirty || Math.floor(position) !== Math.floor(prevTime)) {
@@ -2157,10 +1887,11 @@ function hoverWave(e) {
   const b = scrub?.bounds ?? wave.getBoundingClientRect();
   if (!b.width) return;
   const next = clamp((e.clientX - b.left) / b.width);
-  if (scrub || (e.pointerType === 'mouse' && !e.buttons)) traceWave(next, b.width);
+  if (!cfg.pureListening && (scrub || (e.pointerType === 'mouse' && !e.buttons))) traceWave(next, b.width);
   hoverPos = next;
   if (scrub) scrub.position = hoverPos * scrub.duration;
   waveDirty = true;
+  if (cfg.pureListening) requestPaint(true);
 }
 function cancelScrub(keepHover = false, committed = false) {
   const active = scrub;
@@ -2168,6 +1899,7 @@ function cancelScrub(keepHover = false, committed = false) {
   scrub = null;
   if (!keepHover) hoverPos = null;
   waveDirty = true;
+  if (cfg.pureListening) requestPaint(true);
   if (active && wave.hasPointerCapture(active.id)) wave.releasePointerCapture(active.id);
 }
 wave.onpointerdown = (e) => {
@@ -2253,7 +1985,7 @@ async function boot() {
   cfg.hideLyricCredits ??= true;
   summary = init.summary;
   state = init.state;
-  if (reduceGraphics()) syncRenderBudget();
+  if (cfg.pureListening || reduceGraphics()) syncRenderBudget();
   buildChrome();
   syncTheme();
   applyStatus(init.state);
@@ -2264,7 +1996,7 @@ async function boot() {
     fitTitle();
     canvasDirty = true;
   });
-  requestPaint();
+  requestPaint(true);
   poll();
   window.otoraReady = true;
 }
@@ -2278,7 +2010,7 @@ function ambientAtRest(light, live, strength) {
   return !strength && !AmbientLight.isSilent(state.spectrum, state.peak);
 }
 function paintLight(now) {
-  if (!cfg.spectrum || Artwork.pending || !visual.light || visual.fault) return true;
+  if (cfg.pureListening || !cfg.spectrum || Artwork.pending || !visual.light || visual.fault) return true;
   const strength = cfg.motion ? cfg.ambientPulse / 100 : 0;
   const richness = cfg.ambientRichness / 100;
   // A seek can temporarily stop the decoder without a pause request.
@@ -2290,7 +2022,7 @@ function paintLight(now) {
   // the artwork, never that animated accent.
   if (!visual.primeLight && strength === visual.lastStrength &&
       richness === visual.lastRichness && visual.lastReduced === reduced &&
-      now - visual.lastLight < (reduced ? 76 : 32)) {
+      now - visual.lastLight < effectInterval()) {
     const first = visual.lightPrimed;
     if (first && first.motion === cfg.motion && first.live === live &&
         first.pixels === Artwork.pixels && lightCanvas.style.opacity === '0.9') return first.settled;
@@ -2364,7 +2096,7 @@ function audioPaint(now, position) {
   // Spectrum samples arrive every 75 ms. Smooth between them at ~30 fps,
   // even on high-refresh monitors, and leave static canvases untouched.
   const reduced = reduceGraphics();
-  if (!canvasDirty && (!cfg.spectrum || !cfg.motion || now - visual.last < (reduced ? 76 : 32))) return;
+  if (!canvasDirty && (!cfg.spectrum || !cfg.motion || now - visual.last < effectInterval())) return;
   const el = full ? $('#field') : $('#meter');
   if (!el) return;
   if (!cfg.spectrum) {

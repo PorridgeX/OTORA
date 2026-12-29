@@ -30,7 +30,7 @@ def _valid_warning(value, count):
             and (checked == suspect == 0 or 0 < suspect <= checked <= min(count, 2000)))
 
 
-def read_timings(folder, key, doc, duration):
+def read_timings(folder, key, doc, duration, *, lines_only=False):
     """Rebuild the overlay from the current source, without a decoder or a tokenizer."""
     path = folder / key[0] / f"{key}.json"
     try:
@@ -40,9 +40,12 @@ def read_timings(folder, key, doc, duration):
             return None
         version, identity, starts, offset, suspect, repaired, warning, rows = json.loads(raw)
         lines = doc["lines"]
+        # A row count in place of word timings means phrase analysis only.
+        # Empty arrays instead mean a completed word pass found no anchors.
+        line_only = type(rows) is int and rows == len(lines)
         if (version != VERSION or identity != key or type(suspect) is not bool or type(repaired) is not bool
                 or not _valid_warning(warning, len(lines))
-                or not _number(offset) or not isinstance(rows, list) or len(rows) != len(lines)):
+                or not _number(offset) or not (line_only or isinstance(rows, list) and len(rows) == len(lines))):
             return None
         result = {"offset": offset, "suspect": suspect}
         if warning is not None:
@@ -62,6 +65,8 @@ def read_timings(folder, key, doc, duration):
             if starts[0] < 0 or any(left >= right for left, right in limits):
                 return None
             result["starts"] = starts
+        if line_only or lines_only:
+            return dict(result, lineCount=len(lines))
         words = []
         for row, times, (left, right) in zip(lines, rows, limits):
             if not isinstance(times, list) or len(times) > 64:
@@ -104,31 +109,36 @@ def _trim(bucket):
             (bucket / name).unlink(missing_ok=True)
 
 
-def write_timings(folder, key, result):
-    """The only persistent word data are character counts and exact times."""
+def write_timings(folder, key, result) -> bool:
+    """Report whether the numeric timings were saved for later reuse."""
     bucket = folder / key[0]
     warning = result.get("timingWarning")
     repaired = result.get("repaired", False)
-    if type(repaired) is not bool or not _valid_warning(warning, len(result["words"])):
-        return
+    count = len(result["words"]) if "words" in result else result.get("lineCount")
+    if type(count) is not int or type(repaired) is not bool or not _valid_warning(warning, count):
+        return False
     try:
-        rows = [[[len(w["text"]), w["start"], w["end"]] for w in words] for words in result["words"]]
+        rows = count
+        if "words" in result:
+            rows = [[[len(w["text"]), w["start"], w["end"]] for w in words] for words in result["words"]]
         record = (VERSION, key, result.get("starts"), result["offset"], bool(result.get("suspect")),
                   repaired, warning, rows)
         raw = json.dumps(record, separators=(",", ":"), allow_nan=False).encode("ascii")
         if len(raw) > _MAX_FILE:
-            return
+            return False
         bucket.mkdir(parents=True, exist_ok=True)
+        destination = bucket / f"{key}.json"
         path = None
         try:
             with NamedTemporaryFile(dir=bucket, delete=False) as temp:
                 path = Path(temp.name)
                 temp.write(raw)
-            path.replace(bucket / f"{key}.json")
+            path.replace(destination)
         except OSError:
             if path is not None:
                 path.unlink(missing_ok=True)
-            return
+            return False
         _trim(bucket)
+        return destination.is_file()
     except (OSError, ValueError, TypeError):
-        pass  # Full, read-only or busy disks must not affect this playback.
+        return False  # Full, read-only or busy disks must not affect this playback.

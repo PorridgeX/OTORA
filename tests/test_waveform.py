@@ -39,6 +39,41 @@ class WaveformTests(unittest.TestCase):
     def tempo(self):
         return waveform_with_bpm(str(self.file), str(self.cache))
 
+    def test_cancel_before_decode_and_on_cache_hit(self):
+        self.write(np.zeros((8000, 1)))
+        with patch("resonance.waveform.open_audio", side_effect=AssertionError("started decode")):
+            self.assertEqual([], waveform(self.file, self.cache, active=lambda: False))
+        before = self.tempo()
+        self.assertEqual(([], None), waveform_with_bpm(self.file, self.cache, active=lambda: False))
+        self.assertEqual(before, self.tempo())
+
+    def test_cancel_while_decoding_skips_tempo_and_cache(self):
+        self.write(np.zeros((480000, 2)), rate=48000)
+        checks = 0
+
+        def active():
+            nonlocal checks
+            checks += 1
+            return checks < 8
+
+        with patch("resonance.waveform._tempo", side_effect=AssertionError("cancelled tempo estimate")):
+            self.assertEqual(([], None), waveform_with_bpm(self.file, self.cache, active=active))
+        self.assertGreaterEqual(checks, 8)
+        self.assertFalse(self.cache.exists())
+        self.assertEqual([0.0] * 640, self.rms())
+
+    def test_cancel_after_analysis_does_not_publish_cache(self):
+        self.write(np.zeros((8000, 1)))
+        enabled = True
+
+        def cancel(*args):
+            nonlocal enabled
+            enabled = False
+
+        with patch("resonance.waveform._tempo", side_effect=cancel):
+            self.assertEqual([], waveform(self.file, self.cache, rms=True, active=lambda: enabled))
+        self.assertFalse(self.cache.exists())
+
     def test_bpm_uses_full_resolution_rms_and_one_decode(self):
         # Opposite-phase pulses at 120 BPM. A mono downmix would be silent.
         data = np.zeros((20 * 44100, 2), dtype=np.int16)

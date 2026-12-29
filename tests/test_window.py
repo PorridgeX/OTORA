@@ -92,6 +92,24 @@ class WindowMemoryTests(unittest.TestCase):
         self.timer.Start.assert_not_called()
         self.window.native.Invoke.assert_not_called()
 
+    def test_pure_mode_keeps_content_visible_and_restores_without_changing_mode(self):
+        self.enterContext(patch.dict(sys.modules, {"System": SimpleNamespace(Action=lambda f: f)}))
+        self.window.native.BeginInvoke.side_effect = lambda fn: fn()
+        self.controller.listening_mode(True)
+        self.assertEqual(self.core.MemoryUsageTargetLevel, "low")
+        self.assertTrue(self.webview.Visible)
+        self.user.IsIconic.return_value = True
+        self.dispatch(WM_SIZE)
+        self.assertTrue(self.webview.Visible)
+        self.tick()
+        self.assertFalse(self.webview.Visible)
+        self.user.IsIconic.return_value = False
+        self.dispatch(WM_SIZE)
+        self.assertTrue(self.webview.Visible)
+        self.assertEqual(self.core.MemoryUsageTargetLevel, "low")
+        self.controller.listening_mode(False)
+        self.assertEqual(self.core.MemoryUsageTargetLevel, "normal")
+
     def test_minimize_grace_period_and_immediate_restore(self):
         self.user.IsIconic.return_value = True
         self.dispatch(WM_WINDOWPOSCHANGING)

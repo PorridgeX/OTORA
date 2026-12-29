@@ -1,7 +1,7 @@
 'use strict';
 
-// Use slots for both lists. A queue can contain several copies of the same song,
-// and a shift range may span rows that haven't been rendered yet.
+// Slots describe the range and its display order. Queue edits use versioned
+// slots (duplicates are legal); library edits use the songs selected below.
 const createSongSelection = () => ({items: new Set(), anchor: null});
 const orderedSlots = owner => [...owner.selection.items].sort((a,b) => a - b);
 const activeSongs = () => queueView || (view !== 'immersive' && list?.selection ? list : null);
@@ -44,6 +44,37 @@ function selectedRow(e) {
   if (!owner?.selection || !owner.root.contains(row)) return [];
   return [owner, +(row.dataset.slot ?? row.dataset.row)];
 }
+function invalidateSelection(owner) {
+  clearSongSelection(owner);
+  notify('列表顺序已更新，请重新选择曲目');
+}
+function captureSelection(owner) {
+  if (owner === queueView) return;
+  const s = owner.selection;
+  const ids = new Map();
+  for (const i of s.items) {
+    const id = s.ids?.get(i) ?? owner.pages.get(Math.floor(i / 100))?.[i % 100]?.id;
+    if (id != null) ids.set(i, id);
+  }
+  s.ids = ids;
+  s.pending = null;
+  if (ids.size === s.items.size) return;
+
+  // An unloaded Shift range or Select All needs one ordered snapshot at the
+  // time of the gesture. Do not resolve row numbers when applying it later.
+  const indices = orderedSlots(owner);
+  const current = () => owner === list && owner.selection === s && s.ids === ids;
+  s.pending = api('selectedTracks', {opts:owner.opts, total:owner.total, indices}).then(found => {
+    if (!current()) return;
+    for (const [pos, index] of indices.entries()) {
+      const observed = ids.get(index) ?? owner.pages.get(Math.floor(index / 100))?.[index % 100]?.id;
+      if (!found[pos] || (observed != null && observed !== found[pos])) return invalidateSelection(owner);
+      ids.set(index, found[pos]);
+    }
+  }, () => {
+    if (current()) clearSongSelection(owner); // The bridge reports the error.
+  });
+}
 function selectSongClick(e) {
   const [owner, i] = selectedRow(e);
   if (!owner) return false;
@@ -52,6 +83,7 @@ function selectSongClick(e) {
     if (s.items.size && e.target.closest('[data-act=more]') && s.items.has(i)) return selectionMenu(e);
     clearSongSelection(owner);
     owner.selection.anchor = i;
+    if (owner !== queueView) owner.selection.ids = new Map([[i, +e.target.closest('.song').dataset.id]]);
     return false;
   }
   e.preventDefault();
@@ -65,6 +97,7 @@ function selectSongClick(e) {
     else s.items.add(i);
     s.anchor = i;
   }
+  captureSelection(owner);
   updateSelection(owner);
   return true;
 }
@@ -75,6 +108,7 @@ function songSelectionKey(e) {
     e.preventDefault();
     owner.selection.items = new Set(Array.from({length:owner.total}, (_,i) => i));
     owner.selection.anchor = 0;
+    captureSelection(owner);
     updateSelection(owner);
     return true;
   }
@@ -101,32 +135,26 @@ function selectionMenu(e) {
 }
 async function batchTracks(action) {
   const owner = list;
-  const indices = orderedSlots(owner);
-  const ids = await api('selectedTracks', {opts:owner.opts, total:owner.total, indices});
-  if (owner !== list || view === 'immersive') return;
-  // History and smart playlists can re-order without changing the row count.
-  // Never apply a stale visible selection to a different song.
-  if (indices.some((index, i) => {
-    const shown = owner.pages.get(Math.floor(index / 100))?.[index % 100];
-    return shown && shown.id !== ids[i];
-  })) {
-    notify('列表顺序已更新，请重新选择曲目');
-    return draw();
-  }
+  const s = owner?.selection;
+  if (!s?.items.size) return;
+  const snapshot = s.ids;
+  if (s.pending) await s.pending;
+  if (owner !== list || owner.selection !== s || s.ids !== snapshot || view === 'immersive') return;
+  const ids = orderedSlots(owner).map(i => snapshot.get(i));
   if (action === 'playlist') return pickPlaylist(ids);
   await command('changeQueue', {action, value:ids});
-  if (owner === list) clearSongSelection(owner);
+  if (owner === list && owner.selection === s && s.ids === snapshot) clearSongSelection(owner);
   notify(action === 'insertMany' ? `接下来播放 ${ids.length} 首` : `已加入队列 · ${ids.length} 首`);
 }
-async function insertAlbum(album) {
+async function insertAlbum(album, releaseKey) {
   const empty = !state.count;
-  await command('insertAlbum', {album, version: state.queueVersion});
+  await command('insertAlbum', {album, ...(releaseKey ? {releaseKey} : {}), version: state.queueVersion});
   notify(empty ? '已载入专辑 · ' + album : '当前曲目播完后插播《' + album + '》');
 }
 
 Object.assign(actions, {
   batch: (_el, _t, key) => batchTracks(key),
-  insertAlbum: () => insertAlbum(page.opts.album),
+  insertAlbum: () => insertAlbum(page.opts.album, page.opts.releaseKey),
   deselect: () => clearSongSelection(),
   removeSelection: () => command('changeQueue', {
     action: 'removeMany', value: orderedSlots(queueView), version: queueView.version,

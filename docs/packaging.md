@@ -14,6 +14,10 @@ py -3.11-64 -m venv .venv
 
 第二步通常需要联网。隔离环境可以先在同平台准备包含所有依赖的 wheel 目录，再使用 `pip install --no-index --find-links 路径 -r requirements.txt`。缺少 WebView2 的目标机可预先安装微软提供的 [Evergreen 离线独立安装程序](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#offline-deployment)。本项目的打包脚本不下载或安装任何组件。
 
+## 开发版回归检查
+
+装好开发依赖和 Microsoft Edge 后，运行 `& .\.venv\Scripts\python.exe -B tools\check_dev.py`。脚本依次检查依赖、运行单元测试，再用临时曲库或模拟数据验证纯净模式切换与重启、4K 滚动和失焦、队列、歌词与光效。遇到失败会停止并返回对应退出码。此步骤不打包，真实声卡切换和 GPU 负载仍需在目标机验证。
+
 ## 构建与检查
 
 源码仓库省略了九个声场测试信号。构建包含「添加测试音」功能的版本前，在项目根目录执行 `& .\.venv\Scripts\python.exe tools/calibration.py`。它使用开发依赖中的 SciPy 生成 `assets/scenes/01.flac` 至 `09.flac`，会覆盖该目录下同名文件。详见[测试信号](scenes.md)。

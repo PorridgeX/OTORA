@@ -140,6 +140,33 @@ class QueueBridgeTests(unittest.TestCase):
         self.assertEqual(self.call("queue"), before)
         self.engine.load.assert_not_called()
 
+    def test_same_title_album_uses_selected_release_for_details_and_insert(self):
+        lib = self.api._lib
+        for i in (self.b, self.d, self.e):
+            lib.edit(i, {"albumArtist": "B" if i == self.b else "D"})
+        group, = [r for r in self.call("groups", kind="album") if r["name"] == "双碟样本"]
+        self.assertEqual(group["count"], 2)
+        opts = dict(album=group["name"], releaseKey=group["releaseKey"], sort="album")
+        self.assertEqual(self.ids(self.call("tracks", **opts)), [self.e, self.d])
+        self.call("insertAlbum", **opts, version=self.initial["queueVersion"])
+        self.assertEqual(self.ids(self.call("queue")), [self.a, self.e, self.d, self.c])
+
+    def test_dashboard_reads_do_not_open_a_connection_per_item(self):
+        lib = self.api._lib
+        for i in range(12):
+            lib.create_playlist(str(i), track_ids=[self.c, self.a])
+        lib.create_playlist("空")
+        lib.create_playlist("智能", {"sort": "id", "desc": True, "maxTracks": 2})
+        with patch.object(lib, "_db", wraps=lib._db) as connect:
+            lists = self.call("summary")["playlists"]
+            self.assertLessEqual(connect.call_count, 5)
+            self.assertEqual([(r["count"], r["coverId"]) for r in lists],
+                             [(2, self.c)] * 12 + [(0, 0), (2, self.e)])
+            connect.reset_mock()
+            self.api._mixed = [self.b, self.c, self.b, 99999]
+            self.assertEqual(self.ids(self.call("discover", limit=4)), [self.b, self.c, self.b])
+            self.assertEqual(connect.call_count, 1)
+
     def test_album_crosses_window_boundary_and_returns_to_the_exact_slot(self):
         state = self.call("changeQueue", action="appendMany", value=[self.a] * 90)
         self.call("changeQueue", action="jump", value=79, version=state["queueVersion"])

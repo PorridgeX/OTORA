@@ -74,7 +74,7 @@ function cueSongHeading() {
   return `<div class="cueHeading"><strong>${esc(track.title)}</strong><small id="cueStatus" role="status"></small></div>`;
 }
 function cueSwitch(name, label, note) {
-  return toggle(name, `<span><strong>${label}</strong><small>${note}</small></span>`);
+  return toggle(name, `<span><strong>${label}</strong><small>${pureLocked(name) ? pureHint : note}</small></span>`);
 }
 // Downloads outlive the dialog. Each language has its own timer and switch.
 function lyricPack(language, size, detail, translation = false) {
@@ -91,6 +91,7 @@ function lyricPack(language, size, detail, translation = false) {
     ? `${detail}正从 GitHub 备用源下载。`
     : `${detail}下载约 ${size}。${pack?.error || ''}`;
   function setting(checking = false) {
+    if (pureLocked(field)) return cueSwitch(field, name, pureHint);
     if (pack?.installed) return cueSwitch(field, name, detail);
     const disabled = checking || pack?.busy || !pack;
     return `<div class="switch cuePack">
@@ -154,6 +155,8 @@ const translationPacks = [
 ];
 function translationSettings() {
   const packs = translationPacks.map(pack => pack.row()).join('');
+  if (cfg.pureListening) return `<section id="cueTranslations"><h3>歌词翻译</h3>
+    ${cueSwitch('deepseekTranslation', 'DeepSeek 翻译', pureHint)}${packs}</section>`;
   const online = typeof cfg.deepseekTranslation === 'boolean';
   if (!online && !packs) return '';
   const title = online ? '歌词翻译' : '离线翻译';
@@ -288,7 +291,8 @@ function bindDeepseek() {
       const task = action === 'send' ? retranslateLyrics(feedback.value.trim(), line.value === '' ? undefined : +line.value) :
         updateDeepseek(action, action === 'save' ? key.value.trim() : undefined);
       key.value = '';
-      await task;
+      const warning = await task;
+      if (action === 'send' && warning) error = warning;
       resetAdvice();
       mode = '';
     } catch (err) {
@@ -398,7 +402,8 @@ actions.alignLyrics = opener => {
   form.onchange = event => changeLyricPreference(event.target);
   bindDeepseek();
   syncCreditSwitch();
-  for (const pack of [...recognitionPacks, ...translationPacks]) pack.read();
+  if (cfg.pureListening) lockListeningSettings(form);
+  else for (const pack of [...recognitionPacks, ...translationPacks]) pack.read();
   syncCueSettings();
   if (opener?.fromLyrics !== undefined) {
     cuePageBack('歌词设置', () => {
@@ -561,11 +566,17 @@ actions.earlier = () => nudgeLyrics(-.1);
 actions.later = () => nudgeLyrics(.1);
 actions.resetOffset = () => nudgeLyrics(0);
 
+// Keep interrupted edits in memory only. A deliberate cancel drops the draft,
+// and the same score on another track must never inherit these timestamps.
+const cueDrafts = new Map();
 actions.editCues = origin => {
   if (!track || !canEditLyrics()) return;
   const {id, title} = track;
   const opener = origin?.closest('#listenTools') ? origin : $('#form')?.opener;
   const {timingKey: key, synced, sourceSynced, timedLocally: saved, offset = 0} = lyrics;
+  const draftKey = JSON.stringify([id, key]);
+  const draft = cueDrafts.get(draftKey);
+  cueDrafts.delete(draftKey);
   const lines = lyrics.allLines || lyrics.lines, credits = creditSet(lyrics);
   const duration = trackDuration();
   const time = t => {
@@ -643,7 +654,7 @@ actions.editCues = origin => {
     });
   };
   const get = name => $('[data-edit="' + name + '"]', form);
-  const undo = [], redo = [];
+  const undo = draft?.undo.slice() || [], redo = draft?.redo.slice() || [];
   const originalTimes = lines.map(line => synced ? +(line.start - offset).toFixed(3) : null);
   let times = originalTimes;
   let edited = false, forceWords = !!lyrics.forceWords;
@@ -688,8 +699,9 @@ actions.editCues = origin => {
       field.title = outside ? '超出音频范围，无法试听' :
         matched?.[i] === false ? '根据相邻歌词推算，请试听确认' : '输入分:秒.毫秒或秒数';
     });
-    get('mark').disabled = get('estimate').disabled = busy;
-    get('words').disabled = busy || !!error || missing > 0;
+    get('mark').disabled = busy;
+    get('estimate').disabled = busy || !!cfg.pureListening;
+    get('words').disabled = busy || !!cfg.pureListening || !!error || missing > 0;
     get('words').title = error || (missing ? '请先标记全部句首' : '保留原生逐字时间，按当前句首补齐其余歌词');
     const count = preview.words.filter(items => items?.length).length;
     $('#cueCoverage').textContent = count ? '逐字 ' + count + ' / ' + rows.length + ' 句' : rows.length + ' 句';
@@ -704,6 +716,14 @@ actions.editCues = origin => {
   function snapshot() {
     return {times, selected, hint, matched, preview, edited, forceWords};
   }
+  form.parkCues = () => {
+    // Include a valid time that has been typed but has not yet lost focus.
+    if (list.contains(document.activeElement) && document.activeElement.matches('input'))
+      document.activeElement.blur();
+    if (edited || redo.length) {
+      cueDrafts.set(draftKey, {...snapshot(), undo, redo, linked:$('#cueLink', form).checked});
+    }
+  };
   function change(next, index, message, matches, options = {}) {
     undo.push(snapshot());
     if (undo.length > 60) undo.shift();
@@ -810,6 +830,9 @@ actions.editCues = origin => {
     render();
     try {
       await request(reset ? 'reset' : 'save', reset ? {} : {starts:times, forceWords});
+      // A switch can occur while the backend is saving. Don't resurrect a
+      // completed edit or clear a newer draft for the same score.
+      if (cueDrafts.get(draftKey)?.undo === undo) cueDrafts.delete(draftKey);
       if (!current()) return;
       if (active()) hide('#mask');
       await fetchLyrics();
@@ -920,7 +943,10 @@ actions.editCues = origin => {
   const toggle = get('play'), now = $('#cueNow');
   function tick() {
     if (!active()) {
-      if (form.isConnected && !mask.hidden) hide('#mask');
+      if (form.isConnected && !mask.hidden) {
+        form.parkCues();
+        hide('#mask');
+      }
       if (mask.hidden && opener?.isConnected && !browsingLyrics) opener.focus({preventScroll:true});
       if (mask.hidden && !busy && current()) scheduleLyricRematch();
       return;
@@ -979,9 +1005,16 @@ actions.editCues = origin => {
       cell.progress = p;
       cell.style.setProperty('--fill', p * 100 + '%');
     });
-    setTimeout(tick, 50);
+    setTimeout(tick, cfg.pureListening ? 150 : 50);
   }
-  if (synced || lyrics.timingWarning) {
+  if (draft) {
+    ({times, matched, edited, preview, forceWords} = draft);
+    follow = false;
+    hint = '已恢复上次未保存的校正，试听确认后保存到本机';
+    $('#cueLink', form).checked = draft.linked;
+    select(draft.selected);
+    render();
+  } else if (synced || lyrics.timingWarning || cfg.pureListening) {
     select(Math.max(0, at(currentTime())));
     render();
   } else estimate();

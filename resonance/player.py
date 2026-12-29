@@ -1,109 +1,21 @@
 """Playback coordinator. The desktop, tray and SMTC all drive this state machine."""
 
 from collections import Counter, defaultdict, deque
-from copy import deepcopy
-from dataclasses import dataclass
-import json
+from dataclasses import dataclass, field
+from itertools import count
 import logging
-import math
-import os
 from pathlib import Path
 import random
 import threading
 import time
 
-from .engine import FADE_FIELDS, Engine, migrate_device, valid_fade_ms, validate_fades
+from .engine import Engine, migrate_device
 from .media import MediaControls
-
-DEFAULTS = dict(
-    volume=0.44,
-    preamp=0,
-    eq=[0] * 10,
-    replaygain=False,
-    fadeInMs=0,
-    fadeOutMs=0,
-    device=-1,
-    shuffle=False,
-    repeat="all",
-    theme="light",
-    accent="#ffe334",
-    coverAccent=False,
-    artistPhotos=True,
-    motion=True,
-    adaptiveGpu=True,
-    adaptiveFps=60,
-    progressStyle="wave",
-    density="normal",
-    lyricSize=29,
-    lyricWeight=None,  # Chinese. None preserves the selected layout's original weights.
-    lyricWeightEn=None,
-    lyricWeightJa=None,
-    lyricStyle="ambient",
-    lyricLayout="diagonal",
-    autoHideLyrics=True,
-    lyricCountIn=True,
-    autoBrightness=True,
-    ambientDimming=True,
-    lyricBrightness=44,
-    ambientPulse=125,
-    ambientRichness=100,
-    lyricBlur=100,
-    lyricGlow=100,
-    lyricInk="auto",
-    onlineLyrics=True,
-    autoAlignLyrics=True,
-    audioWordTiming=True,
-    mandarinTiming=True,
-    japaneseTiming=True,
-    japaneseReading="off",
-    englishTiming=True,
-    japaneseTranslation=True,
-    englishTranslation=True,
-    deepseekTranslation=False,
-    hideLyricCredits=True,
-    deepseekCredits=False,
-    translations=True,
-    tray=False,
-    spectrum=True,
-    resume=True,
-    font="auto",
-    presets={},
-    browseLayouts={},
-)
-
-_WEIGHT_RANGE = range(300, 901, 10)
-_LYRIC_RANGES = {
-    "lyricSize": (range(16, 49), "歌词字号"),
-    "lyricWeight": (_WEIGHT_RANGE, "中文歌词字重"),
-    "lyricWeightEn": (_WEIGHT_RANGE, "英文歌词字重"),
-    "lyricWeightJa": (_WEIGHT_RANGE, "日语歌词字重"),
-    "lyricBrightness": (range(101), "背景亮度"),
-    "ambientPulse": (range(0, 201, 5), "沉浸背景呼吸幅度"),
-    "ambientRichness": (range(0, 201, 5), "沉浸背景色彩丰富度"),
-    "lyricBlur": (range(201), "歌词模糊强度"),
-    "lyricGlow": (range(201), "歌词高亮流光强度"),
-}
-
-_LAYOUT_PAGES = frozenset((
-    "songs", "artist", "album", "folder", "favorites", "history", "search",
-    "playlists", "playlist", "artistDetail", "albumDetail", "folderDetail",
-))
+from .playback_session import DEFAULTS as DEFAULTS
+from .playback_session import SessionStore, restore_settings, validated_settings
 
 
-def _valid_lyric_value(key, value):
-    if value is None:
-        return DEFAULTS[key] is None
-    return type(value) is int and value in _LYRIC_RANGES[key][0]
-
-
-def _valid_adaptive_fps(value):
-    return type(value) is int and value in (30, 45, 60)
-
-
-def _layouts(value):
-    if not isinstance(value, dict):
-        return {}
-    return {k: v for k, v in value.items() if k in _LAYOUT_PAGES and v in ("list", "grid")}
+_slots = count(1)
 
 
 @dataclass(eq=False, slots=True)
@@ -112,7 +24,8 @@ class _Entry:
 
     id: int
     interlude: bool = False
-    run: tuple[str, str] | None = None  # (scope, name) for an immediate selection
+    run: tuple[str, str] | None = None  # (scope, name or release key) for an immediate selection
+    slot: int = field(default_factory=_slots.__next__, init=False, repr=False)
 
 
 @dataclass(slots=True)
@@ -128,62 +41,16 @@ class Player:
         self.lock = threading.RLock()
         self.dead = threading.Event()
         self.config = self.data / "session.json"
-        try:
-            saved = json.loads(self.config.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = {}
-        if not isinstance(saved, dict):
-            saved = {}
-        self.settings = deepcopy(DEFAULTS)
-        if isinstance(saved.get("settings"), dict):
-            # Drop obsolete options on load, just as for live configuration.
-            self.settings.update({k: v for k, v in saved["settings"].items() if k in DEFAULTS})
-            # Older profiles had one weight for all languages. Explicit null
-            # is a per-language reset, so inherit only when a field is absent.
-            for key in ("lyricWeightEn", "lyricWeightJa"):
-                if key not in saved["settings"]:
-                    self.settings[key] = self.settings["lyricWeight"]
-        self.settings["browseLayouts"] = _layouts(self.settings["browseLayouts"])
-        if not isinstance(self.settings["coverAccent"], bool):
-            self.settings["coverAccent"] = False
-        for key in ("audioWordTiming", "mandarinTiming", "japaneseTiming", "englishTiming", "autoHideLyrics",
-                    "onlineLyrics", "autoAlignLyrics", "autoBrightness", "artistPhotos", "hideLyricCredits",
-                    "lyricCountIn", "japaneseTranslation", "englishTranslation", "deepseekTranslation", "deepseekCredits",
-                    "translations", "ambientDimming", "adaptiveGpu"):
-            if not isinstance(self.settings[key], bool):
-                self.settings[key] = DEFAULTS[key]
-        if not _valid_adaptive_fps(self.settings["adaptiveFps"]):
-            self.settings["adaptiveFps"] = DEFAULTS["adaptiveFps"]
-        for key in _LYRIC_RANGES:
-            if not _valid_lyric_value(key, self.settings[key]):
-                self.settings[key] = DEFAULTS[key]
-        for key in FADE_FIELDS:
-            if not valid_fade_ms(self.settings[key]):
-                self.settings[key] = DEFAULTS[key]
-        if self.settings["lyricInk"] not in ("auto", "white", "black"):
-            self.settings["lyricInk"] = DEFAULTS["lyricInk"]
-        if self.settings["lyricStyle"] not in ("classic", "ambient"):
-            self.settings["lyricStyle"] = DEFAULTS["lyricStyle"]
-        if self.settings["japaneseReading"] == "katakana":
-            self.settings["japaneseReading"] = "hiragana"
-        if self.settings["japaneseReading"] not in ("off", "romaji", "hiragana"):
-            self.settings["japaneseReading"] = DEFAULTS["japaneseReading"]
-        if self.settings["lyricLayout"] not in ("vertical", "diagonal"):
-            self.settings["lyricLayout"] = DEFAULTS["lyricLayout"]
-        if self.settings["progressStyle"] not in ("wave", "line"):
-            self.settings["progressStyle"] = DEFAULTS["progressStyle"]
+        self._session = SessionStore(self.config)
+        saved = self._session.load()
+        self.settings = restore_settings(saved.get("settings"))
         self.notes = saved["notes"] if isinstance(saved.get("notes"), dict) else {}
         self.engine = engine or Engine()
         if engine is None:
             self.settings["device"] = migrate_device(self.settings["device"])
-        try:
-            self.engine.configure(self.settings)
-        except (ValueError, TypeError):
-            self.settings = deepcopy(DEFAULTS)
-            self.engine.configure(self.settings)
+        self.engine.configure(self.settings)
         self.queue_version = 0
         self._preview_origin = None
-        self._restore_queue(saved)
         self.cur = self.prepared = self.loop = None
         self.revision = self.transitions = 0
         self.update_at = self.sleep_at = 0
@@ -194,17 +61,7 @@ class Player:
         self._checkpoint = time.monotonic()
         self._media_key = None
         self.media = MediaControls(self.command) if media else None
-        i = saved.get("index", -1)
-        restored = self.lib.get(self.queue[i]) if type(i) is int and 0 <= i < len(self.queue) else None
-        if saved.get("queue") == [] and i == -1:
-            self._select(-1, True)
-        elif not restored or restored["missing"]:
-            self.reset()
-        else:
-            at = saved.get("position", 0) if self.settings["resume"] else 0
-            if not isinstance(at, (int, float)) or not math.isfinite(at):
-                at = 0
-            self._select(i, True, at)
+        self._restore_queue(saved)
         self.worker = threading.Thread(target=self._run, daemon=True, name="Listening session")
         self.worker.start()
 
@@ -213,6 +70,7 @@ class Player:
         self.update_at = time.monotonic() + 0.65
 
     def _replace_queue(self, entries, natural=None):
+        self._awaiting_first_import = False
         self._entries = entries
         self._natural = natural if natural is not None and self.settings["shuffle"] else entries
         # Keep the ID list materialized for frequent status and virtual-window reads.
@@ -229,8 +87,17 @@ class Player:
 
     def _restore_queue(self, saved):
         ids = saved.get("queue")
-        if not _ids(ids):
-            ids = []
+        if not ids or not _ids(ids):
+            if ids == [] and saved.get("index", -1) == -1 and not saved.get("awaitingFirstImport"):
+                self._replace_queue([])
+                # Older sessions saved both a brand-new library and a user
+                # clear as []. Only infer first run when the library is empty.
+                if "awaitingFirstImport" not in saved:
+                    self._awaiting_first_import = not self.lib.present_ids()
+                self._select(-1, True)
+            else:
+                self.reset()
+            return
         entries = [_Entry(i) for i in ids]
         temporary = saved.get("interlude")
         if _positions(temporary, len(ids)) and len(temporary) < len(ids):
@@ -255,7 +122,32 @@ class Player:
                 for item in entries:
                     occurrences[item.id].append(item)
                 natural = [occurrences[i].popleft() for i in base]
-        self._replace_queue(entries, natural)
+        # Resolve saved slots before filtering missing IDs. Repeated songs have
+        # distinct positions and can belong to different temporary selections.
+        i = saved.get("index")
+        current = entries[i] if type(i) is int and 0 <= i < len(entries) else None
+        valid = set(self.lib.present_ids())
+        retained = [entry for entry in entries if entry.id in valid]
+        if not retained:
+            self.reset()
+            return
+        if len(retained) != len(entries):
+            if natural is not None:
+                natural = [entry for entry in natural if entry.id in valid]
+            if all(entry.interlude for entry in retained):
+                for entry in retained:
+                    entry.interlude = False
+        self._replace_queue(retained, natural)
+        if current not in retained:
+            # Resume at the next surviving occurrence. Never transfer the
+            # missing track's saved playback time to its replacement.
+            following = sum(entry.id in valid for entry in entries[:i]) if current else 0
+            self._select(min(following, len(retained) - 1), True)
+            return
+        at = saved.get("position", 0) if self.settings["resume"] else 0
+        if type(at) not in (int, float) or not 0 <= at <= 1e9:
+            at = 0
+        self._select(retained.index(current), True, at)
 
     def _save(self):
         s = self._sync()
@@ -287,15 +179,15 @@ class Player:
             settings=self.settings,
             notes={k: v for k, v in self.notes.items() if not str(k).startswith("-")},
         )
+        if not entries:
+            state["awaitingFirstImport"] = self._awaiting_first_import
         for kind, groups in runs.items():
             if groups:
                 state[kind + "Runs"] = groups
         if self.settings["shuffle"] and natural != entries:
             slots = {entry: i for i, entry in enumerate(entries)}
             state["naturalOrder"] = [slots[entry] for entry in natural]
-        tmp = self.config.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, self.config)
+        self._session.save(state)
         self.update_at = 0
         self._checkpoint = time.monotonic()
 
@@ -308,6 +200,7 @@ class Player:
             if self.settings["shuffle"]:
                 random.shuffle(entries)
             self._replace_queue(entries, natural)
+            self._awaiting_first_import = not entries
             self._select(0, True)
 
     def _store_time(self):
@@ -330,18 +223,40 @@ class Player:
         if self.unwritten >= 10:
             self._store_time()
 
+    def _transport_status(self):
+        # Transport commands never consume the spectral meter. Older adapters
+        # may only implement the regular status snapshot.
+        read = getattr(self.engine, "transport_status", None)
+        state = read() if read else None
+        return state if isinstance(state, dict) else self.engine.status()
+
     def _sync(self, s=None):
-        """Observe a completed splice before changing its prepared queue slot."""
-        if s is None:
-            s = self.engine.status()
+        """Match a completed splice to its actual occurrence in the edited queue."""
+        if not isinstance(s, dict):
+            s = self._transport_status()
+        slot = s.pop("_slot", None)
         if s.get("error") and not s.get("outputWaiting") and self._wanted:
             # A decoder fault is terminal. A missing sink can come back.
             self._wanted = False
             self.engine.pause(True)
-        if self.cur and s["transitions"] != self.transitions and self.prepared:
+        if self.cur and s["transitions"] != self.transitions and (slot is not None or self.prepared):
             self._credit(self.cur["duration"])
             self.transitions = s["transitions"]
-            self._select(self.prepared[0], paused=not self._wanted, automatic=True)
+            target = self.prepared[0] if self.prepared else -1
+            if slot is not None and (target < 0 or self._entries[target].slot != slot):
+                target = next((i for i, item in enumerate(self._entries) if item.slot == slot), -1)
+            if target >= 0:
+                self._select(target, paused=not self._wanted, automatic=True)
+            else:
+                # A removal raced with the handoff. The output is still on
+                # the removed track, so actually load its replacement.
+                if self.prepared:
+                    self._select(self.prepared[0], paused=not self._wanted)
+                else:
+                    self._select(self.index, paused=True, at=self.cur["duration"])
+                fresh = self._transport_status()
+                fresh.pop("_slot", None)
+                return fresh
         if self.cur:
             self._credit(s["position"])
         return s
@@ -408,15 +323,42 @@ class Player:
                 index, following = target, max(following, target + 1)
             return tuple(ids)
 
-    def _prepare(self):
+    def _prepare(self, inserted=None):
         i = self._step(automatic=True) if self.cur and not self.loop else -1
         track = self.lib.get(self.queue[i]) if i >= 0 else None
         if track and not track["missing"]:
             self.prepared = (i, track)
-            self.engine.prepare(track["path"], track["gainDb"])
+            path, gain, slot = track["path"], track["gainDb"], self._entries[i].slot
         else:
             self.prepared = None
-            self.engine.prepare(None)
+            path, gain, slot = None, 0, None
+        publish = getattr(self.engine, "prepare_slot", None)
+        if publish is None:
+            self.engine.prepare(path, gain)
+        elif publish(path, gain, slot, self.transitions) is False:
+            # The callback already committed a different occurrence while
+            # we were fetching metadata. Keep "play next" after that song.
+            state = self._transport_status()
+            if inserted and state["_slot"] != slot:
+                self._rebase_insert(inserted, state["_slot"])
+            self._sync(state)
+
+    def _rebase_insert(self, inserted, slot):
+        current = self._entries[self.index]
+        actual = next((e for e in self._entries if e.slot == slot), None)
+        if not actual or actual is current:
+            return
+        moving = set(inserted)
+
+        def follow(order):
+            kept = [entry for entry in order if entry not in moving]
+            at = kept.index(actual) + 1
+            kept[at:at] = inserted
+            return kept
+
+        natural = follow(self._natural) if self.settings["shuffle"] else None
+        self._replace_queue(follow(self._entries), natural)
+        self.index = self._entries.index(current)
 
     def _select(self, i, paused=False, at=0, automatic=False):
         self._store_time()
@@ -532,7 +474,8 @@ class Player:
         name = opts.get(kind) if isinstance(opts, dict) else None
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"请选择{label}")
-        key = (kind, name)
+        release = opts.get("releaseKey") if kind == "album" else None
+        key = (kind, release if isinstance(release, str) and release.strip() else name)
         if kind == "album" and not opts.get("sort"):
             opts = {**opts, "sort": "album"}
         # Use the same filters and order as the detail view, across all virtual
@@ -555,11 +498,20 @@ class Player:
             self._sync()
             if self.cur and self.cur["id"] < 0:
                 self._detach_preview()
+            replaceable = {key}
+            legacy = (kind, name)
+            if key != legacy:
+                # v0.5.0 saved album runs by title. Only retire the old run
+                # if every occurrence belongs to the selected release. A
+                # same-named run spanning several releases must stay intact.
+                previous = {entry.id for entry in self._entries if entry.run == legacy}
+                if previous and previous.issubset(ids):
+                    replaceable.add(legacy)
             # Starting from empty makes this selection the regular queue. Rotate
             # it in place only while it still contains exactly this selection.
             if not self._entries or (
                 len(self.queue) == len(ids)
-                and all(not item.interlude and item.run == key for item in self._entries)
+                and all(not item.interlude and item.run in replaceable for item in self._entries)
                 and Counter(self.queue) == Counter(ids)
             ):
                 self._replace_queue([_Entry(i, run=key) for i in ids])
@@ -573,7 +525,7 @@ class Player:
                 # have the same metadata and track ID as the inserted songs.
                 kept, at = [], 0
                 for item in order:
-                    if not item.interlude or item.run != key:
+                    if not item.interlude or item.run not in replaceable:
                         kept.append(item)
                     if item is current:
                         at = len(kept)
@@ -639,7 +591,7 @@ class Player:
             if play_now:
                 self._select(at)
                 return
-            self._prepare()
+            self._prepare(inserted=extra if after_current else None)
             self._schedule()
 
     def _edit_positions(self, indices, state, *, to=None):
@@ -721,6 +673,8 @@ class Player:
             # A preview may have registered while the database read was in flight.
             missing = [i for i, track in enumerate(self.queue)
                        if track not in valid and not (track < 0 and self.lib.get(track))]
+            if not self.cur and not self._awaiting_first_import:
+                return
             if not self.cur or len(missing) == len(self.queue):
                 self.reset()
                 return
@@ -736,59 +690,7 @@ class Player:
     def update(self, opts):
         with self.lock:
             self._sync()
-            values = {k: v for k, v in opts.items() if k in DEFAULTS}
-            validate_fades(values)
-            if "browseLayouts" in values:
-                values["browseLayouts"] = _layouts(values["browseLayouts"])
-            if "coverAccent" in values and not isinstance(values["coverAccent"], bool):
-                raise ValueError("封面取色应为开关值")
-            if "artistPhotos" in values and not isinstance(values["artistPhotos"], bool):
-                raise ValueError("联网获取艺术家图片应为开关值")
-            if "audioWordTiming" in values and not isinstance(values["audioWordTiming"], bool):
-                raise ValueError("音频逐字对齐应为开关值")
-            if "mandarinTiming" in values and not isinstance(values["mandarinTiming"], bool):
-                raise ValueError("普通话歌声识别应为开关值")
-            if "japaneseTiming" in values and not isinstance(values["japaneseTiming"], bool):
-                raise ValueError("日语歌声识别应为开关值")
-            if "englishTiming" in values and not isinstance(values["englishTiming"], bool):
-                raise ValueError("英语歌声识别应为开关值")
-            if any(k in values and not isinstance(values[k], bool)
-                   for k in ("japaneseTranslation", "englishTranslation", "deepseekTranslation", "translations")):
-                raise ValueError("歌词翻译应为开关值")
-            if "hideLyricCredits" in values and not isinstance(values["hideLyricCredits"], bool):
-                raise ValueError("自动隐藏非演唱信息应为开关值")
-            if "deepseekCredits" in values and not isinstance(values["deepseekCredits"], bool):
-                raise ValueError("DeepSeek 辅助识别署名应为开关值")
-            if "autoHideLyrics" in values and not isinstance(values["autoHideLyrics"], bool):
-                raise ValueError("自动隐藏控件应为开关值")
-            if "lyricCountIn" in values and not isinstance(values["lyricCountIn"], bool):
-                raise ValueError("开唱倒数应为开关值")
-            if "onlineLyrics" in values and not isinstance(values["onlineLyrics"], bool):
-                raise ValueError("自动联网匹配歌词应为开关值")
-            if "autoAlignLyrics" in values and not isinstance(values["autoAlignLyrics"], bool):
-                raise ValueError("自动对齐歌词应为开关值")
-            if "autoBrightness" in values and not isinstance(values["autoBrightness"], bool):
-                raise ValueError("自动亮度应为开关值")
-            if "ambientDimming" in values and not isinstance(values["ambientDimming"], bool):
-                raise ValueError("暂停和静音时调暗背景应为开关值")
-            if "adaptiveGpu" in values and not isinstance(values["adaptiveGpu"], bool):
-                raise ValueError("自动降低渲染负载应为开关值")
-            if "adaptiveFps" in values and not _valid_adaptive_fps(values["adaptiveFps"]):
-                raise ValueError("高负载时的帧率应为 30、45 或 60 FPS")
-            for key, (allowed, label) in _LYRIC_RANGES.items():
-                if key in values and not _valid_lyric_value(key, values[key]):
-                    step = f"，步长为 {allowed.step}" if allowed.step > 1 else ""
-                    raise ValueError(f"{label}应为 {allowed.start} 到 {allowed[-1]} 的整数{step}")
-            if "lyricInk" in values and values["lyricInk"] not in ("auto", "white", "black"):
-                raise ValueError("未知的歌词颜色")
-            if "lyricStyle" in values and values["lyricStyle"] not in ("classic", "ambient"):
-                raise ValueError("未知的歌词样式")
-            if "japaneseReading" in values and values["japaneseReading"] not in ("off", "romaji", "hiragana"):
-                raise ValueError("未知的日语读音样式")
-            if "lyricLayout" in values and values["lyricLayout"] not in ("vertical", "diagonal"):
-                raise ValueError("未知的歌词排列")
-            if "progressStyle" in values and values["progressStyle"] not in ("wave", "line"):
-                raise ValueError("未知的进度条样式")
+            values = validated_settings(opts)
             self.engine.configure(values)
             shuffle = self.settings["shuffle"]
             self.settings.update(values)
@@ -879,7 +781,7 @@ class Player:
     def _tick(self):
         t = time.monotonic()
         # The 75 ms monitor never consumes levels. Keep status-only clocks usable.
-        read = getattr(self.engine, "transport_status", self.engine.status)
+        read = self._transport_status
         s = self._sync(read())
         if self.sleep_at and t >= self.sleep_at:
             self.sleep_at = 0
@@ -928,7 +830,7 @@ class Player:
 
     def status(self, *, meters=True):
         with self.lock:
-            read = self.engine.status if meters else getattr(self.engine, "transport_status", self.engine.status)
+            read = self.engine.status if meters else self._transport_status
             state = self._sync(read())
             state.update(
                 track=self.cur,

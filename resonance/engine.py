@@ -93,6 +93,17 @@ class _Settings:
         return self.preamp + (track.gain_db if track and self.replaygain else 0)
 
 
+def normalize_audio_option(key, value):
+    """Apply the decoder's bounds to one saved or edited audio preference."""
+    if key == "eq" and not isinstance(value, (list, tuple)):
+        raise ValueError("均衡器需要 10 个增益值")
+    try:
+        result = getattr(_Settings().changed({key: value}), key)
+    except (TypeError, OverflowError):
+        raise ValueError("音频参数无效") from None
+    return list(result) if key == "eq" else result
+
+
 def _portaudio_outputs():
     if sd is None:
         return []
@@ -352,8 +363,15 @@ class _Track:
         self.queue = deque()
         self.produced = self.consumed = self.offset = 0
         self.eof = False
-        self.request = self.following = None
+        # Path/gain identify decoding work. A separate occurrence token lets
+        # duplicate queue entries reuse those samples without sharing identity.
+        self.next_request = (None, None)
+        self.slot = self.following = None
         self.intro = self.outro = None
+
+    @property
+    def request(self):
+        return self.next_request[0]
 
     def position(self, rate):
         return self.start + self.consumed / (rate or 1)
@@ -552,9 +570,13 @@ class _Session:
                 self.underruns += 1
                 break
             nxt = track.following
-            if nxt is None or track.request != (nxt.path, nxt.gain_db):
+            request, slot = track.next_request
+            if nxt is None or request != (nxt.path, nxt.gain_db):
                 self.draining = True
                 break
+            # Commit the same snapshot we checked. Never wait for the player
+            # or look up the mutable queue from the output callback.
+            nxt.slot = slot
             self.current = nxt
         if transition and transition.done < transition.length:
             self._fade(out[:filled], transition.done, transition.length, transition.start, transition.target)
@@ -682,11 +704,20 @@ class Engine:
                           manual=not paused)
 
     def prepare(self, path: str | None, gain_db: float = 0):
+        self.prepare_slot(path, gain_db, None, None)
+
+    def prepare_slot(self, path, gain_db, slot, expected):
+        """Publish a successor only for the track the caller observed."""
         with self._lock:
-            if self._session:
-                request = (os.fsdecode(path), _clamp(gain_db, -40, 24)) if path else None
-                self._session.current.request = request
-                self._wake.set()
+            if not self._session:
+                return True
+            track = self._session.current
+            if expected is not None and track.transitions != expected:
+                return False
+            request = (os.fsdecode(path), _clamp(gain_db, -40, 24)) if path else None
+            track.next_request = request, slot
+            self._wake.set()
+            return track is self._session.current
 
     def _restart(self, at=None, paused=None):
         old = self._session
@@ -696,7 +727,8 @@ class Engine:
         if at is None:
             at = max(track.start, track.position(old.rate) - max(0, old.dac_until - time.perf_counter()))
         new = _Track(track.path, track.gain_db, at, track.transitions)
-        new.request = track.request
+        new.next_request = track.next_request
+        new.slot = track.slot
         new.duration = track.duration
         new.source_rate = track.source_rate
         if paused is None:
@@ -779,6 +811,7 @@ class Engine:
             result = dict(
                 path=track.path if track else "",
                 transitions=track.transitions if track else 0,
+                _slot=track.slot if track else None,
                 position=position,
                 duration=track.duration if track else 0.0,
                 playing=active,

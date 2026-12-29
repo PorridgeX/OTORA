@@ -155,15 +155,9 @@ def locate(scores, items, spans, rows, duration, offset, base, active):
     return starts, ctc._calibrate(rows, traces) if offset is not None else traces
 
 
-def recover_shift(track, rows, traces, session, active):
-    """Detect a common delay in an English LRC without another model run.
-
-    A constrained match to a different verse can be so weak it doesn't even
-    produce delayed word anchors. Require independent agreement across the
-    song before moving the clock. Never re-time a mixed-language verse here.
-    """
-    saved = session.get("english_scores")
-    if (not saved or len(traces) < 10 or traces.keys() != traces.english
+def _shift_rows(track, rows, traces):
+    """Only weak, predominantly covered, all-English versions need global scores."""
+    if (len(traces) < 10 or traces.keys() != traces.english
             or sum(ctc._credible(q) for _, q in traces.values()) > len(traces) * .25):
         return None
     skip = set(credit_indices(track, rows))
@@ -171,6 +165,15 @@ def recover_shift(track, rows, traces, session, active):
     from .lyric_language import english_rows
 
     if len(traces) < len(sung) * .8 or not english_rows([r["text"] for r in rows]).issuperset(sung):
+        return None
+    return sung
+
+
+def recover_shift(track, rows, traces, session, active):
+    """Check independent agreement across the song before moving the clock."""
+    saved = session.get("english_scores")
+    sung = _shift_rows(track, rows, traces) if saved else None
+    if not sung:
         return None
     duration = track["duration"]
     items = {i: _target(rows[i]["text"]) for i in sung if i in traces}
@@ -194,7 +197,8 @@ def recover_shift(track, rows, traces, session, active):
     return starts, Traces({}, aligned)
 
 
-def recognize(folder, key, pack, track, rows, english, offset, active, progress, base, *, session=None):
+def recognize(folder, key, pack, track, rows, english, offset, active, progress, base, *,
+              session=None, check_shift=False):
     duration = track["duration"]
     if not 0 < duration <= 1200:
         return base
@@ -214,9 +218,14 @@ def recognize(folder, key, pack, track, rows, english, offset, active, progress,
     try:
         cached = ctc._restore(file, rows, duration, by_token=True)
         if cached is not None and cached[1].keys() <= items.keys():
-            if session is not None:
-                session["completed"] = True
-            return cached[0], Traces(base[1], cached[1])
+            traces = Traces(base[1], cached[1])
+            # A word-only pass stores local anchors, not model activations.
+            # Rebuild scores only when a later line check really needs them.
+            # Its final decision is persisted in the separate overlay cache.
+            if not check_shift or not _shift_rows(track, rows, traces):
+                if session is not None:
+                    session["completed"] = True
+                return cached[0], traces
     except (OSError, AttributeError, TypeError, ValueError, IndexError, OverflowError, RecursionError):
         pass
     windows = {j for _, start, end in spans for j in range(int(start // 5), math.ceil(end / 5))}

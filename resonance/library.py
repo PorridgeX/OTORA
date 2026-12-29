@@ -50,10 +50,15 @@ _VISIBLE = (
     "listened",
     "missing",
     "size",
+    "releaseKey",
 )
 _SORT = frozenset((*_VISIBLE, "playlist"))
 _COVER_ID = "coalesce(min(CASE WHEN t.missing=0 THEN t.id END),min(t.id)) AS coverId"
-_ALBUM_CREDIT = """CASE WHEN COUNT(DISTINCT COALESCE(NULLIF(t.albumArtist,''),t.artist))>1
+_RELEASE_TITLE = "coalesce(json_extract(nullif(t.releaseKey,''),'$[0]'),t.album)"
+_ALBUM_CREDIT = """CASE WHEN min(t.releaseKey)=max(t.releaseKey) AND min(t.releaseKey)<>''
+                            AND min(t.albumArtist)<>''
+                        THEN min(t.albumArtist)
+                     WHEN COUNT(DISTINCT COALESCE(NULLIF(t.albumArtist,''),t.artist))>1
                      THEN '群星' ELSE MIN(COALESCE(NULLIF(t.albumArtist,''),t.artist)) END"""
 _RULES = frozenset(
     (
@@ -460,17 +465,23 @@ def _probe(path: Path, size: int, root=None):
     )
 
 
-def _album_key(row):
-    """Use the release credit even when the track features other performers."""
-    def normalized(text):
-        return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+def _normalized(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
-    title = normalized(row["album"])
+def _release_key(row, *, color=False):
+    """Group by the release credit, never by individual guests on a compilation."""
+    title = _normalized(row["album"])
     if title in ("", "未知专辑", "unknown album"):
-        return f"track:{row['id']}"
-    artist = normalized(row["albumArtist"]) or normalized(_artist_names(row["artist"])[0])
-    # An unambiguous pair even when tags themselves contain separators.
+        return ""
+    artist = _normalized(row["albumArtist"])
+    # Keep existing per-artist colour choices for releases without an album artist.
+    if color and not artist:
+        artist = _normalized(_artist_names(row["artist"])[0])
     return json.dumps([title, artist], ensure_ascii=False, separators=(",", ":"))
+
+
+def _album_key(row):
+    return _release_key(row, color=True) or f"track:{row['id']}"
 
 
 def _track(row):
@@ -479,6 +490,7 @@ def _track(row):
     result = {field: row[field] for field in _VISIBLE}
     result["artistNames"] = list(_artist_names(row["artist"]))
     result["albumKey"] = _album_key(row)
+    result["releaseKey"] = result["releaseKey"] or f"track:{row['id']}"
     for key in ("lossless", "favorite", "missing"):
         result[key] = bool(result[key])
     return result
@@ -547,6 +559,13 @@ class Library:
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            # Derive identity once from stored tags. No audio reads on upgrade.
+            if not any(r["name"] == "releaseKey" for r in db.execute("PRAGMA table_info(tracks)")):
+                db.execute("ALTER TABLE tracks ADD COLUMN releaseKey TEXT")
+            missing_keys = db.execute("SELECT id,album,albumArtist FROM tracks WHERE releaseKey IS NULL")
+            db.executemany("UPDATE tracks SET releaseKey=? WHERE id=?",
+                           ((_release_key(r), r["id"]) for r in missing_keys))
+            db.execute("CREATE INDEX IF NOT EXISTS track_release ON tracks(releaseKey,discNumber,trackNumber)")
             # Virtual pages use an ordinary covering index. Existing tracks
             # need only their stored title, never a file read or a rescan.
             if not any(r["name"] == "titleInitial" for r in db.execute("PRAGMA table_info(tracks)")):
@@ -683,6 +702,7 @@ class Library:
             )
             pending = []
             seen = set()
+            unreadable = set()
             last_progress = 0.0
 
             def report(force=False):
@@ -721,6 +741,7 @@ class Library:
                             **labels,
                             **media,
                             tags=tags,
+                            releaseKey=_release_key(labels),
                             titleInitial=_ALPHABET.index(_initial(labels["title"])),
                             terms=_terms(labels, str(path)),
                             missing=0,
@@ -764,8 +785,9 @@ class Library:
                         pending.append((path, key, stat, labels, media))
                 except Exception as exc:
                     failure(path, exc)
-                    if key:
-                        seen.discard(key)
+                    # A directory entry was present even if stat or tag reading
+                    # failed. Only a successful probe can enter an Explorer queue.
+                    unreadable.add(key)
                 if len(pending) >= 64:
                     commit_batch()
                 report()
@@ -816,7 +838,7 @@ class Library:
                 result["ids"] = [row[0] for row in db.execute(
                     "SELECT tracks.id FROM json_each(?) AS files "
                     "JOIN tracks ON tracks.pathKey=files.value WHERE tracks.missing=0 ORDER BY files.key",
-                    (json.dumps([key for key in keys if key in seen]),),
+                    (json.dumps([key for key in keys if key in seen and key not in unreadable]),),
                 )]
             report(True)
             return result
@@ -899,7 +921,17 @@ class Library:
             values.append(" AND ".join(indexed))
         if search:
             where.append("(" + " AND ".join(search) + ")")
-        for key in ("album", "genre", "format"):
+        release = opts.get("releaseKey")
+        if release is not None:
+            if not isinstance(release, str) or not release:
+                raise ValueError("无效的专辑标识")
+            if release.startswith("track:"):
+                where.append("t.releaseKey='' AND t.id=?")
+                values.append(release[6:])
+            else:
+                where.append("t.releaseKey=?")
+                values.append(release)
+        for key in ("genre", "format") if release is not None else ("album", "genre", "format"):
             if opts.get(key):
                 where.append(f"t.{key}=? COLLATE NOCASE")
                 values.append(str(opts[key]))
@@ -973,6 +1005,10 @@ class Library:
             order += " DESC"
         if sort == "artist":
             order += ", t.album COLLATE NOCASE"
+        if sort == "album":
+            # Sort by title before the serialized key ("A" precedes "A Part 2").
+            direction = " DESC" if opts.get("desc") else ""
+            order = f"{_RELEASE_TITLE}{direction}, t.releaseKey{direction}"
         if sort in ("artist", "album"):
             order += ", t.discNumber, t.trackNumber"
         if sort != "id":
@@ -995,10 +1031,10 @@ class Library:
             if not offset and opts.get("detail") and (opts.get("artist") or opts.get("album")):
                 fields += f", {_COVER_ID}, min(nullif(t.year,0)) AS firstYear, max(t.year) AS lastYear"
                 if opts.get("artist"):
-                    fields += ", count(DISTINCT nullif(t.album,'未知专辑') COLLATE NOCASE) AS albumCount"
+                    fields += ", count(DISTINCT nullif(t.releaseKey,'')) AS albumCount"
                 else:
                     fields += f", {_ALBUM_CREDIT} AS credit"
-            summary = db.execute("SELECT " + fields + source, args).fetchone()
+            summary = {} if opts.get("pageOnly") is True else db.execute("SELECT " + fields + source, args).fetchone()
             sql = (
                 "SELECT "
                 + ",".join("t." + name for name in _VISIBLE)
@@ -1028,8 +1064,8 @@ class Library:
                 source, args, order = self._select(db, scope)
                 source = (
                     " FROM tracks t WHERE t.id IN (SELECT id FROM ("
-                    "SELECT t.id, count(*) OVER (PARTITION BY t.album COLLATE NOCASE) AS albumSize"
-                    + source + ") WHERE albumSize >= 2)"
+                    "SELECT t.id,t.releaseKey,count(*) OVER (PARTITION BY t.releaseKey) AS albumSize"
+                    + source + ") WHERE releaseKey<>'' AND albumSize >= 2)"
                 )
                 if opts.get("missing") is not None:
                     source += " AND t.missing=?"
@@ -1038,13 +1074,14 @@ class Library:
                 source, args, order = self._select(db, opts)
             return [r[0] for r in db.execute("SELECT t.id" + source + order, args)]
 
-    def groups(self, kind: str, search="", *, artists=None, lossless=None, alpha=False):
+    def groups(self, kind: str, search="", *, artists=None, lossless=None, alpha=False, include_release=False):
         if kind not in ("artist", "album", "folder"):
             raise ValueError("仅支持按专辑、艺术家或文件夹分组")
         with self._db() as db:
             opts = dict(search=search, artists=artists, lossless=lossless)
             source, args, _ = self._select(db, opts, folder_search=kind == "folder", artist_groups=kind == "artist")
             key = "a.name" if kind == "artist" else f"t.{kind}"
+            group = "t.releaseKey" if kind == "album" else f"{key} COLLATE NOCASE"
             artist = "a.name" if kind == "artist" else _ALBUM_CREDIT
             flags = (
                 ", a.name IN (SELECT name FROM favorite_artists) AS liked, "
@@ -1056,10 +1093,11 @@ class Library:
                 f"SELECT {key} AS name, {artist} AS artist, COUNT(*) AS count, "
                 f"{_COVER_ID}, max(t.year) AS year"
                 + flags
+                + (", t.releaseKey" if kind == "album" and include_release else "")
                 + source
-                + f" GROUP BY {key} COLLATE NOCASE"
-                + (" HAVING count(*) >= 2" if kind == "album" else "")
-                + " ORDER BY name COLLATE NOCASE"
+                + f" GROUP BY {group}"
+                + (" HAVING t.releaseKey<>'' AND count(*) >= 2" if kind == "album" else "")
+                + (f" ORDER BY {_RELEASE_TITLE}, t.releaseKey" if kind == "album" else " ORDER BY name COLLATE NOCASE")
             )
             rows = [dict(row) for row in db.execute(sql, args)]
             if alpha and kind != "folder":
@@ -1178,6 +1216,7 @@ class Library:
             updates = dict(
                 **labels,
                 edits=json.dumps(edits, ensure_ascii=False),
+                releaseKey=_release_key(labels),
                 titleInitial=_ALPHABET.index(_initial(labels["title"])),
                 rating=rating,
                 terms=_terms(labels, row["path"]),
@@ -1216,7 +1255,7 @@ class Library:
             db.execute("BEGIN")
             data = dict(
                 db.execute("""
-                SELECT count(*) AS tracks, count(DISTINCT album COLLATE NOCASE) AS albums,
+                SELECT count(*) AS tracks, count(DISTINCT nullif(releaseKey,'')) AS albums,
                     (SELECT count(DISTINCT a.name) FROM track_artists a
                      JOIN visible_tracks v ON v.id=a.trackId) AS artists, coalesce(sum(favorite),0) AS favorites,
                     total(duration) AS duration, coalesce(sum(lossless),0) AS lossless,
@@ -1249,10 +1288,42 @@ class Library:
             ]
             return data
 
-    def playlists(self):
+    def playlists(self, *, covers=False):
         with self._db() as db:
             db.execute("BEGIN")
-            return [self._playlist(db, r) for r in db.execute("SELECT * FROM lists ORDER BY id")]
+            # SQLite takes trackId from the minimum-seq row when min() is
+            # the only min/max aggregate. seq is unique, including after edits.
+            regular = {
+                r["listId"]: (r["n"], r["trackId"])
+                for r in db.execute(
+                    "SELECT e.listId,count(*) AS n,min(e.seq),e.trackId "
+                    "FROM entries e JOIN visible_tracks t ON t.id=e.trackId GROUP BY e.listId"
+                )
+            }
+            result = []
+            for row in db.execute("SELECT * FROM lists ORDER BY id"):
+                if row["rules"] is None:
+                    count, first = regular.get(row["id"], (0, 0))
+                    item = dict(id=row["id"], name=row["name"], count=count, rules=None)
+                elif not covers:
+                    result.append(self._playlist(db, row))
+                    continue
+                else:
+                    rules = json.loads(row["rules"])
+                    members, args = self._smart_members(db, rules)
+                    # Apply the same order as the smart list view, including
+                    # limits on the ordered prefix, without a second connection.
+                    _, _, order = self._select(db, {"sort": rules.get("sort", "id"), "desc": rules.get("desc")})
+                    count, first = db.execute(
+                        "WITH members AS MATERIALIZED (" + members + ") "
+                        "SELECT (SELECT count(*) FROM members), coalesce(("
+                        "SELECT t.id FROM members m JOIN tracks t ON t.id=m.id" + order + " LIMIT 1),0)", args
+                    ).fetchone()
+                    item = dict(id=row["id"], name=row["name"], count=count, rules=rules)
+                if covers:
+                    item["coverId"] = first
+                result.append(item)
+            return result
 
     def _playlist(self, db, row):
         rules = None

@@ -5,7 +5,7 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import numpy as np
 
@@ -182,7 +182,7 @@ class LyricCacheTests(unittest.TestCase):
             self.assertEqual(self.run_auto(), old)
             self.assertEqual(self.reopen(), old)
             self.align.assert_called_with(
-                self.doc["lines"], self.decode.return_value, 12, offset=0
+                self.doc["lines"], self.decode.return_value, 12, offset=0, active=ANY
             )
             self.assertEqual(self.align.call_count, 2)
             self.assertIn("analysisKey", self.reopen(offset=0.3))

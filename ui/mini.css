@@ -179,4 +179,8 @@ button svg { pointer-events: none; }
 #resize:hover::after { filter: brightness(1.6); }
 output { position: absolute; inset: 0 0 auto; background: #191b1e; padding: 12px; }
 .still * { transition: none !important; }
+.pureListening *, .pureListening *::before, .pureListening *::after {
+  animation: none !important;
+  transition: none !important;
+}
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

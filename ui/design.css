@@ -1396,6 +1396,29 @@ input[type='range'] {
   scroll-behavior: auto !important;
 }
 
+:root.pureListening,
+:root.pureListening *,
+:root.pureListening *::before,
+:root.pureListening *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+:root.pureListening .pureDisabled {
+  color: var(--sub);
+  opacity: .68;
+  cursor: not-allowed;
+}
+:root.pureListening .pureDisabled i,
+:root.pureListening .progressChoice,
+:root.pureListening #listenTools [data-act="spectrum"] {
+  filter: grayscale(1);
+}
+:root.pureListening .previewStrip,
+:root.pureListening .cuePackNote,
+:root.pureListening #listenTools :is([data-act="translate"], [data-act="readingMenu"]) {
+  display: none;
+}
 .content {
   height: 100%;
   display: flex;

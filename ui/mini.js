@@ -21,6 +21,7 @@ $('#controls').innerHTML =
 const volume = $('#volume'), controls = $('#controls');
 const control = name => $(`[data-cmd="${name}"]`);
 let snapshot, lyrics, coverColor, timer, messageTimer, pending, rerun, volumeTimer, writing, queued;
+let parked = false, refreshOnWake = false, coverRequest = 0, lyricRequest = 0;
 async function api(op, p = {}) {
   const response = await window.pywebview.api.invoke(op, p);
   if (response.error) throw Error(response.error);
@@ -38,16 +39,17 @@ function syncColor() {
   if (accent) root.style.setProperty('--signal', accent);
 }
 async function loadCover(id) {
+  const request = ++coverRequest;
   const cover = $('#cover');
   const url = id && (await api('covers', {ids:[id]}))[id];
-  if (id !== snapshot.track?.id) return;
+  if (request !== coverRequest) return;
   const img = new Image();
   if (url) {
     img.alt = '';
     img.src = url;
     await img.decode().catch(() => {});
   }
-  if (id !== snapshot.track?.id) return;
+  if (request !== coverRequest) return;
   const haze = $('#haze');
   const oldCover = cover.querySelector('img'), oldWash = haze.querySelector('img');
   coverColor = null;
@@ -86,11 +88,12 @@ function put(key, value) {
 function lines() {
   const line = currentLine();
   put('#line', line?.text || snapshot.track?.artist || '');
-  put('#translation', snapshot.mini.bilingual ? line?.translations?.[0] || line?.localTranslation || '' : '');
+  put('#translation', !snapshot.pureListening && snapshot.mini.bilingual ? line?.translations?.[0] || line?.localTranslation || '' : '');
 }
 async function loadLyrics(id, revision) {
+  const request = ++lyricRequest;
   const result = await api('lyrics', {id});
-  if (snapshot.track?.id !== id || snapshot.lyricRevision !== revision) return;
+  if (request !== lyricRequest || snapshot.track?.id !== id || snapshot.lyricRevision !== revision) return;
   const source = result.lines;
   if (result.hideLyricCredits && (result.creditLines?.length || result.reviewedCredits?.length)) {
     const hidden = new Set([...(result.creditLines || []), ...(result.reviewedCredits || [])]);
@@ -99,12 +102,12 @@ async function loadLyrics(id, revision) {
   lyrics = result;
   lines();
   // Completion updates miniStatus.lyricRevision; the next read uses the cache.
-  if (result.reviewCredits && result.timingKey)
+  if (!snapshot.pureListening && result.reviewCredits && result.timingKey)
     api('lyricCredits', {id, key:result.timingKey}).catch(warn);
-  if (snapshot.mini.bilingual && result.timingKey && source.some(row => !row.translations?.length)) {
+  if (!snapshot.pureListening && snapshot.mini.bilingual && result.timingKey && source.some(row => !row.translations?.length)) {
     const op = snapshot.deepseekTranslation ? 'translateLyrics' : 'localTranslations';
     const translated = await api(op, {id, key:result.timingKey});
-    if (lyrics !== result || snapshot.lyricRevision !== revision ||
+    if (request !== lyricRequest || lyrics !== result || snapshot.lyricRevision !== revision ||
         translated?.translations?.length !== source.length) return;
     source.forEach((row, i) => { row.localTranslation = translated.translations[i]; });
     lines();
@@ -120,13 +123,15 @@ function paint(state) {
   snapshot = state;
   const {mini, track, playing} = state;
   root.classList.toggle('still', !state.motion);
+  root.classList.toggle('pureListening', !!state.pureListening);
   root.classList.toggle('passthrough', mini.passthrough);
   root.classList.toggle('ambient', mini.skin === 'ambient');
   if (!resizeDrag && !resizing) setHeight(mini.height ?? 78);
-  if (!mini.visible || mini.passthrough || document.hidden) resetHover();
-  if (!mini.visible) return;
-  if (shown || !prev?.mini.visible || prev.mini.passthrough !== mini.passthrough) {
-    if ((shown || !prev?.mini.visible) && state.motion) intro();
+  if (!mini.visible) return parkStrip();
+  if (mini.passthrough) resetHover();
+  const opening = shown || !prev?.mini.visible;
+  if (opening || prev.mini.passthrough !== mini.passthrough) {
+    if (opening && state.motion) intro();
     shown = false;
     if (root.matches(':hover')) enterStrip();
   }
@@ -135,15 +140,17 @@ function paint(state) {
     nativeExpanded = mini.expanded;
     syncExpansion();
   }
-  const changed = !prev?.mini.visible || prev.track?.id !== track?.id;
+  const changed = opening || refreshOnWake || prev.track?.id !== track?.id;
+  refreshOnWake = false;
   if (changed) {
     loadCover(track?.id).catch(warn);
-    if (prev?.mini.visible && state.motion) {
+    if (!opening && prev.track?.id !== track?.id && state.motion) {
       $('#copy').animate([{opacity:.1,translate:'0 3px'}, {opacity:1,translate:'none'}],
         {duration:285,easing:'ease-out'});
     }
   }
-  if (changed || prev.lyricRevision !== state.lyricRevision || prev.mini.bilingual !== mini.bilingual) {
+  if (changed || prev.lyricRevision !== state.lyricRevision || prev.mini.bilingual !== mini.bilingual ||
+      prev.pureListening !== state.pureListening) {
     if (changed) lyrics = null;
     if (track) loadLyrics(track.id, state.lyricRevision).catch(warn);
   }
@@ -163,21 +170,34 @@ function paint(state) {
     volumeLevel();
   }
 }
+// A hidden form may not deliver visibilitychange. A native hidden status
+// parks the same timer and invalidates replies still in flight on the bridge.
+function parkStrip() {
+  parked = refreshOnWake = true;
+  clearTimeout(timer);
+  resetHover();
+  ++coverRequest;
+  ++lyricRequest;
+  lyrics = null;
+}
 async function poll() {
   clearTimeout(timer);
+  if (parked || document.hidden || !window.pywebview?.api?.invoke) return;
   if (pending) { rerun = true; return; }
   pending = true;
   try {
     const state = await api('miniStatus');
-    if (!rerun) paint(state);
+    if (!rerun && !parked && !document.hidden) paint(state);
   } catch (error) {
     if (!snapshot) warn(error);
   } finally {
     pending = false;
-    const mini = snapshot?.mini;
-    const delay = !mini?.visible || document.hidden ? 800 :
-      snapshot.playing || snapshot.fadingOut ? 140 : 260;
-    timer = setTimeout(poll, rerun ? 0 : delay);
+    if (!parked && !document.hidden) {
+      const delay = !snapshot?.mini.visible ? 800 :
+        snapshot.pureListening ? (snapshot.playing ? 250 : 500) :
+        snapshot.playing || snapshot.fadingOut ? 140 : 260;
+      timer = setTimeout(poll, rerun ? 0 : delay);
+    }
     rerun = false;
   }
 }
@@ -364,12 +384,16 @@ $('#mini').onclick = async e => {
 };
 window.addEventListener('miniShown', () => {
   resetHover();
+  parked = false;
   shown = true;
   poll();
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) resetHover();
-  else poll();
+  if (document.hidden) parkStrip();
+  else {
+    parked = false;
+    poll();
+  }
 });
 if (window.pywebview?.api?.invoke) poll();
 else window.addEventListener('pywebviewready', poll, {once:true});

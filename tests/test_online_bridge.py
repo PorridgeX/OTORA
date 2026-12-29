@@ -111,6 +111,21 @@ class OnlineBridgeTests(unittest.TestCase):
             self.assertEqual(self.call("lyrics", id=self.other)["offset"], 0.157)
         self.search.assert_not_called()
 
+    def test_offset_is_scoped_to_selected_file(self):
+        first, second = self.folder / "first.lrc", self.folder / "second.lrc"
+        for n, path in enumerate((first, second)):
+            path.write_text(f"[00:00.1]测试 {n}", encoding="utf-8")
+        def select():
+            return self.call("lyrics", id=self.current, select=True)
+        with patch.object(self.api, "_dialog", side_effect=[[str(first)], None, [str(first)], [str(second)]]):
+            select()
+            self.call("note", id=self.current, offset=.145)
+            self.assertEqual(select()["offset"], .145)
+            self.assertEqual(select()["offset"], .145)
+            self.assertFalse(select().get("offset"))
+        self.reopen()
+        self.assertFalse(self.call("lyrics", id=self.current).get("offset"))
+
     def test_conflicting_plain_versions_auto_apply_best_and_manual_choice_survives_restart(self):
         self.search.return_value = [
             dict(id=37, trackName="虚构样本", artistName="测试组", duration=3, plainLyrics="第二个候选"),

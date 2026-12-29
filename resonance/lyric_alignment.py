@@ -236,7 +236,7 @@ def _vocal_motion(bands: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray
     return trimmed, motion * np.sqrt(level)
 
 
-def _path(lines: list[str], bands: np.ndarray, motion=None) -> tuple[list[float], bool]:
+def _path(lines: list[str], bands: np.ndarray, motion=None, *, is_active=None) -> tuple[list[float], bool]:
     frames, rewards, progress = _onsets(bands)
     n = len(lines)
     if len(frames) < n or progress[-1] < 0.12 * n:
@@ -281,6 +281,8 @@ def _path(lines: list[str], bands: np.ndarray, motion=None) -> tuple[list[float]
     # expected progress so work stays linear in the number of lyric lines.
     path = []
     for i, line in enumerate(lines):
+        if is_active is not None and i % 16 == 0 and not is_active():
+            raise ValueError("歌词分析已取消")
         centre = np.clip(positions.searchsorted(targets[i]), i, len(frames) - n + i)
         choices = np.arange(max(i, centre - 75), min(centre + 76, len(frames) - n + i + 1))
         here = positions[choices]
@@ -339,10 +341,10 @@ def _path(lines: list[str], bands: np.ndarray, motion=None) -> tuple[list[float]
     return [int(frames[i]) / _FPS for i in reversed(chosen)], bool(stable)
 
 
-def _match(lines: list[str], bands: np.ndarray) -> list[float]:
+def _match(lines: list[str], bands: np.ndarray, *, active=None) -> list[float]:
     from .mandarin import is_mandarin
 
-    starts, stable = _path(lines, bands)
+    starts, stable = _path(lines, bands, is_active=active)
     if not is_mandarin(lines):
         return starts
     estimate = _vocal_motion(bands, len(lines))
@@ -355,7 +357,7 @@ def _match(lines: list[str], bands: np.ndarray) -> list[float]:
     if stable and motion[first:first + 75].max() > 0.03:
         return starts
     try:
-        return _path(lines, trimmed, motion)[0]
+        return _path(lines, trimmed, motion, is_active=active)[0]
     except ValueError:
         # A quiet singer can be missed by the extra spectral check.
         return starts
@@ -395,7 +397,7 @@ def audio_features(path: str, duration: float, *, active=None) -> np.ndarray:
     return bands
 
 
-def align_audio(path: str, lines: list[str], duration: float, *, features=None) -> list[float]:
+def align_audio(path: str, lines: list[str], duration: float, *, features=None, active=None) -> list[float]:
     """Estimate absolute starts in seconds. Use 0 for an unknown track duration."""
     if not isinstance(lines, list) or not lines or any(
         not isinstance(line, str) or not line.strip() for line in lines
@@ -407,9 +409,9 @@ def align_audio(path: str, lines: list[str], duration: float, *, features=None) 
         raise ValueError("歌曲超过 20 分钟，请手动校准。")
     if len(lines) > 2000 or (duration and len(lines) * 0.12 > duration):
         raise ValueError("歌词行数太多，请检查歌词是否匹配。")
-    bands = features() if features else audio_features(path, duration)
+    bands = features() if features else audio_features(path, duration, active=active)
     prefix = _intro(lines)
-    starts = _match(lines[prefix:], bands)
+    starts = _match(lines[prefix:], bands, active=active)
     if not prefix:
         return starts
     # Keep every original line editable, even if vocals start immediately.

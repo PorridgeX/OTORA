@@ -46,7 +46,7 @@ def _tempo(energy: np.ndarray, counts: np.ndarray, fps: float) -> float | None:
     return None
 
 
-def _overview(path: Path, *, rms=False) -> tuple[list[float], float | None]:
+def _overview(path: Path, *, rms=False, active=None) -> tuple[list[float], float | None]:
     deadline = time.monotonic() + _DEADLINE
     with (
         open_audio(path) as source,
@@ -78,7 +78,7 @@ def _overview(path: Path, *, rms=False) -> tuple[list[float], float | None]:
         stride, used, total = 1, 0, 0
         elapsed = 0.0
         for frame in chain(container.decode(stream), (None,)):
-            if time.monotonic() > deadline:
+            if time.monotonic() > deadline or (active is not None and not active()):
                 return [], None
             for block in converter.resample(frame):
                 channels = len(block.layout.channels)
@@ -114,7 +114,7 @@ def _overview(path: Path, *, rms=False) -> tuple[list[float], float | None]:
                     if rms:
                         counts[used] = tail * channels
                     used += 1
-    if not used:
+    if not used or (active is not None and not active()):
         return [], None
     starts = np.arange(_BINS) * used // _BINS
     values = combine.reduceat(envelope[:used], starts)
@@ -153,7 +153,8 @@ def _read(cache: Path, signature: tuple[int, int], rms: bool) -> tuple[list[floa
     return None
 
 
-def _write(cache: Path, signature: tuple[int, int], peaks: list[float], rms: bool, bpm: float | None) -> None:
+def _write(cache: Path, signature: tuple[int, int], peaks: list[float], rms: bool, bpm: float | None,
+           *, active=None) -> None:
     cache.parent.mkdir(exist_ok=True, parents=True)
     data = np.asarray(peaks, dtype="<f4").tobytes()
     if rms:
@@ -163,7 +164,8 @@ def _write(cache: Path, signature: tuple[int, int], peaks: list[float], rms: boo
         with tmp:
             tmp.write(_HEADER.pack(_RMS_VERSION if rms else _VERSION, *signature, crc32(data)))
             tmp.write(data)
-        os.replace(tmp.name, cache)
+        if active is None or active():
+            os.replace(tmp.name, cache)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
 
@@ -173,8 +175,10 @@ def _signature(path: Path) -> tuple[int, int]:
     return info.st_mtime_ns, info.st_size
 
 
-def _load(path: str, cache_dir: str, rms: bool) -> tuple[list[float], float | None]:
+def _load(path: str, cache_dir: str, rms: bool, active=None) -> tuple[list[float], float | None]:
     try:
+        if active is not None and not active():
+            return [], None
         audio = Path(path)
         if not audio.is_file():
             return [], None
@@ -183,16 +187,18 @@ def _load(path: str, cache_dir: str, rms: bool) -> tuple[list[float], float | No
         suffix = ".rms.wfp" if rms else ".wfp"
         cache = Path(cache_dir) / (blake2s(key, digest_size=16).hexdigest() + suffix)
         cached = _read(cache, signature, rms)
+        if active is not None and not active():
+            return [], None
         if cached is not None:
             return cached
-        peaks, bpm = _overview(audio, rms=rms)
-        if not peaks or _signature(audio) != signature:
+        peaks, bpm = _overview(audio, rms=rms, active=active)
+        if not peaks or (active is not None and not active()) or _signature(audio) != signature:
             return [], None
         try:
-            _write(cache, signature, peaks, rms, bpm)
+            _write(cache, signature, peaks, rms, bpm, active=active)
         except (OSError, struct.error):
             pass  # A read-only cache should not prevent displaying valid peaks.
-        return peaks, bpm
+        return (peaks, bpm) if active is None or active() else ([], None)
     except (
         OSError,
         av.FFmpegError,
@@ -206,11 +212,11 @@ def _load(path: str, cache_dir: str, rms: bool) -> tuple[list[float], float | No
         return [], None
 
 
-def waveform(path: str, cache_dir: str, *, rms=False) -> list[float]:
-    """Return 640 full-scale peaks or track-normalized RMS values; [] if unavailable."""
-    return _load(path, cache_dir, rms)[0]
+def waveform(path: str, cache_dir: str, *, rms=False, active=None) -> list[float]:
+    """Return 640 peaks or normalized RMS values, [] if unavailable or cancelled."""
+    return _load(path, cache_dir, rms, active)[0]
 
 
-def waveform_with_bpm(path: str, cache_dir: str) -> tuple[list[float], float | None]:
-    """Return the RMS overview and optional tempo from the same decode."""
-    return _load(path, cache_dir, True)
+def waveform_with_bpm(path: str, cache_dir: str, *, active=None) -> tuple[list[float], float | None]:
+    """Return RMS and tempo from one decode, ([], None) if unavailable or cancelled."""
+    return _load(path, cache_dir, True, active)

@@ -148,16 +148,44 @@ function groupRow(g, kind, index, action) {
   </button>${kind === 'artist' ? artistHeart(g, index) : ''}`;
 }
 
-function loadBrowserPage(l, n) {
-  if (l.loading.has(n)) return;
-  l.loading.add(n);
-  api('tracks', {...l.opts, offset:n * 100, limit:100}).then(data => {
-    if (list !== l) return;
-    l.pages.set(n, data.items);
-    if (l.pages.size > 8) l.pages.delete(l.pages.keys().next().value);
-    l.first = -1;
-    renderRows();
-  }).finally(() => l.loading.delete(n));
+// Keep only requests for the current viewport waiting. Existing bridge calls
+// cannot be cancelled, but their replies must not evict the destination page.
+function requestBrowserPages(l, from, to) {
+  l.wanted = [];
+  for (let n = Math.floor(from / 100); n * 100 < to; n++) l.wanted.push(n);
+  const here = Math.floor(browserTopIndex() / 100);
+  l.wanted.sort((a, b) => Math.abs(a - here) - Math.abs(b - here));
+  l.pending = l.wanted.filter(n => !l.pages.has(n) && !l.loading.has(n));
+  pumpBrowserPages(l);
+}
+function pumpBrowserPages(l) {
+  if (l !== list || l.seq !== viewSeq) return;
+  while (l.pending.length && l.loading.size < 2) {
+    const n = l.pending.shift();
+    l.loading.add(n);
+    api('tracks', {...l.opts, offset:n * 100, limit:100, pageOnly:true}).then(({items}) => {
+      if (l !== list || l.seq !== viewSeq || !l.wanted.includes(n)) return;
+      const ids = l.selection.ids;
+      if (ids && l.selection.items.size &&
+          items.some((t, i) => ids.has(n * 100 + i) && ids.get(n * 100 + i) !== t.id)) {
+        invalidateSelection(l);
+      }
+      l.pages.set(n, items);
+      if (l.pages.size > Math.max(8, l.wanted.length)) {
+        const here = l.wanted[0];
+        const spare = [...l.pages.keys()].filter(page => !l.wanted.includes(page));
+        spare.sort((a, b) => Math.abs(b - here) - Math.abs(a - here));
+        l.pages.delete(spare[0]);
+      }
+      l.first = -1;
+      renderRows();
+    }, () => {
+      // The bridge reports the error. Retry on a later scroll.
+    }).finally(() => {
+      l.loading.delete(n);
+      pumpBrowserPages(l);
+    });
+  }
 }
 function browserItem(l, i) {
   const row = document.createElement('div');
@@ -173,10 +201,7 @@ function browserItem(l, i) {
     }
   } else {
     const n = Math.floor(i / 100);
-    if (!l.pages.has(n)) {
-      loadBrowserPage(l, n);
-      return null;
-    }
+    if (!l.pages.has(n)) return null;
     const t = remember(l.pages.get(n)[i % 100]);
     if (!t) return null;
     row.className = 'song' + (t.id === track?.id ? ' current' : '');
@@ -208,6 +233,7 @@ function renderRows(force = false) {
   if (!force && l.first === from) return;
   l.first = from;
   const to = Math.min(total, from + (Math.ceil(root.clientHeight / h) + 2 * extra + 1) * cols);
+  if (l.pages) requestBrowserPages(l, from, to);
   const space = $('#space', root);
   // Retain visible DOM nodes while scrolling, including decoded artwork and focus.
   for (const el of [...space.children]) {

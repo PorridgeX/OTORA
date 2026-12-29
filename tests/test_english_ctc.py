@@ -132,6 +132,44 @@ class EnglishTests(unittest.TestCase):
         scores[:] = _spikes(20)
         self.assertIsNone(en.recover_shift(self.track, rows, traces, session, self.active))
 
+    def test_repair_after_word_only_pass_matches_fresh_analysis(self):
+        phrases = ("we go", "come now", "stop here", "stay true", "hold on", "look down",
+                   "turn back", "i know", "we wait", "love me", "try this", "you can")
+        rows = [{"text": text, "start": float(i), "end": i + 1.} for i, text in enumerate(phrases)]
+        doc = {"synced": True, "lines": rows, "source": "sample.lrc"}
+        track = dict(self.track, id=1, size=1)
+        scores = _spikes(20, *((i + 1.1, text.replace(" ", "|") + "|") for i, text in enumerate(phrases)))
+        self.enterContext(patch("resonance.lyric_timing.resolve_source", return_value=(doc, True)))
+        self.enterContext(patch("resonance.lyric_alignment.audio_features", return_value=np.zeros((1000, 32))))
+        infer = self.enterContext(patch.object(en, "infer", return_value=scores))
+        self.enterContext(patch("resonance.english_pack.EnglishPack.status", return_value={"installed": True}))
+        self.enterContext(patch("resonance.english_pack.EnglishPack.files", return_value=self.pack.files()))
+
+        def run(home, **options):
+            timing = LyricTiming(home)
+            pending = timing.apply(track, doc, None, options)
+            if "analysisKey" in pending:
+                timing.analyze(track, None, None, pending["analysisKey"], options, self.active)
+            return timing.apply(track, doc, None, options)
+
+        cold = run(self.home / "cold")
+        self.assertEqual(cold["lines"][0]["start"], 1.11)
+        first = run(self.home, autoAlignLyrics=False)
+        self.assertEqual(first["lines"][0]["start"], 0.)
+        self.assertEqual(run(self.home), cold)
+        infer.reset_mock()
+        self.assertEqual(run(self.home), cold)
+        infer.assert_not_called()
+
+        # Good, already-synchronized recordings do not need a second model run
+        # just because line repair has since been enabled.
+        infer.return_value = _spikes(20, *((i, text.replace(" ", "|") + "|") for i, text in enumerate(phrases)))
+        first = run(self.home / "accurate", autoAlignLyrics=False)
+        checked = run(self.home / "accurate")
+        self.assertEqual(checked["lines"][0]["start"], first["lines"][0]["start"])
+        self.assertTrue(checked["lines"][0]["estimatedWords"])
+        infer.assert_called_once()
+
     def test_real_input_contract_context_padding_vocabulary_and_partial_tail(self):
         model = Mock()
         vocab = {"<pad>": 0, **{c.upper(): i + 1 for i, c in enumerate(en._ALPHABET[1:])}}

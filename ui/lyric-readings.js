@@ -24,7 +24,7 @@ function syncReadingTools() {
   const japanese = Object.hasOwn(readingChoices, cfg.japaneseReading) && lyrics?.timingKey && lyrics.lines?.length &&
     (result?.japanese ?? lyrics.lines.some(row => /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(row.text)));
   if (btn) {
-    btn.hidden = !japanese;
+    btn.hidden = cfg.pureListening || !japanese;
     btn.classList.toggle('engaged', readingOn());
     btn.title = '日语读音 · ' + readingChoices[cfg.japaneseReading];
   }
@@ -69,6 +69,7 @@ function checkReadingVoice(request) {
   }).catch(() => {});
 }
 function requestReadings(forEditor = false) {
+  if (cfg.pureListening) return;
   if ((!readingOn() && !forEditor) || !track || !lyrics.timingKey || !lyrics.lines?.length) return;
   const same = readingCurrent(readingRequest);
   if (same && (!cfg.japaneseTiming || readingRequest.voiceEnabled) &&
