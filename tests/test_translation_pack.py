@@ -30,7 +30,7 @@ class TranslationPackTests(unittest.TestCase):
         self.enterContext(patch.object(packs, "_PACKS", fixtures))
 
     def install(self, pack, values):
-        self.network.return_value.open.side_effect = [io.BytesIO(v) for v in values]
+        self.network.return_value.open.side_effect = [io.BytesIO(v) for v in values] + [OSError("Mirror offline")]
         self.assertTrue(pack.install()["busy"])
         deadline = time.monotonic() + 3
         while (state := pack.status())["busy"]:

@@ -713,6 +713,7 @@ function syncActivity(s) {
   setArtActivityLevel(level);
   setLyricActivityLevel(level);
   if (level === 'hidden') {
+    scrubTrail = null;
     releaseIntro?.();
     cancelAnimationFrame(frameRequest);
     frameRequest = 0;
@@ -839,6 +840,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
   const sameTrack = track?.id === s.track?.id && prev?.index === s.index;
   if (!sameTrack) {
     cancelScrub();
+    scrubTrail = null;
     pendingSeek = null;
   }
   // A delayed poll can trail the animation clock by a few milliseconds. Hold
@@ -1761,6 +1763,37 @@ addEventListener('resize', () => {
 const wave = $('#wave'),
   wc = $('canvas', wave),
   waveHint = $('output', wave);
+// One expiry per waveform column. Only pointer travel writes light, so a
+// seek, a new track or a delayed playback response cannot draw a streak.
+const trailLife = 600;
+let scrubTrail = null;
+function traceScrub(fraction) {
+  const time = performance.now(), previous = scrub.movedAt;
+  scrub.movedAt = time;
+  if (previous == null || !canMove() || !document.body.classList.contains('ambientView')) return;
+  const width = scrub.bounds.width, from = scrub.position / scrub.duration;
+  const distance = Math.abs(fraction - from) * width;
+  if (!distance) return;
+  const dt = clamp(time - previous, 4, 50);
+  const strength = clamp((distance / dt - .14) / .9);
+  if (!strength) return;
+  const n = Math.max(1, Math.floor(width / 4));
+  if (!scrubTrail || scrubTrail.until.length !== n) {
+    scrubTrail = {until: new Float64Array(n), advance: 0, end: 0};
+  }
+  const trail = scrubTrail;
+  // Age very fast sweeps by distance too, keeping the light local on 4K.
+  const span = Math.max(dt, distance * trailLife / clamp(width * .42, 140, 420));
+  trail.advance += span - dt;
+  const expiry = time + trailLife * strength;
+  trail.end = Math.max(trail.end, expiry);
+  const start = Math.min(n - 1, Math.floor(from * n));
+  const end = Math.min(n - 1, Math.floor(fraction * n));
+  for (let i = Math.min(start, end); i <= Math.max(start, end); i++) {
+    const age = span * Math.abs(end - i) / Math.max(1, Math.abs(end - start));
+    trail.until[i] = Math.max(trail.until[i], expiry + trail.advance - age);
+  }
+}
 let hoverPos = null,
   waveDirty = true,
   prevTime = -1,
@@ -1860,20 +1893,41 @@ function waveform(pos, dur) {
     now = dur ? clamp(pos / dur) : 0,
     x = now * w,
     tint = glass === 0 ? signal : glass === 1 ? '#f5f4ff' : mixChannels(channels(signal), [245,244,255], glass);
+  const time = performance.now();
+  if (scrubTrail && (time >= scrubTrail.end || !glass || !dur || !canMove())) scrubTrail = null;
+  const trail = scrubTrail, trailTime = time + (trail?.advance || 0);
+  const afterglow = i => {
+    const remaining = clamp((trail.until[i] - trailTime) / trailLife);
+    return remaining * remaining * (2 - remaining);
+  };
   let played = tint;
-  if (glass && dur && line < 1) {
-    // The soft halo follows the exact time between the discrete wave bars.
+  if (glass && dur && (line < 1 || trail)) {
+    // Share the playhead's soft halo with the fading path in both styles.
     c.save();
-    c.globalAlpha = glass * (1 - line);
     c.translate(x, h / 2);
-    c.scale(1.55, 1);
+    c.scale(1.55, 1 - .44 * line);
     const bloom = c.createRadialGradient(0, 0, 0, 0, 0, h / 2);
     bloom.addColorStop(0, tint + '31');
     bloom.addColorStop(.32, tint + '16');
     bloom.addColorStop(1, tint + '00');
     c.fillStyle = bloom;
+    if (trail) {
+      const step = w / trail.until.length;
+      for (let i = 0; i < trail.until.length; i += 2) {
+        const intensity = afterglow(i);
+        if (!intensity) continue;
+        c.globalAlpha = glass * intensity * .32;
+        c.save();
+        c.translate(((i + .5) * step - x) / 1.55, 0);
+        c.fillRect(-h / 2, -h / 2, h, h);
+        c.restore();
+      }
+    }
+    c.globalAlpha = glass * (1 - line);
     c.fillRect(-h / 2, -h / 2, h, h);
     c.restore();
+  }
+  if (glass && dur && line < 1) {
     played = c.createLinearGradient(0, 0, 0, wc.height);
     const edge = tint + Math.round(255 - 124 * glass).toString(16);
     played.addColorStop(0, edge);
@@ -1881,7 +1935,7 @@ function waveform(pos, dur) {
     played.addColorStop(1, edge);
   }
   // Interpolate in screen columns so two tracks can use different sample counts.
-  const blend = cfg.motion ? clamp((performance.now() - (visual.waveStart ?? -500)) / 430) : 1;
+  const blend = cfg.motion ? clamp((time - (visual.waveStart ?? -500)) / 430) : 1;
   const smooth = blend * blend * (3 - 2 * blend);
   const before = visual.waveFrom;
   const peakAt = (data, i) => {
@@ -1901,7 +1955,8 @@ function waveform(pos, dur) {
     // into the next bar as it approaches the cursor instead of snapping by 4px.
     const distance = cursor - i;
     const falloff = glass && dur ? clamp(1 - (distance < 0 ? -distance : distance / 4.5)) : 0;
-    const light = glass * falloff * falloff * (3 - 2 * falloff);
+    const residue = trail ? .68 * afterglow(Math.floor(i * trail.until.length / n)) : 0;
+    const light = glass * Math.max(falloff * falloff * (3 - 2 * falloff), residue);
     const height = Math.max(3 + 3 * light, Math.round(peak ** 1.65 * (h - 8 - 6 * glass)));
     c.globalAlpha = (1 - line * line) * (before?.length ? 1 : clamp(2 * blend + .25 - i / n, .12, 1));
     c.fillStyle = distance >= 0 ? played : hoverPos != null && i / n < hoverPos
@@ -1960,6 +2015,7 @@ function frame(now) {
   if (
     !canvasDirty &&
     !waveDirty &&
+    !scrubTrail &&
     !(visual.waveStart && cfg.motion && now < visual.waveStart + 480) &&
     (visual.settled || (view !== 'home' && view !== 'immersive')) &&
     !clockRunning(state) &&
@@ -1987,7 +2043,7 @@ function frame(now) {
       waveHint.style.left = hoverPos * 100 + '%';
     }
   }
-  if (now < deckHiddenAt && (canvasDirty || waveDirty || now - lastPaint > 35)) {
+  if (now < deckHiddenAt && (canvasDirty || waveDirty || scrubTrail || now - lastPaint > 35)) {
     waveform(position, duration);
     lastPaint = now;
   }
@@ -2000,11 +2056,15 @@ function hoverWave(e) {
   const b = scrub?.bounds ?? wave.getBoundingClientRect();
   if (!b.width) return;
   hoverPos = clamp((e.clientX - b.left) / b.width);
-  if (scrub) scrub.position = hoverPos * scrub.duration;
+  if (scrub) {
+    traceScrub(hoverPos);
+    scrub.position = hoverPos * scrub.duration;
+  }
   waveDirty = true;
 }
-function cancelScrub(keepHover = false) {
+function cancelScrub(keepHover = false, committed = false) {
   const active = scrub;
+  if (active && !committed) scrubTrail = null;
   scrub = null;
   if (!keepHover) hoverPos = null;
   waveDirty = true;
@@ -2033,7 +2093,7 @@ wave.onpointerup = async (e) => {
   // trip must not move the playhead or clear a later drag.
   const target = (pendingSeek = { position: scrub.position });
   // Pointer capture also delivers releases outside the timeline.
-  cancelScrub(e.pointerType === 'mouse' && document.elementFromPoint(e.clientX, e.clientY) === wave);
+  cancelScrub(e.pointerType === 'mouse' && document.elementFromPoint(e.clientX, e.clientY) === wave, true);
   try {
     await control('seek', target.position);
   } catch (err) {

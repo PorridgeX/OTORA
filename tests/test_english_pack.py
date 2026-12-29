@@ -31,7 +31,14 @@ class EnglishPackTests(unittest.TestCase):
         self.pack = en.EnglishPack(self.home)
 
     def install(self, graph=_GRAPH, vocab=_VOCAB, vocals=_VOCALS):
-        self.network.return_value.open.side_effect = [io.BytesIO(data) for data in (graph, vocab, vocals)]
+        responses = dict(zip((url for url, _ in self.pack._downloads), (graph, vocab, vocals), strict=True))
+
+        def response(url, timeout):
+            if url not in responses:
+                raise OSError("Mirror offline")
+            return io.BytesIO(responses[url])
+
+        self.network.return_value.open.side_effect = response
         self.assertTrue(self.pack.install()["busy"])
         deadline = time.monotonic() + 3
         while (state := self.pack.status())["busy"]:

@@ -86,12 +86,14 @@ function lyricPack(language, size, detail, translation = false) {
   const supported = () => typeof cfg[field] === 'boolean';
   // The final verification can take a moment after all bytes arrive.
   const percent = () => Math.min(99, Math.round(clamp(pack?.progress || 0) * 100));
+  const hint = () => pack?.busy && pack.source === 'github'
+    ? `${detail}正从 GitHub 备用源下载。`
+    : `${detail}下载约 ${size}。${pack?.error || ''}`;
   function setting(checking = false) {
     if (pack?.installed) return cueSwitch(field, name, detail);
-    const hint = `${detail}下载约 ${size}。${pack?.error || ''}`;
     const disabled = checking || pack?.busy || !pack;
     return `<div class="switch cuePack">
-      <span><strong>${name}</strong><small id="${id}Info">${esc(hint)}</small></span>
+      <span><strong>${name}</strong><small id="${id}Info">${esc(hint())}</small></span>
       <button type="button" class="action line" data-act="${download}" aria-describedby="${id}Info"
         aria-label="${pack?.error ? '重试下载' : '下载'}${name}包"
         ${disabled ? 'disabled' : ''} ${pack?.busy ? `aria-busy="true" style="--progress:${percent()}%"` : ''}>
@@ -113,6 +115,8 @@ function lyricPack(language, size, detail, translation = false) {
     const row = $('#mask:not([hidden]) #' + id);
     const meter = row?.querySelector('[aria-busy=true]');
     if (meter && pack?.busy) {
+      const info = row.querySelector('small'), message = hint();
+      if (info.textContent !== message) info.textContent = message;
       const value = percent() + '%';
       if (meter.style.getPropertyValue('--progress') !== value) {
         meter.style.setProperty('--progress', value);

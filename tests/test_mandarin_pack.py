@@ -119,7 +119,7 @@ class PackTests(unittest.TestCase):
         sibling = self.folder / "note.txt"
         sibling.write_bytes(b"keep")
         for bad in (_VOCAB[::-1], _VOCAB[:-1], _VOCAB + b"!"):
-            self.download.side_effect = [io.BytesIO(_MODEL), io.BytesIO(bad)]
+            self.download.side_effect = [io.BytesIO(_MODEL), io.BytesIO(bad), OSError("Mirror offline")]
             self.pack.install()
             self.assertEqual(self.wait()["error"], m._CORRUPT)
             self.assertEqual(graph.read_bytes(), b"partial")

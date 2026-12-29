@@ -4,9 +4,9 @@ Run with a development Python that has Playwright installed. No audio device,
 local library, native player process or saved browser profile is used.
 """
 
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 
 try:
     from playwright.sync_api import sync_playwright
@@ -57,15 +57,19 @@ class ScrubbingTests(unittest.TestCase):
         )
         cls.addClassCleanup(cls.browser.close)
 
-    def open(self, duration=210, scale=1, width=1344):
+    def open(self, duration=210, scale=1, width=1344, *, manual_clock=False):
         p = self.browser.new_page(viewport={"width": width, "height": 810}, device_scale_factor=scale)
         self.addCleanup(p.close)
         p.set_default_timeout(3000)
         issues = []
         p.on("pageerror", lambda err: issues.append(str(err)))
         self.addCleanup(self.assertEqual, issues, [])
+        if manual_clock:
+            p.clock.install(time=0)
         p.goto(PAGE)
         p.evaluate(SETUP, duration)
+        if manual_clock:
+            p.clock.pause_at(10)
         self.p = p
         self.duration = duration
         self.rect = p.locator("#wave").bounding_box()
@@ -121,6 +125,63 @@ class ScrubbingTests(unittest.TestCase):
                 self.assertEqual(0, p.evaluate("seeks[0].time"))
                 p.evaluate("seeks[0].ok()")
                 p.wait_for_function("!pendingCommand")
+
+    def test_immersive_drag_light_fades_while_paused(self):
+        def light(x, direction):
+            # Integrate alpha 20–50 CSS pixels behind the pointer. Sampling the
+            # same patch after settling excludes the normal playhead halo.
+            return self.p.evaluate("""([x, direction]) => {
+              const left = Math.round(x - wc.getBoundingClientRect().left);
+              const data = wc.getContext('2d').getImageData(
+                left + (direction > 0 ? -50 : 20), 0, 30, wc.height).data;
+              let total = 0;
+              for (let i = 3; i < data.length; i += 4) total += data[i];
+              return total;
+            }""", [x, direction])
+
+        for style in ("wave", "line"):
+            with self.subTest(style=style):
+                p = self.open(manual_clock=True)
+                p.evaluate("""style => {
+                  setChrome(true);
+                  cfg.progressStyle = style;
+                  syncProgressStyle();
+                  cfg.motion = true;
+                }""", style)
+                self.rect = p.locator("#wave").bounding_box()
+                x = self.move(.5)
+                p.mouse.down()
+                p.mouse.up()
+                p.clock.run_for(16)
+                click = light(x, 1)
+                p.clock.run_for(640)
+                self.assertEqual(click, light(x, 1))
+                for direction, motion in [(1, True), (-1, True), (1, False)]:
+                    p.evaluate("enabled => cfg.motion = enabled", motion)
+                    p.mouse.down()
+                    for _ in range(4):
+                        x += 28 * direction
+                        p.mouse.move(x, self.y)
+                        p.clock.run_for(16)
+                    moving = light(x, direction)
+                    if direction < 0:
+                        p.mouse.up()  # Glow survives release while the seek reply is pending.
+                    p.clock.run_for(64)
+                    lingering = light(x, direction)
+                    p.clock.run_for(256)
+                    halfway = light(x, direction)
+                    p.clock.run_for(320)
+                    settled = light(x, direction)
+                    if motion:
+                        self.assertGreater(moving, lingering)
+                        self.assertGreater(lingering, halfway)
+                        self.assertGreater(halfway, settled)
+                        p.clock.run_for(480)
+                        self.assertEqual(settled, light(x, direction))
+                    else:
+                        self.assertEqual(moving, settled)
+                    if direction > 0:
+                        p.mouse.up()
 
     def test_delayed_reply_hover_and_consecutive_drags(self):
         p = self.open()

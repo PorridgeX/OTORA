@@ -52,7 +52,7 @@ class JapanesePackTests(unittest.TestCase):
 
     def make_pack(self, payload):
         self.enterContext(patch.object(ja, "_ARCHIVE", spec("ipadic.tar.gz", payload)))
-        self.download.side_effect = [io.BytesIO(_DATA[0]), io.BytesIO(payload)]
+        self.download.side_effect = [io.BytesIO(_DATA[0]), io.BytesIO(payload), OSError("Mirror offline")]
         return ja.JapanesePack(self.home)
 
     def wait(self, pack):
@@ -117,7 +117,7 @@ class JapanesePackTests(unittest.TestCase):
     def test_archive_digest_before_unpack_and_retry_after_corruption(self):
         data = archive()
         pack = self.make_pack(data)
-        self.download.side_effect = [io.BytesIO(_DATA[0]), io.BytesIO(data[::-1])]
+        self.download.side_effect = [io.BytesIO(_DATA[0]), io.BytesIO(data[::-1]), OSError("Mirror offline")]
         with patch.object(tarfile, "open") as unpack:
             pack.install()
             self.assertIn("校验失败", self.wait(pack)["error"])
