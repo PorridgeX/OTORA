@@ -15,7 +15,8 @@ $('#controls').innerHTML =
   button('previous', 'skip-back', '上一首') + button('toggle', 'play', '播放') +
   button('next', 'skip-forward', '下一首') + '</div>' +
   '<div class="level">' + svg('volume-2') +
-  '<input type="range" min="0" max="100" id="volume" aria-label="音量"></div>';
+  '<div class="volumeRail"><input type="range" min="0" max="100" id="volume" aria-label="音量">' +
+  '<canvas aria-hidden="true" hidden></canvas></div></div>';
 
 const volume = $('#volume'), controls = $('#controls');
 const control = name => $(`[data-cmd="${name}"]`);
@@ -91,21 +92,27 @@ async function loadLyrics(id, revision) {
   const result = await api('lyrics', {id});
   if (snapshot.track?.id !== id || snapshot.lyricRevision !== revision) return;
   const source = result.lines;
-  if (result.hideLyricCredits && result.creditLines?.length) {
-    const hidden = new Set(result.creditLines);
+  if (result.hideLyricCredits && (result.creditLines?.length || result.reviewedCredits?.length)) {
+    const hidden = new Set([...(result.creditLines || []), ...(result.reviewedCredits || [])]);
     result.lines = result.lines.filter((_, i) => !hidden.has(i));
   }
   lyrics = result;
   lines();
+  // Completion updates miniStatus.lyricRevision; the next read uses the cache.
+  if (result.reviewCredits && result.timingKey)
+    api('lyricCredits', {id, key:result.timingKey}).catch(warn);
   if (snapshot.mini.bilingual && result.timingKey && source.some(row => !row.translations?.length)) {
-    const translated = await api('localTranslations', {id, key:result.timingKey});
-    if (lyrics !== result || translated?.translations?.length !== source.length) return;
+    const op = snapshot.deepseekTranslation ? 'translateLyrics' : 'localTranslations';
+    const translated = await api(op, {id, key:result.timingKey});
+    if (lyrics !== result || snapshot.lyricRevision !== revision ||
+        translated?.translations?.length !== source.length) return;
     source.forEach((row, i) => { row.localTranslation = translated.translations[i]; });
     lines();
   }
 }
 function volumeLevel() {
-  volume.style.setProperty('--level', volume.value + '%');
+  volume.style.setProperty('--at', volume.value + '%');
+  volume.setAttribute('aria-valuetext', volume.value + '%');
   volume.title = '音量 ' + volume.value + '%';
 }
 function paint(state) {
@@ -188,11 +195,14 @@ async function sendVolume() {
     else poll();
   }
 }
+bindVolumeRange($('.level'), volume);
 volume.oninput = () => {
   volumeLevel();
   queued = +volume.value / 100;
-  clearTimeout(volumeTimer);
-  volumeTimer = setTimeout(sendVolume, 35);
+  volumeTimer ??= setTimeout(() => {
+    volumeTimer = null;
+    sendVolume();
+  }, 35);
 };
 // Expand the native client area only while the controls are in use.
 let hoverTimer, fitTimer, expanded = false, nativeExpanded = false, expanding = false, shown = false;

@@ -162,7 +162,7 @@ button svg { pointer-events: none; }
   width: clamp(58px, 17vw, 128px);
   height: 24px;
   cursor: pointer;
-  background: linear-gradient(to right, var(--accent) var(--level), #ffffff48 var(--level)) center / 100% 3px no-repeat;
+  background: linear-gradient(to right, var(--accent) var(--at), #ffffff48 var(--at)) center / 100% 3px no-repeat;
 }
 #volume::-webkit-slider-thumb { appearance: none; width: 5px; height: 12px; background: #fff; }
 .ambient #volume::-webkit-slider-thumb { width: 9px; height: 9px; border-radius: 50%; }

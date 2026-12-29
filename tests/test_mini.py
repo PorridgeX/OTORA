@@ -84,7 +84,7 @@ class MiniTests(unittest.TestCase):
 
         self.user.SetWindowLongW.side_effect = set_style
         self.round_rect = self.enterContext(patch("resonance.mini._rounded_region", side_effect=lambda *a: a))
-        self.shadow = self.enterContext(patch("resonance.mini._shadow"))
+        self.user.GetClassLongW.return_value = 8
         self.enterContext(patch.dict(sys.modules, {
             "webview": SimpleNamespace(create_window=self.create),
             "System": SimpleNamespace(Action=lambda fn: fn),
@@ -217,13 +217,22 @@ class MiniTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             strip.action({"action": "settings", "transparent": True})
 
+    def test_ambient_shadow_restores_shared_form_class_even_on_show_failure(self):
+        strip = self.controller()
+        strip.action({"action": "settings", "skin": "ambient"})
+        self.form.Show.side_effect = RuntimeError("failed show")
+        with self.assertRaises(RuntimeError):
+            strip.action({"action": "show"})
+        self.user.SetClassLongW.assert_called_with(202, -26, 8)
+
     def test_ambient_region_tracks_dpi_size_hover_and_skin_changes(self):
         self.form._scale = 1.75
         strip = self.controller()
         strip.action({"action": "settings", "skin": "ambient", "height": 94})
         strip.action({"action": "show"})
         self.assertEqual(self.form.Region, (805, 164, 28))
-        self.shadow.assert_called_once_with(202, True)
+        changes = self.user.SetClassLongW.call_args_list
+        self.assertEqual([call.args for call in changes], [(202, -26, 0x20008), (202, -26, 8)])
         strip.action({"action": "settings", "opacity": 70})
         self.round_rect.assert_called_once()
         strip.action({"action": "expand", "expanded": True})
@@ -233,12 +242,17 @@ class MiniTests(unittest.TestCase):
         self.form._scale = 1.25
         strip.action({"action": "expand", "expanded": False})
         self.assertEqual(self.form.Region, (450, 118, 20))
+        self.user.SetWindowPos.assert_not_called()
         strip.action({"action": "settings", "skin": "classic"})
         self.assertIsNone(self.form.Region)
-        self.shadow.assert_called_with(202, False)
-        self.assertEqual(self.shadow.call_count, 2)
+        self.assertEqual(len(changes), 2)
+        self.assertEqual([call.args[-1] for call in self.user.SetWindowPos.call_args_list], [0x97, 0x57])
         strip.action({"action": "settings", "skin": "ambient"})
         self.assertEqual(self.form.Region, (450, 118, 20))
+        self.assertEqual([call.args[-1] for call in changes], [0x20008, 8] * 2)
+        strip.action({"action": "hide"})
+        strip.action({"action": "show"})
+        self.assertEqual([call.args[-1] for call in changes], [0x20008, 8] * 3)
         self.create.assert_called_once()
 
     def test_opacity_cannot_drop_tool_window_or_click_through(self):

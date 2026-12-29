@@ -142,21 +142,68 @@ function fadeLyricsOut() {
 const preparedScores = new WeakMap();
 // Use a compact array in every playback path, including seeking and keyboard
 // navigation. The editor and the bridge always address the full document.
-function displayLyrics(doc) {
-  if (!doc.creditLines?.length) return doc;
-  const allLines = doc.allLines || doc.lines;
+function creditSet(doc) {
   const hidden = new Set(doc.creditLines);
-  const lines = cfg.hideLyricCredits ? allLines.filter((_, i) => !hidden.has(i)) : allLines;
-  return {...doc, allLines, lines};
+  if (cfg.deepseekCredits && cloudEnabled())
+    for (const i of doc.reviewedCredits || []) hidden.add(i);
+  return hidden;
 }
-function toggleCredits(checked) {
-  const change = configure({hideLyricCredits:checked});
-  if (lyrics.creditLines?.length) {
-    Object.assign(lyrics, displayLyrics(lyrics));
-    if (view === 'immersive') writeLines();
-    else scheduleLyricPrep();
+function displayLyrics(doc) {
+  const allLines = doc.allLines || doc.lines;
+  if (!allLines?.length || (!doc.allLines && !doc.creditLines?.length && !doc.reviewedCredits?.length)) return doc;
+  const hidden = creditSet(doc);
+  const lines = cfg.hideLyricCredits && hidden.size ? allLines.filter((_, i) => !hidden.has(i)) : allLines;
+  return {...doc, allLines, lines:lines.length ? lines : allLines};
+}
+function redrawCredits() {
+  if (!lyrics.lines?.length) return;
+  const next = displayLyrics(lyrics);
+  if (next.lines.length === lyrics.lines.length && next.lines.every((row, i) => row === lyrics.lines[i])) return;
+  // Keep the document identity for in-flight timing and pronunciation work.
+  Object.assign(lyrics, next);
+  $('#cueRows')?.syncCredits?.();
+  if (view === 'immersive') writeLines();
+  else {
+    renderedLyrics = null;
+    scheduleLyricPrep();
   }
-  return change;
+}
+let creditRequest;
+function syncCreditSwitch() {
+  const input = $('#modal [name=deepseekCredits]');
+  if (!input) return;
+  input.disabled = !cfg.hideLyricCredits || !cloudEnabled();
+  input.checked = !input.disabled && cfg.deepseekCredits;
+}
+async function requestCreditReview(force = false) {
+  const id = track?.id, key = lyrics.timingKey;
+  if (!id || !key || !cfg.hideLyricCredits || !cfg.deepseekCredits || !cloudEnabled()) {
+    creditRequest = null;
+    return;
+  }
+  if ((!force && !lyrics.reviewCredits) || lyrics.reviewedCredits ||
+      (creditRequest?.id === id && creditRequest.key === key)) return;
+  const request = creditRequest = {id,key};
+  try {
+    const result = await translationAction('lyricCredits', request);
+    if (creditRequest !== request || track?.id !== id || lyrics.timingKey !== key ||
+        !cfg.hideLyricCredits || !cfg.deepseekCredits || !cloudEnabled() ||
+        !Array.isArray(result?.reviewedCredits)) return;
+    lyrics.reviewedCredits = result.reviewedCredits;
+    delete lyrics.reviewCredits;
+    redrawCredits();
+  } catch {
+    // The local filter remains available offline.
+  } finally {
+    if (creditRequest === request) creditRequest = null;
+  }
+}
+async function toggleCredits(checked, name = 'hideLyricCredits') {
+  const change = configure({[name]:checked});
+  syncCreditSwitch();
+  redrawCredits();
+  await change;
+  requestCreditReview(true);
 }
 // Count-ins belong to the reading column only. Source indices in the
 // editor, click-to-sync actions and the mini window never include them.
@@ -164,7 +211,7 @@ function countIns(timings) {
   const cues = [];
   if (!lyricBpm || cfg.lyricCountIn === false || !lyrics.synced) return cues;
   const beat = 60 / lyricBpm;
-  const credits = new Set(cfg.hideLyricCredits ? [] : lyrics.creditLines);
+  const credits = cfg.hideLyricCredits ? new Set() : creditSet(lyrics);
   let lastEnd = null;
   lyrics.lines.forEach((line, index, rows) => {
     if (credits.has(index) || !/[\p{L}\p{N}]/u.test(line.text)) return;
@@ -371,7 +418,7 @@ function syncLyricActivity() {
   const reading = lyrics.status === 'reading' || lyricSearchState().status === 'loading';
   const pending = !compact && !lyrics.status && cfg.onlineLyrics && lyrics.canSearch;
   // In-progress messages use an ellipsis. A short outcome notice stays still.
-  const busy = lyrics.activity ? lyrics.activity.endsWith('…')
+  let busy = lyrics.activity ? lyrics.activity.endsWith('…')
     : !!(reading || lyrics.analysisKey || (pending && state.playing));
   let message = track?.online ? '在线试听 · 保存到音乐库后可匹配歌词' : lyrics.activity;
   if (!message && reading) message = onlineHints[lyricSearchState().status];
@@ -387,6 +434,11 @@ function syncLyricActivity() {
   // timeline visible while its remaining syllables arrive without a badge.
   if (compact && lyrics.synced && lyrics.prefetching && lyrics.analysisKey && !reading)
     message = '';
+  if (!message && compact && cfg.translations && localRequest?.message &&
+      localRequest.id === track?.id && localRequest.key === lyrics.timingKey) {
+    message = localRequest.message;
+    busy = localRequest.loading;
+  }
   const advice = syncTimingPrompt(compact && !busy && !message);
   if (advice) message = '逐行、逐字对齐未成功';
   if (!message) {
@@ -439,7 +491,7 @@ function writeLines(changingTrack = false) {
   rowTimings = prepared.timings;
   el.setAttribute('aria-description', prepared.mode);
   const toggle = $('[data-act="translate"]');
-  toggle.hidden = !prepared.hasTranslations && !canTranslateLocally();
+  toggle.hidden = !prepared.hasTranslations && !canTranslateLyrics();
   toggle.classList.toggle('engaged', !!cfg.translations);
   toggle.setAttribute('aria-pressed', String(!!cfg.translations));
   syncReadingTools();
@@ -599,10 +651,10 @@ function scrollLine(force = false, before = null) {
     rollRow(row, shift, duration, delay);
   }
 }
-// A final Han syllable can include a full-width stop or ellipsis. Leaving
+// A final Han or kana syllable can include a full-width stop or ellipsis. Leaving
 // it in the gradient box would finish the sung glyph well before its end.
 function finalWordParts(text) {
-  return /^(\p{Script=Han}+)([\s\p{P}~～]+)$/u.exec(text);
+  return /^([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]+)([\s\p{P}~～]+)$/u.exec(text);
 }
 function lyricWordMarkup({text}, last, preview = false, lang) {
   const parts = last ? finalWordParts(text) : null;
@@ -658,6 +710,9 @@ function applyWordOverlay(next) {
   });
   lyrics.lines = next.lines;
   lyrics.allLines = next.allLines;
+  lyrics.creditLines = next.creditLines;
+  lyrics.reviewedCredits = next.reviewedCredits;
+  lyrics.reviewCredits = next.reviewCredits;
   lyrics.timingWarning = next.timingWarning;
   if (next.readingRevision != null) {
     lyrics.readingRevision = next.readingRevision;
@@ -704,6 +759,9 @@ function syncLines(position, refreshWords = false, resume = false) {
     const previous = el.children[lineIndex];
     previous?.classList.remove('at');
     previous?.removeAttribute('aria-current');
+    if (previous && activeAnnotations) {
+      for (const label of $$('small', previous)) label.innerHTML = lyricTextMarkup(label.textContent, label.lang);
+    }
     mountWordWindow(el.children, i);
     lineIndex = i;
     const line = el.children[i];

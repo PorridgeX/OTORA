@@ -1,15 +1,15 @@
 # OTORA 离线模型包
 
-只听歌，下载 [OTORA.exe](https://github.com/PorridgeX/OTORA/releases/download/v0.4.0/OTORA.exe) 就够了。想跟唱或看中文译文，再选需要的包。已经装好的模型可以继续用。
+只听歌，下载 [OTORA.exe](https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe) 就够了。想跟唱或看中文译文，再选需要的包。v0.5.0 沿用 v0.4.0 的五个离线包，已经装好的模型可以继续用。
 
 ## 在播放器里下载
 
 - **逐行、逐字对齐和日语注音**　打开「歌词调整 → 离线歌声识别」，按歌曲语言选包。日语歌里还有整句英文时，可以同时装日语和英语包。
-- **中文译文**　打开「歌词设置 → 离线翻译」，选择日译中或英译中。回到歌词页点「译」，已有译文会保留，只补缺少的行。
+- **中文译文**　打开「歌词设置 → 歌词翻译」，选择日译中或英译中。回到歌词页点「译」，已有译文会保留，只补缺少的行。v0.4.0 中这个入口叫「离线翻译」。
 
 播放器优先从 Hugging Face 下载模型，日语词典从 PyPI 下载。遇到超时、下载中断或文件校验失败时，播放器会自动从 OTORA 的 GitHub Release 重新下载对应的完整 ZIP。进度会从头计算，并标出「GitHub 备用源」。压缩包和其中的模型文件都校验通过后才会安装。
 
-模型安装后，对齐、注音和翻译都在本机完成。联网查找缺失歌词有独立开关。模型需要已有的歌词文本，不能从零听写整首歌。详见[歌词设置与校正](lyrics.md)。
+这些离线包的对齐、注音和翻译都在本机完成。联网查找缺失歌词与可选的 [DeepSeek 翻译](lyrics.md#deepseek-翻译)有独立开关。模型需要已有的歌词文本，不能从零听写整首歌。详见[歌词设置与校正](lyrics.md)。
 
 ## 从 GitHub 下载后离线安装
 
@@ -28,6 +28,6 @@
 3. 解压 ZIP，把表格最后一列对应的整个目录放进 `models`。以日语包为例，完成后应能看到 `models\japanese-hubert-v1\model_quantized.onnx`。注意避免多套一层 ZIP 同名目录。
 4. 重新打开播放器。对应项目显示开关就说明已找到文件。日语读音可以在歌词页点「音」切换。
 
-首次使用会校验模型文件。若提示校验失败，请重新下载对应包。可用 [SHA256SUMS.txt](https://github.com/PorridgeX/OTORA/releases/download/v0.4.0/SHA256SUMS.txt) 核对主程序和压缩包。各包附有模型来源和许可文件，另见[第三方声明](../licenses/NOTICE.md)。
+首次使用会校验模型文件。若提示校验失败，请重新下载对应包。可用 [v0.4.0 的 SHA256SUMS.txt](https://github.com/PorridgeX/OTORA/releases/download/v0.4.0/SHA256SUMS.txt) 核对五个模型压缩包。新版主程序请使用[同版本的校验值](https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe.sha256)。各包附有模型来源和许可文件，另见[第三方声明](../licenses/NOTICE.md)。
 
 [返回 OTORA 首页](../README.md)

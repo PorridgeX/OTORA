@@ -224,8 +224,13 @@ def verify(page):
                 target = active_style(page, '.romanLine .lit' if mode == 'romaji' else '.kanaHint.lit')
                 translation = active_style(page, 'small .lit')
                 assert source == target and source[-1] == '50.00%', (source, target)
-                assert source[1:-1] == translation[1:-1] and translation[-1] == '65.00%'
-                assert translation[0].replace('65%', '50%') == source[0], (translation[0], source[0])
+                # Seven translated glyphs share the first nine source glyphs.
+                # At 6.5 the sixth one has just begun, with locally tapered glow.
+                assert page.locator('#verses .at small .lit').text_content() == '进'
+                assert source[1:4] == translation[1:4] and source[5] == translation[5]
+                assert 0 < float(translation[4]) < float(source[4])
+                assert translation[-1] == '5.56%', translation
+                assert translation[0].replace('5.56%', '50%') == source[0], (translation[0], source[0])
                 if skin == 'ambient':
                     assert '255, 227, 52' not in source[0], source
     assert page.evaluate("lyricTest.calls.length") == 1
@@ -235,7 +240,7 @@ def verify(page):
     page.evaluate("lyricTest.set(64.25)")
     page.wait_for_function("$('#verses .at .word.lit')?.textContent === '今'")
     assert active_style(page, '.kanaHint.lit')[-1] == '25.00%'
-    assert active_style(page, 'small .lit')[-1] == '5.00%'
+    assert active_style(page, 'small .lit')[-1] == '38.89%'
     page.evaluate("lyricTest.set(70)")
     page.wait_for_function("!$('#verses .at .word.lit')")
     assert not page.locator('#verses .at .lyricInk:is(.lit,.unlit)').count()
@@ -309,7 +314,8 @@ def verify(page):
         refreshAnnotations(true);
     }""")
     assert page.locator('#verses small').all_text_contents() == ['天空。']
-    assert active_style(page, 'small .lit')[-1] == '53.33%'
+    assert page.locator('#verses .at small .lit').text_content() == '空'
+    assert active_style(page, 'small .lit')[-1] == '6.67%'
     page.evaluate("""() => {
         delete lyrics.lines[0].localTranslation;
         refreshAnnotations(true);
@@ -339,7 +345,7 @@ def verify_local_translations(page):
     assert page.evaluate("canTranslateLocally() && !$('[data-act=translate]').hidden && !lyricTest.translationCalls.length")
     click_tool(page, 'translate')
     page.wait_for_function("$('#verses small')?.textContent === '自动日译'")
-    assert active_style(page, 'small .lit')[-1] == '53.33%'
+    assert active_style(page, 'small .lit')[-1] == '13.33%'
     click_tool(page, 'lyricOptions')
     page.locator("#pref-lyrics [data-act=translationPacks]").click()
     page.locator('#cueJapaneseTranslation label').click()
@@ -356,7 +362,7 @@ def verify_local_translations(page):
     }""")
     page.wait_for_function("$('#verses small')?.textContent === '自动英译'")
     assert page.locator('#verses small').all_text_contents() == ['自动英译', '已有译文']
-    assert active_style(page, 'small .lit')[-1] == '53.33%'
+    assert active_style(page, 'small .lit')[-1] == '82.86%'
     # Word analysis may replace rows under an unchanged lyric version.
     page.evaluate("""() => {
         const next = structuredClone(lyrics);

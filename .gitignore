@@ -35,6 +35,7 @@ build/
 *.pem
 *.pfx
 *.key
+*.dpapi
 *.db
 *.sqlite*
 session.json

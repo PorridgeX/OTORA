@@ -126,19 +126,55 @@ class ScrubbingTests(unittest.TestCase):
                 p.evaluate("seeks[0].ok()")
                 p.wait_for_function("!pendingCommand")
 
-    def test_immersive_drag_light_fades_while_paused(self):
-        def light(x, direction):
-            # Integrate alpha 20–50 CSS pixels behind the pointer. Sampling the
-            # same patch after settling excludes the normal playhead halo.
-            return self.p.evaluate("""([x, direction]) => {
-              const left = Math.round(x - wc.getBoundingClientRect().left);
-              const data = wc.getContext('2d').getImageData(
-                left + (direction > 0 ? -50 : 20), 0, 30, wc.height).data;
-              let total = 0;
-              for (let i = 3; i < data.length; i += 4) total += data[i];
-              return total;
-            }""", [x, direction])
+    def trail_light(self, x, direction):
+        # Integrate alpha 20–50 CSS pixels behind the pointer. Sampling the
+        # same patch after settling excludes the normal playhead halo.
+        return self.p.evaluate("""([x, direction]) => {
+          const left = Math.round(x - wc.getBoundingClientRect().left);
+          const data = wc.getContext('2d').getImageData(
+            left + (direction > 0 ? -50 : 20), 0, 30, wc.height).data;
+          let total = 0;
+          for (let i = 3; i < data.length; i += 4) total += data[i];
+          return total;
+        }""", [x, direction])
 
+    def test_hover_trail_fades_after_exit_without_seeking(self):
+        for style in ("wave", "line"):
+            p = self.open(manual_clock=True)
+            for ambient, motion in [(True, True), (True, False), (False, True)]:
+                with self.subTest(style=style, ambient=ambient, motion=motion):
+                    p.evaluate("""([style, ambient, motion]) => {
+                      cfg.motion = false;
+                      setChrome(ambient);
+                      cfg.progressStyle = style;
+                      syncProgressStyle();
+                      cfg.motion = motion;
+                    }""", [style, ambient, motion])
+                    rect = p.locator("#wave").bounding_box()
+                    end = round(rect["x"] + rect["width"] * .65)
+                    p.clock.run_for(512)
+                    baseline = self.trail_light(end, 1)
+                    for x in range(end - 96, end + 1, 24):
+                        p.mouse.move(x, rect["y"] + rect["height"] / 2)
+                        p.clock.run_for(16)
+                    # Leave vertically so the ordinary hover fill is absent
+                    # from all three samples and cannot masquerade as a trail.
+                    p.mouse.move(end, rect["y"] - 20)
+                    p.clock.run_for(16)
+                    fresh = self.trail_light(end, 1)
+                    p.clock.run_for(80)
+                    fading = self.trail_light(end, 1)
+                    p.clock.run_for(464)
+                    settled = self.trail_light(end, 1)
+                    self.assertEqual(settled, baseline)
+                    if ambient and motion:
+                        self.assertGreater(fresh, fading)
+                        self.assertGreater(fading, settled)
+                    else:
+                        self.assertEqual(fresh, settled)
+                    self.assertEqual([21, 0], p.evaluate("[currentTime(), seeks.length]"))
+
+    def test_immersive_drag_light_fades_while_paused(self):
         for style in ("wave", "line"):
             with self.subTest(style=style):
                 p = self.open(manual_clock=True)
@@ -153,9 +189,9 @@ class ScrubbingTests(unittest.TestCase):
                 p.mouse.down()
                 p.mouse.up()
                 p.clock.run_for(16)
-                click = light(x, 1)
+                click = self.trail_light(x, 1)
                 p.clock.run_for(640)
-                self.assertEqual(click, light(x, 1))
+                self.assertEqual(click, self.trail_light(x, 1))
                 for direction, motion in [(1, True), (-1, True), (1, False)]:
                     p.evaluate("enabled => cfg.motion = enabled", motion)
                     p.mouse.down()
@@ -163,25 +199,62 @@ class ScrubbingTests(unittest.TestCase):
                         x += 28 * direction
                         p.mouse.move(x, self.y)
                         p.clock.run_for(16)
-                    moving = light(x, direction)
+                    moving = self.trail_light(x, direction)
                     if direction < 0:
                         p.mouse.up()  # Glow survives release while the seek reply is pending.
                     p.clock.run_for(64)
-                    lingering = light(x, direction)
+                    lingering = self.trail_light(x, direction)
                     p.clock.run_for(256)
-                    halfway = light(x, direction)
+                    halfway = self.trail_light(x, direction)
                     p.clock.run_for(320)
-                    settled = light(x, direction)
+                    settled = self.trail_light(x, direction)
                     if motion:
                         self.assertGreater(moving, lingering)
                         self.assertGreater(lingering, halfway)
                         self.assertGreater(halfway, settled)
                         p.clock.run_for(480)
-                        self.assertEqual(settled, light(x, direction))
+                        self.assertEqual(settled, self.trail_light(x, direction))
                     else:
                         self.assertEqual(moving, settled)
                     if direction > 0:
                         p.mouse.up()
+
+    def test_natural_queue_end_dissolves_the_halo_and_replay_restores_it(self):
+        for style in ("wave", "line"):
+            with self.subTest(style=style):
+                p = self.open(manual_clock=True)
+                p.evaluate("""style => {
+                  setChrome(true);
+                  cfg.progressStyle = style;
+                  syncProgressStyle();
+                  cfg.motion = true;
+                  window.halo = () => {
+                    // Only bloom can extend past the right edge of the track.
+                    const x = Math.ceil((wc.width + wave.clientWidth * devicePixelRatio) / 2);
+                    const pixels = wc.getContext('2d').getImageData(x, 0, wc.width - x, wc.height).data;
+                    let total = 0;
+                    for (let i = 3; i < pixels.length; i += 4) total += pixels[i];
+                    return total;
+                  };
+                  applyStatus({...state, position:state.duration, playing:true});
+                }""", style)
+                p.clock.run_for(1300)
+                full = p.evaluate("halo()")
+                self.assertGreater(full, 0)
+                p.evaluate("applyStatus({...state, playing:false, ended:true, queueFinished:true})")
+                p.clock.run_for(560)
+                half = p.evaluate("halo()")
+                self.assertTrue(0 < half < full, (half, full))
+                p.evaluate("applyStatus({...state})")  # Polling must not restart the fade.
+                p.clock.run_for(700)
+                self.assertEqual(p.evaluate("halo()"), 0)
+                self.assertEqual(p.locator('#wave').get_attribute('aria-valuenow'), '100')
+                p.evaluate("applyStatus({...state, queueFinished:false, ended:false, playing:true})")
+                p.clock.run_for(32)
+                self.assertLess(p.evaluate("halo()"), half)
+                p.clock.run_for(780)
+                # Repeated canvas reads can switch Edge from GPU to software blur.
+                self.assertGreater(p.evaluate("halo()"), half)
 
     def test_delayed_reply_hover_and_consecutive_drags(self):
         p = self.open()

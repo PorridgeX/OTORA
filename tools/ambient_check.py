@@ -17,10 +17,11 @@ METERS = """fallback => {
     };
   }
   const api = window.pywebview.api, invoke = api.invoke;
-  let meter = {};
+  let meter = {}, gpuBusy = false;
+  window.driveGpu = active => { gpuBusy = active; };
   api.invoke = async (op, args) => {
     const result = await invoke(op, args);
-    if (op === 'status') Object.assign(result.data, meter);
+    if (op === 'status') Object.assign(result.data, meter, {foreground:true, gpuBusy});
     return result;
   };
   window.drive = band => {
@@ -354,7 +355,7 @@ def verify_brightness(page, level, ink):
 def verify_progress_glow(page):
     # Both waveform bloom and the line marker need room to fade beyond
     # the hit target. Moving back to the middle must clear both margins.
-    page.wait_for_function("!chromeMotion && glassAmount()===1")
+    page.wait_for_function("!chromeMotion && glassAmount()===1 && playLight===1")
     assert page.evaluate("""() => {
       const phase = linePhase;
       const alpha = x => wc.getContext('2d').getImageData(x, Math.floor(wc.height/2), 1, 1).data[3];
@@ -376,6 +377,61 @@ def verify_progress_glow(page):
     }""")
 
 
+def verify_gpu_budget(page):
+    wait, evaluate = page.wait_for_function, page.evaluate
+    normal = evaluate("lightCanvas.width * lightCanvas.height")
+    evaluate("driveGpu(true)")
+    wait("state.foreground && visual.lastReduced && renderInterval === 1000/60")
+    assert evaluate("lightCanvas.width * lightCanvas.height") < normal * .6
+    evaluate("preferences()")
+    cap = page.locator("#pref-general [name=adaptiveFps]")
+    switch = page.locator("#pref-general [name=adaptiveGpu]")
+    assert switch.is_checked() and cap.input_value() == '60'
+    for fps in (60, 45, 30):
+        cap.select_option(str(fps))
+        assert evaluate("cfg.adaptiveFps") == fps
+        counts = evaluate("""() => [60, 120, 144, 165, 240].map(hz => {
+          // Feed exact vsync timestamps, independent of host or test load.
+          syncRenderBudget();
+          let count = 0;
+          for (let i = 0; i < 2 * hz; i++) {
+            const stamp = 1000 + i * 1000 / hz;
+            const due = renderDue(stamp);
+            if (due !== renderDue(stamp)) throw Error('Split vsync');
+            count += Number(due);
+          }
+          syncRenderBudget();
+          return count;
+        })""")
+        assert counts == [fps * 2] * 5, (fps, counts)
+    # Inspect actual lyric and light updates on the live player clock.
+    counts = evaluate("""async () => {
+      const original = syncLines, light = visual.light, draw = light.render;
+      let updates = 0, paints = 0;
+      syncLines = (...args) => { updates++; return original(...args); };
+      light.render = (...args) => { paints++; return draw.apply(light, args); };
+      try {
+        const start = currentTime();
+        await new Promise(resolve => setTimeout(resolve, 650));
+        return {updates, paints, elapsed:currentTime() - start};
+      } finally {
+        syncLines = original;
+        light.render = draw;
+      }
+    }""")
+    assert 0 < counts["paints"] <= counts["updates"] and counts["elapsed"] > .4, counts
+    switch.evaluate("el => el.click()")
+    wait("state.gpuBusy && !visual.lastReduced && !renderInterval")
+    assert cap.is_disabled() and evaluate("lightCanvas.width * lightCanvas.height") == normal
+    switch.evaluate("el => el.click()")
+    wait("visual.lastReduced && renderInterval === 1000/30")
+    evaluate("driveGpu(false)")
+    wait("!state.gpuBusy && !visual.lastReduced && !renderInterval")
+    assert evaluate("lightCanvas.width * lightCanvas.height") == normal
+    cap.select_option("60")
+    evaluate("hide('#mask')")
+
+
 def verify(page, fallback):
     wait, evaluate = page.wait_for_function, page.evaluate
     page.set_default_timeout(8000)
@@ -395,7 +451,6 @@ def verify(page, fallback):
     }"""
     assert evaluate(flat_deck)
     verify_entry(page)
-    verify_progress_glow(page)
     field = page.locator("#field")
     toggle = page.locator('#listenTools [data-act="spectrum"]')
     assert field.is_hidden()
@@ -414,13 +469,27 @@ def verify(page, fallback):
     assert max(max(live[i:i+3]) - min(live[i:i+3]) for i in range(0, len(live), 3)) < 26
     delta = sum(abs(a - b) for a, b in zip(idle, live)) / len(live)
     assert delta > 1, f"Canvas did not respond to bass ({delta:.2f})"
+    verify_progress_glow(page)
+    verify_gpu_budget(page)
     evaluate("drive('air')")
     wait("visual.light.energy[2] > .65 && visual.light.energy[0] < .3")
-    paused = evaluate("drive(null)")
+    coasting = evaluate("drive(null)")
     wait("visual.light.energy[2] < .55 && visual.light.energy[2] > .05")
     assert not evaluate("visual.settled")
     wait("visual.settled && visual.light.energy.every(v => v < .01)")
+    paused = evaluate("visual.light.phase")
+    assert paused > coasting
+    wait("visual.light.rest === 1 && +getComputedStyle(document.querySelector('.lightLayer .ambientShade')).opacity > .99")
+    page.wait_for_timeout(140)
     assert evaluate("visual.light.phase") == paused
+    evaluate("preferences('visual')")
+    dim = page.locator("#pref-visual [name=ambientDimming]")
+    assert dim.is_checked()
+    for level in (0, 1):
+        dim.evaluate("el => el.click()")
+        wait(f"+getComputedStyle(document.querySelector('.lightLayer .ambientShade')).opacity === {level}")
+        assert evaluate("visual.light.phase") == paused
+    evaluate("hide('#mask')")
     verify_restore(page)
 
     toggle.click()
@@ -486,7 +555,7 @@ def verify(page, fallback):
     assert not evaluate("!!visual.fault")
     print("Canvas 2D" if fallback else "WebGL 2",
           f"passed: audio response (mean RGB change {delta:.2f}), {pulse}, {balance}, {richness}, "
-          "pause, styles, cover colours, brightness and ink")
+          "GPU budget, 30/45/60 fps, pause, styles, cover colours, brightness and ink")
 
 
 if __name__ == "__main__":

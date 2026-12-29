@@ -34,6 +34,7 @@ function canEditLyrics() {
 // Keep a stable settings page during reads, version comparisons and audio
 // analysis. Only operations that need the missing timeline are unavailable.
 function syncCueSettings() {
+  syncRetranslateTools();
   const panel = $('#mask:not([hidden]) :is(.cueSettings,.cueSources)');
   if (!track || !panel || $('#cuePicker') || $('#readingRows')) return;
   const loaded = !!lyrics.lines?.length;
@@ -151,10 +152,209 @@ const translationPacks = [
   lyricPack('japanese', '80 MiB', '把日语歌词翻译为中文。', true),
   lyricPack('english', '79 MiB', '把英语歌词翻译为中文。', true),
 ];
+function translationSettings() {
+  const packs = translationPacks.map(pack => pack.row()).join('');
+  const online = typeof cfg.deepseekTranslation === 'boolean';
+  if (!online && !packs) return '';
+  const title = online ? '歌词翻译' : '离线翻译';
+  return `<section id="cueTranslations" aria-label="${title}">
+    <h3>${title}</h3>
+    ${online ? `
+      <p class="cuePackNote">优先显示歌曲自带的译文。DeepSeek 关闭或翻译失败时，改用已启用的离线包。</p>
+      <div id="cueDeepseek">
+        <div class="deepseekHead">
+          <strong>DeepSeek</strong><small id="deepseekStatus" role="status"></small>
+          <label class="switch"><input type="checkbox" id="deepseekEnabled" aria-label="启用 DeepSeek 翻译"><i></i></label>
+        </div>
+        <p class="cuePackNote" id="deepseekNotice">使用 DeepSeek V4.1 Flash，按 API 用量计费。发送歌名、歌手、专辑和待译歌词。音频留在本机，译文自动缓存。</p>
+        <p class="cuePackNote" id="deepseekHint">保存密钥后会开启译文显示，并自动补译当前歌曲中缺少译文的部分。</p>
+        <div id="deepseekAdvice">
+          <p class="cuePackNote" id="deepseekRetryNote">重译时还会向 DeepSeek 发送你的建议和已有的 AI 译文。失败时保留原译文。</p>
+          <label class="field">重译范围<select id="deepseekLine" form=""></select></label>
+          <label for="deepseekFeedback">翻译建议（选填）<span id="deepseekCount">0 / 500</span></label>
+          <textarea id="deepseekFeedback" maxlength="500" rows="2" form="" autocomplete="off"
+            aria-describedby="deepseekNotice deepseekRetryNote" placeholder="例如「这里的 home 指故乡」"></textarea>
+        </div>
+        <div class="deepseekActions">
+          <div class="field"><input type="password" id="deepseekKey" form="" autocomplete="off"
+            placeholder="DeepSeek API Key" aria-label="DeepSeek API Key" aria-describedby="deepseekNotice deepseekHint deepseekStatus"></div>
+          <button type="button" class="action solid cut" data-deepseek="save">验证并启用</button>
+          <button type="button" class="action solid cut" data-deepseek="retranslate">重新翻译</button>
+          <button type="button" class="action solid cut" data-deepseek="send">发送并重译</button>
+          <button type="button" class="action line" data-deepseek="replace">更换密钥</button>
+          <button type="button" class="action" data-deepseek="remove">移除密钥</button>
+          <button type="button" class="action line" data-deepseek="clear">确认移除</button>
+          <button type="button" class="action" data-deepseek="cancel">取消</button>
+        </div>
+      </div>
+      ${packs ? '<h3>离线翻译</h3>' : ''}` :
+      '<p class="cuePackNote">在歌词设置中开启译文显示后，优先保留已有译文，只在本机补译缺少译文的歌词。</p>'}
+    ${packs}
+  </section>`;
+}
+
+function syncRetranslateTools() {
+  const link = $('#pref-lyrics [data-act=retranslateLyrics]');
+  if (link) link.hidden = !canRetranslateLyrics();
+  $('#cueDeepseek')?.syncSong();
+}
+actions.retranslateLyrics = opener => {
+  actions.alignLyrics(opener);
+  const button = $('[data-deepseek=retranslate]');
+  if (button && !button.hidden) button.click();
+  $('#cueDeepseek')?.scrollIntoView({block:'start'});
+};
+
+// Keep the lock across dialog changes. Only the action name survives a close.
+let deepseekPending = '';
+function bindDeepseek() {
+  const root = $('#cueDeepseek');
+  if (!root) return;
+  const key = $('#deepseekKey'), enabled = $('#deepseekEnabled'), status = $('#deepseekStatus');
+  const line = $('#deepseekLine'), feedback = $('#deepseekFeedback'), count = $('#deepseekCount');
+  const button = name => $(`[data-deepseek="${name}"]`, root);
+  let mode = '', target;
+  function resetAdvice() {
+    feedback.value = '';
+    count.textContent = '0 / 500';
+    line.replaceChildren(new Option('全部待译歌词', ''));
+    line.title = '';
+  }
+  // A rematch can replace the score without closing the dialog. Check again
+  // on submit so advice can only be sent for the version it was written for.
+  root.syncSong = () => {
+    const available = canRetranslateLyrics();
+    if (mode === 'retranslate' && (!available || target.id !== track?.id ||
+        target.key !== lyrics?.timingKey || target.context !== translationContext())) {
+      mode = '';
+      resetAdvice();
+      root.refresh('歌曲或歌词已变更，请重新填写建议');
+      return false;
+    }
+    button('retranslate').hidden = !!mode || !available;
+    return true;
+  };
+  function activeControl() {
+    if (mode === 'retranslate') return feedback;
+    if (mode === 'remove') return button('cancel');
+    return !deepseekKeySet || mode === 'replace' ? key : enabled;
+  }
+  function translationStatus() {
+    if (!deepseekKeySet) return '未设置密钥';
+    if (!cfg.deepseekTranslation) return '已停用，密钥已保留';
+    if (cfg.translations && localRequest?.id === track?.id && localRequest?.key === lyrics.timingKey &&
+        localRequest?.message) return localRequest.message;
+    return '已启用';
+  }
+  root.syncProgress = () => {
+    if (!mode && !deepseekPending && !status.classList.contains('invalid'))
+      status.textContent = translationStatus();
+  };
+  root.refresh = (error = '', success = '') => {
+    const busy = !!deepseekPending, editing = !deepseekKeySet || mode === 'replace';
+    root.setAttribute('aria-busy', String(busy));
+    enabled.parentElement.hidden = !deepseekKeySet;
+    enabled.checked = cfg.deepseekTranslation;
+    enabled.disabled = busy || !!mode;
+    key.parentElement.hidden = $('#deepseekHint').hidden = !editing;
+    key.readOnly = feedback.readOnly = line.disabled = busy;
+    $('#deepseekAdvice').hidden = button('send').hidden = mode !== 'retranslate';
+    button('save').hidden = !editing;
+    button('replace').hidden = button('remove').hidden = !deepseekKeySet || !!mode;
+    button('retranslate').hidden = !!mode || !canRetranslateLyrics();
+    button('clear').hidden = mode !== 'remove';
+    button('cancel').hidden = !mode;
+    for (const el of $$('button', root)) el.disabled = busy;
+    const waiting = {save:'正在验证密钥…', send:'正在重新翻译…'};
+    const prompt = {remove:'移除密钥并停用 DeepSeek？', replace:'验证通过后替换原密钥',
+      retranslate:`重译《${track?.title || '当前歌曲'}》`};
+    status.classList.toggle('invalid', !!error);
+    status.classList.toggle('deepseekSong', mode === 'retranslate' && !error && !busy);
+    status.textContent = error || success || (busy ? waiting[deepseekPending] || '正在更新…' : prompt[mode] || translationStatus());
+  };
+  async function submit(action) {
+    if (deepseekPending || !root.isConnected || $('#mask').hidden) return;
+    if (action === 'send' && (mode !== 'retranslate' || !root.syncSong())) return;
+    if (action === 'save' && !key.value.trim()) {
+      root.refresh('请输入 DeepSeek API Key');
+      key.focus({preventScroll:true});
+      return;
+    }
+    const focus = document.activeElement;
+    deepseekPending = action;
+    root.refresh();
+    let error = '';
+    try {
+      const task = action === 'send' ? retranslateLyrics(feedback.value.trim(), line.value === '' ? undefined : +line.value) :
+        updateDeepseek(action, action === 'save' ? key.value.trim() : undefined);
+      key.value = '';
+      await task;
+      resetAdvice();
+      mode = '';
+    } catch (err) {
+      error = err?.message || (action === 'send' ? '重译失败，已保留原译文' : '无法更新 DeepSeek 翻译设置');
+    } finally {
+      deepseekPending = '';
+      const current = $('#mask:not([hidden]) #cueDeepseek');
+      if (action === 'send' && current !== root) current?.refresh();
+      else current?.refresh(error, action === 'send' ? '已重新翻译' : '');
+      if (current !== root) {
+        const display = $('#pref-lyrics [name=translations]');
+        if (display) display.checked = cfg.translations;
+        syncRetranslateTools();
+      }
+      if (current === root && (document.activeElement === focus || document.activeElement === document.body)) {
+        activeControl().focus({preventScroll:true});
+      }
+    }
+  }
+  root.onclick = event => {
+    const action = event.target.dataset.deepseek;
+    if (!action || deepseekPending) return;
+    if (['save','clear','send'].includes(action)) return submit(action);
+    const previous = mode;
+    key.value = '';
+    resetAdvice();
+    mode = action === 'cancel' ? '' : action;
+    if (mode === 'retranslate') {
+      target = {id:track?.id, key:lyrics?.timingKey, context:translationContext()};
+      for (const {index, text} of retranslationLines())
+        line.add(new Option(`${index + 1} · ${text}`, String(index)));
+    }
+    root.refresh();
+    (mode ? activeControl() : button(previous)).focus({preventScroll:true});
+    if (mode === 'retranslate') root.scrollIntoView({block:'nearest'});
+  };
+  root.onchange = event => {
+    event.stopPropagation();
+    if (event.target === line) line.title = line.selectedOptions[0]?.textContent || '';
+    if (event.target === enabled) submit(enabled.checked ? 'enable' : 'disable');
+  };
+  line.oninput = feedback.oninput = key.oninput = () => {
+    count.textContent = feedback.value.length + ' / 500';
+    if (status.classList.contains('invalid')) root.refresh();
+  };
+  key.onkeydown = event => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) submit('save');
+  };
+  // The mask can be hidden in place, or its dialog replaced by the back button.
+  const closed = new MutationObserver(() => {
+    if (root.isConnected && !$('#mask').hidden) return;
+    key.value = '';
+    resetAdvice();
+    closed.disconnect();
+  });
+  closed.observe($('#mask'), {attributes:true, attributeFilter:['hidden']});
+  closed.observe($('#modal'), {childList:true});
+  root.refresh();
+}
 actions.alignLyrics = opener => {
   dismissTimingPrompt();
   const prefs = opener?.closest?.('#pref-lyrics');
-  if (prefs) opener = {scrollTop:prefs.scrollTop, fromLyrics:!!prefs.closest('.fromLyrics')};
+  if (prefs) opener = {scrollTop:prefs.scrollTop, fromLyrics:!!prefs.closest('.fromLyrics'), action:opener.dataset.act};
   const song = track ? `
     ${cueSongHeading()}
     <section aria-label="当前歌曲">
@@ -175,7 +375,6 @@ actions.alignLyrics = opener => {
       ${cueLink('cueSources', 'file-music', '歌词来源')}
     </section>` : '';
   const packs = recognitionPacks.map(pack => pack.row()).join('');
-  const translations = translationPacks.map(pack => pack.row()).join('');
   cuePage('歌词调整', `
     ${song}
     <section aria-label="全部歌曲">
@@ -184,6 +383,8 @@ actions.alignLyrics = opener => {
       ${cueSwitch('autoAlignLyrics', '自动逐行对齐', '让没有时间轴的歌词随歌滚动。开启歌声识别后也会检查已有时间轴。')}
       ${cueSwitch('audioWordTiming', '自动逐字对齐', '保留自带的逐字时间，补齐缺失部分。提前缓存接下来 3 首。')}
       ${cueSwitch('hideLyricCredits', '自动隐藏非演唱信息', '跟唱时略过署名、制作名单等内容')}
+      ${typeof cfg.deepseekCredits === 'boolean' ? cueSwitch('deepseekCredits', 'DeepSeek 辅助识别署名',
+        '中文歌也适用，无需显示译文。需在下方启用 DeepSeek。仅发送可疑行和歌曲信息，按用量计费，结果缓存在本机。') : ''}
     </section>
     ${packs ? `<section aria-label="离线歌声识别">
       <h3>离线歌声识别</h3>
@@ -191,21 +392,20 @@ actions.alignLyrics = opener => {
       <p class="cuePackNote">下载后默认启用，可单独关闭。播放器根据歌词原文选择语言，在本机对齐，不上传音频或歌词。</p>
       ${packs}
     </section>` : ''}
-    ${translations ? `<section id="cueTranslations" aria-label="离线翻译">
-      <h3>离线翻译</h3>
-      <p class="cuePackNote">在歌词设置中开启译文显示后，优先保留已有译文，只在本机补译缺少译文的歌词。</p>
-      ${translations}
-    </section>` : ''}`, 'cueSettings');
+    ${translationSettings()}`, 'cueSettings');
   const form = $('#form');
   form.opener = opener;
   form.onchange = event => changeLyricPreference(event.target);
+  bindDeepseek();
+  syncCreditSwitch();
   for (const pack of [...recognitionPacks, ...translationPacks]) pack.read();
   syncCueSettings();
   if (opener?.fromLyrics !== undefined) {
     cuePageBack('歌词设置', () => {
       preferences('lyrics', opener.fromLyrics);
       $('#pref-lyrics').scrollTop = opener.scrollTop;
-      $('#lyricTrack button').focus({preventScroll:true});
+      const previous = $$('#lyricTrack button').find(el => !el.hidden && el.dataset.act === opener.action);
+      (previous || $('#lyricTrack button')).focus({preventScroll:true});
     });
   }
   ($('#cueBack') || $('#modal [data-act="cancel"]')).focus({preventScroll:true});
@@ -366,7 +566,7 @@ actions.editCues = origin => {
   const {id, title} = track;
   const opener = origin?.closest('#listenTools') ? origin : $('#form')?.opener;
   const {timingKey: key, synced, sourceSynced, timedLocally: saved, offset = 0} = lyrics;
-  const lines = lyrics.allLines || lyrics.lines, credits = new Set(lyrics.creditLines);
+  const lines = lyrics.allLines || lyrics.lines, credits = creditSet(lyrics);
   const duration = trackDuration();
   const time = t => {
     if (t == null) return '';
@@ -428,6 +628,20 @@ actions.editCues = origin => {
   const current = () => track?.id === id && lyrics.timingKey === key;
   const active = () => form.isConnected && !mask.hidden && current();
   const rows = [...list.children], seek = $('.cueSeek input', form);
+  // A review may finish during manual alignment. Update only the badges,
+  // leaving typed times, focus, playback and undo history untouched.
+  list.syncCredits = () => {
+    if (!active()) return;
+    const reviewed = creditSet(lyrics);
+    rows.forEach((row, i) => {
+      const isCredit = reviewed.has(i);
+      if (isCredit === row.classList.contains('credit')) return;
+      row.classList.toggle('credit', isCredit);
+      if (isCredit) $('.cueText > span', row).insertAdjacentHTML('afterend',
+        '<small class="creditTag">非演唱信息</small>');
+      else $('.creditTag', row)?.remove();
+    });
+  };
   const get = name => $('[data-edit="' + name + '"]', form);
   const undo = [], redo = [];
   const originalTimes = lines.map(line => synced ? +(line.start - offset).toFixed(3) : null);

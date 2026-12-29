@@ -114,6 +114,7 @@
 
 
   const saturate = (x) => Math.min(1, Math.max(0, Number(x) || 0));
+  const silenceHold = .55;
   const graphite = [
     .20, .21, .21,
     .11, .12, .13,
@@ -223,6 +224,8 @@
       this.bass = 0;
       this.loudness = 0;
       this.phase = 0;
+      this.rest = 0;
+      this.silence = 0;
       this.last = null;
       if (!gl) {
         this.ctx = canvas.getContext('2d');
@@ -294,17 +297,14 @@
       this.energy[band] += (held - this.energy[band]) * rise;
     }
 
-    advance(dt, spectrum, peak, strength) {
-      const levels = this.energy;
-      if (!spectrum) {
-        // A pause stops the drift immediately. Fade from the displayed level
-        // even if a recent transient hasn't reached its peak yet.
-        const fade = Math.exp(-dt / .28);
-        for (let i = 0; i < levels.length; ++i) levels[i] *= fade;
-        this.envelope.fill(0);
-        this.bass = this.loudness = 0;
-        return;
-      }
+    // Match the meter's linear peak and 78 dB FFT scales. Require both to
+    // fall below about -70 dBFS; leave a small noise margin before waking.
+    static isSilent(spectrum, peak, resting = false) {
+      return !spectrum || (saturate(peak) <= (resting ? .00063 : .00032) &&
+        !spectrum.some(value => value > (resting ? .18 : .10)));
+    }
+
+    respond(dt, spectrum, peak, strength) {
       const rise = 1 - Math.exp(-dt / .07), decay = Math.exp(-dt / .48);
       let bass = 0;
       for (let band = 0; band < 3; band++) {
@@ -331,22 +331,46 @@
         2.4 * Math.max(0, volume - this.loudness);
       const pulse = Math.min(1.4, strength * saturate(attack));
       this.follow(3, pulse, rise, decay);
-      // Integrate speed, never the absolute playback clock. A pause or seek
-      // should not teleport the colour fields or restart their movement.
-      this.phase += dt * (.14 * strength + .23 * levels[0] + .13 * levels[1] + .48 * levels[3]);
     }
 
-    render(time, spectrum, peak, pixels, opening = false, strength = 1, richness = 1) {
+    advance(dt, spectrum, peak, strength) {
+      // Pause immediately starts coasting. Brief rests between notes do not.
+      if (!spectrum) this.silence = silenceHold;
+      else if (AmbientLight.isSilent(spectrum, peak, this.silence >= silenceHold)) {
+        this.silence = Math.min(silenceHold, this.silence + dt);
+      } else this.silence = 0;
+      const resting = this.silence >= silenceHold;
+      this.rest = saturate(this.rest + (resting ? dt / 1.6 : -dt / 1.05));
+      const speed = 1 - this.rest * this.rest * (3 - 2 * this.rest);
+      const levels = this.energy;
+      if (!strength || resting) {
+        // Decay from the displayed frame, even on a transient. Clear the
+        // residual energy exactly once the moving field comes to a stop.
+        const fade = strength && speed ? Math.exp(-dt / .28) : 0;
+        for (let i = 0; i < levels.length; ++i) levels[i] *= fade;
+        this.envelope.fill(0);
+        this.bass = this.loudness = 0;
+      } else this.respond(dt, spectrum, peak, strength * speed);
+      // Integrate speed, never the absolute playback clock. Both pausing
+      // and resuming can reverse mid-ramp without shifting the pattern.
+      this.phase += dt * speed * (.14 * strength + .23 * levels[0] + .13 * levels[1] + .48 * levels[3]);
+    }
+
+    render(time, spectrum, peak, pixels, opening = false, strength = 1, richness = 1, reduced = false) {
       if (!this.canvas || this.lost) return true;
       const { gl, canvas, uniform: u } = this;
       const w = canvas.clientWidth, h = canvas.clientHeight;
       if (!w || !h) return true;
-      const budget = gl ? 420000 : 80000;
+      const budget = gl ? (reduced ? 135000 : 420000) : (reduced ? 40000 : 80000);
       const scale = Math.min(window.devicePixelRatio || 1, 1.35, Math.sqrt(budget / (w * h)));
       const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
       if (width !== canvas.width) canvas.width = width;
       if (height !== canvas.height) canvas.height = height;
-      const dt = time === 0 ? 0 : this.last ? Math.min(.1, Math.max(0, time - this.last)) : 1 / 60;
+      // A new paused canvas opens already at rest. Never reset a restored
+      // phase or count elapsed time from a long sleep as a single wake step.
+      if (opening && !spectrum && this.last == null && !this.phase && !this.rest) this.rest = 1;
+      const elapsed = this.last ? Math.max(0, time - this.last) : 1 / 60;
+      const dt = !time ? 0 : this.rest === 1 && elapsed > .25 ? 1 / 60 : Math.min(.15, elapsed);
       this.last = time;
       this.prepare(pixels);
       let settled = true;
@@ -358,11 +382,17 @@
         this.colors[i] += delta * blend;
         if (Math.abs(delta) > .003) settled = false;
       }
-      if (time === 0 || !strength || (opening && !spectrum)) {
+      if (time === 0) {
         this.energy.fill(0);
         this.envelope.fill(0);
         this.bass = this.loudness = 0;
-      } else this.advance(dt, spectrum, peak, strength);
+        this.rest = this.silence = 0;
+      } else {
+        // The low-load preview draws at ~8 Hz. Integrate the same short
+        // envelope steps as the live score but paint only the final frame.
+        const steps = Math.max(1, Math.round(dt * 30));
+        for (let i = 0; i < steps; i++) this.advance(dt / steps, spectrum, peak, strength);
+      }
       const colors = enrich(this.colors, richness, this.adjusted);
       if (!gl) this.paintFallback(width, height, colors);
       else {
@@ -375,7 +405,8 @@
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         this.warmed = true;
       }
-      return settled && !this.energy.some(value => value > .003);
+      return settled && (time === 0 || (this.rest === 1 && this.silence === silenceHold) ||
+        (!strength && !this.rest && !this.silence));
     }
 
     // Keep the same palette and musical timing on devices without WebGL 2.

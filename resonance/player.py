@@ -30,6 +30,8 @@ DEFAULTS = dict(
     coverAccent=False,
     artistPhotos=True,
     motion=True,
+    adaptiveGpu=True,
+    adaptiveFps=60,
     progressStyle="wave",
     density="normal",
     lyricSize=29,
@@ -41,6 +43,7 @@ DEFAULTS = dict(
     autoHideLyrics=True,
     lyricCountIn=True,
     autoBrightness=True,
+    ambientDimming=True,
     lyricBrightness=44,
     ambientPulse=125,
     ambientRichness=100,
@@ -56,7 +59,9 @@ DEFAULTS = dict(
     englishTiming=True,
     japaneseTranslation=True,
     englishTranslation=True,
+    deepseekTranslation=False,
     hideLyricCredits=True,
+    deepseekCredits=False,
     translations=True,
     tray=False,
     spectrum=True,
@@ -89,6 +94,10 @@ def _valid_lyric_value(key, value):
     if value is None:
         return DEFAULTS[key] is None
     return type(value) is int and value in _LYRIC_RANGES[key][0]
+
+
+def _valid_adaptive_fps(value):
+    return type(value) is int and value in (30, 45, 60)
 
 
 def _layouts(value):
@@ -139,9 +148,12 @@ class Player:
             self.settings["coverAccent"] = False
         for key in ("audioWordTiming", "mandarinTiming", "japaneseTiming", "englishTiming", "autoHideLyrics",
                     "onlineLyrics", "autoAlignLyrics", "autoBrightness", "artistPhotos", "hideLyricCredits",
-                    "lyricCountIn", "japaneseTranslation", "englishTranslation"):
+                    "lyricCountIn", "japaneseTranslation", "englishTranslation", "deepseekTranslation", "deepseekCredits",
+                    "translations", "ambientDimming", "adaptiveGpu"):
             if not isinstance(self.settings[key], bool):
                 self.settings[key] = DEFAULTS[key]
+        if not _valid_adaptive_fps(self.settings["adaptiveFps"]):
+            self.settings["adaptiveFps"] = DEFAULTS["adaptiveFps"]
         for key in _LYRIC_RANGES:
             if not _valid_lyric_value(key, self.settings[key]):
                 self.settings[key] = DEFAULTS[key]
@@ -336,6 +348,8 @@ class Player:
 
     def _seek(self, seconds):
         self._anchor = max(0, min(seconds, self.cur["duration"]))
+        self._queue_finished = False
+        self._seek_to_end = self._anchor >= self.cur["duration"] > 0
         self.engine.seek(self._anchor)
 
     def _step(self, delta=1, automatic=False):
@@ -431,6 +445,7 @@ class Player:
         self.cur = self.lib.get(self.queue[i]) if 0 <= i < len(self.queue) else None
         self.index = i if self.cur else -1
         self._anchor = max(0, min(at, self.cur["duration"])) if self.cur else 0.0
+        self._queue_finished = self._seek_to_end = False
         self._wanted = bool(self.cur and not paused)
         if self.cur:
             if not automatic:
@@ -738,10 +753,12 @@ class Player:
             if "englishTiming" in values and not isinstance(values["englishTiming"], bool):
                 raise ValueError("英语歌声识别应为开关值")
             if any(k in values and not isinstance(values[k], bool)
-                   for k in ("japaneseTranslation", "englishTranslation")):
-                raise ValueError("离线翻译应为开关值")
+                   for k in ("japaneseTranslation", "englishTranslation", "deepseekTranslation", "translations")):
+                raise ValueError("歌词翻译应为开关值")
             if "hideLyricCredits" in values and not isinstance(values["hideLyricCredits"], bool):
                 raise ValueError("自动隐藏非演唱信息应为开关值")
+            if "deepseekCredits" in values and not isinstance(values["deepseekCredits"], bool):
+                raise ValueError("DeepSeek 辅助识别署名应为开关值")
             if "autoHideLyrics" in values and not isinstance(values["autoHideLyrics"], bool):
                 raise ValueError("自动隐藏控件应为开关值")
             if "lyricCountIn" in values and not isinstance(values["lyricCountIn"], bool):
@@ -752,6 +769,12 @@ class Player:
                 raise ValueError("自动对齐歌词应为开关值")
             if "autoBrightness" in values and not isinstance(values["autoBrightness"], bool):
                 raise ValueError("自动亮度应为开关值")
+            if "ambientDimming" in values and not isinstance(values["ambientDimming"], bool):
+                raise ValueError("暂停和静音时调暗背景应为开关值")
+            if "adaptiveGpu" in values and not isinstance(values["adaptiveGpu"], bool):
+                raise ValueError("自动降低渲染负载应为开关值")
+            if "adaptiveFps" in values and not _valid_adaptive_fps(values["adaptiveFps"]):
+                raise ValueError("高负载时的帧率应为 30、45 或 60 FPS")
             for key, (allowed, label) in _LYRIC_RANGES.items():
                 if key in values and not _valid_lyric_value(key, values[key]):
                     step = f"，步长为 {allowed.step}" if allowed.step > 1 else ""
@@ -879,6 +902,9 @@ class Player:
                         i -= 1
                     self._select(i, paused=True)
                 else:
+                    # EOF can also precede a splice or a loop. Only this branch
+                    # has actually exhausted the queue without a successor.
+                    self._queue_finished = not self._seek_to_end
                     self._wanted = False
                     self.engine.pause(True)
                     self._store_time()
@@ -907,6 +933,7 @@ class Player:
             state.update(
                 track=self.cur,
                 playRequested=self._play_requested(state),
+                queueFinished=self._queue_finished and state["ended"],
                 revision=self.revision,
                 queueVersion=self.queue_version,
                 index=self.index,

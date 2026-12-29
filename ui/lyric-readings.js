@@ -126,7 +126,7 @@ function translationMarkup(row) {
   const texts = row.translations?.length ? row.translations : row.localTranslation ? [row.localTranslation] : [];
   return texts.map((t, i) => {
     const lang = lyricLanguage(t);
-    return `<small class="lyricExtra" lang="${lang}" data-extra="translation${i}"><span class="lyricInk">${lyricTextMarkup(t, lang)}</span></small>`;
+    return `<small class="lyricExtra" lang="${lang}" data-extra="translation${i}">${lyricTextMarkup(t, lang)}</small>`;
   }).join('');
 }
 function readingMap() {
@@ -222,6 +222,32 @@ function setLyricText(row, line, words = null) {
   if (words) row.displayWords = slots;
 }
 
+// A filter on the whole translation pulses every completed character on a
+// long note. Only expand the active translation, keeping joined glyphs and
+// Latin words intact. Punctuation follows a glyph without taking its time.
+const translationGraphemes = new Intl.Segmenter('zh', {granularity:'grapheme'});
+function translationCells(label, total) {
+  const units = [];
+  for (const {segment} of translationGraphemes.segment(label.textContent)) {
+    const prev = units.at(-1);
+    const latin = /[\p{Script=Latin}\d]/u.test(segment);
+    if (prev && /^[\s\p{P}~～]+$/u.test(segment)) prev.tail += segment;
+    else if (latin && prev?.latin && !prev.tail) prev.text += segment;
+    else units.push({text:segment, latin, tail:''});
+  }
+  // Reserve the last source character for the last translated glyph even
+  // when the two lines have different lengths. A single cue spans the line.
+  const count = units.length;
+  const boundary = i => i === count ? total : total > 1 && count > 1
+    ? i * (total - 1) / (count - 1) : i * total / count;
+  label.innerHTML = units.map(({text, tail}) =>
+    `<span class="lyricInk">${lyricTextMarkup(text, label.lang)}</span>` +
+    (tail ? `<span class="wordTail">${esc(tail)}</span>` : '')).join('');
+  return $$('.lyricInk', label).map((span, i) => ({
+    span, start:boundary(i), end:boundary(i + 1), last:-1, translation:true,
+    tail:units[i].tail && span.nextElementSibling,
+  }));
+}
 // Drive annotations from the same fractional source-character position as
 // the main line. Pauses, holds, backwards seeks and offsets need no own clock.
 function annotationCells(row, total) {
@@ -233,10 +259,12 @@ function annotationCells(row, total) {
       `<span class="lyricInk" data-start="${unit.start}" data-end="${unit.end}">${esc(unit.text)}</span>`).join('');
     else roman.innerHTML = `<span class="lyricInk">${esc(roman.textContent)}</span>`;
   }
-  return $$('.lyricInk:not(.lyricGhost)', row).map(span => ({
+  const cells = $$('.kanaHint:not(.lyricGhost), .romanLine .lyricInk', row).map(span => ({
     span, start:Math.min(total - .1, Number(span.dataset.start) || 0),
     end:Math.min(total, Number(span.dataset.end) || total), last:-1,
   }));
+  for (const label of $$('small', row)) cells.push(...translationCells(label, total));
+  return cells;
 }
 function lightAnnotations(sung, heat) {
   for (const cell of activeAnnotations) {
@@ -248,8 +276,12 @@ function lightAnnotations(sung, heat) {
     if (moving) {
       cell.heat = heat;
       span.style.setProperty('--word', (p * 100).toFixed(2) + '%');
-      span.style.setProperty('--heat', heat.toFixed(3));
+      // A translated glyph boundary may land in the middle of a source
+      // syllable. Taper locally so a full-strength glow can't jump across it.
+      const localHeat = cell.translation ? Math.min(heat, Math.sin(Math.PI * p) ** .8) : heat;
+      span.style.setProperty('--heat', localHeat.toFixed(3));
     }
+    if (cell.tail) cell.tail.style.setProperty('--tail-fill', (100 * clamp((p - .9) * 10)).toFixed(2) + '%');
     span.classList.toggle('unlit', p === 0);
     span.classList.toggle('lit', moving);
   }
@@ -335,7 +367,7 @@ function refreshAnnotations(forceTranslations = false) {
   const readingChange = el.readingMode !== mode || el.readingData !== data;
   const toggled = el.translationMode !== cfg.translations;
   const translated = forceTranslations || toggled;
-  $('[data-act="translate"]').hidden = !lyrics.lines.some(hasLineTranslation) && !canTranslateLocally();
+  $('[data-act="translate"]').hidden = !lyrics.lines.some(hasLineTranslation) && !canTranslateLyrics();
   if (!readingChange && !translated) return;
   const animate = view === 'immersive' && !listening.inert && !scrub && canMove();
   const before = animate && annotationFrames(el);

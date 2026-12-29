@@ -538,13 +538,17 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 .at .word.lit {
   transform: translateY(calc(-.09em * var(--heat))) scale(calc(1 + .042 * var(--heat)));
 }
-/* Keep the progress fill independent from the optional halo. */
+/* Fade only the ambient halo. Keep the progress fill, glyph lift and
+   countdown cores independent of both playback and glow strength. */
 .glowingLyrics {
   --halo: var(--mark);
-  --halo-strength: 40%;
+  --halo-strength: var(--dark-halo, 40%);
 }
-.glowingLyrics.ambientLyrics { --halo: var(--ink); --halo-strength: 48%; }
-.glowingLyrics.darkInk { --halo-strength: 22%; }
+.glowingLyrics.darkInk { --dark-halo: 22%; }
+.glowingLyrics.ambientLyrics {
+  --halo: var(--ink);
+  --halo-strength: calc(var(--dark-halo, 48%) * var(--play-light, 1));
+}
 .glowingLyrics #verses:not(.calibrating) .at :is(.word, .lyricInk).lit {
   filter: drop-shadow(0 0 calc(.32em * var(--heat) * var(--lyric-glow))
     color-mix(in srgb, var(--halo) calc(var(--halo-strength) * var(--heat) * var(--lyric-glow)), transparent));
@@ -668,7 +672,7 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   :root:not(.still) #lyricActivity:is(.matched, .timingWarning)[hidden] {
     opacity: 0; translate: 0 -3px; pointer-events: none;
   }
-  :root:not(.still) #listening:not([inert]) #lyricActivity.busy i {
+  :root:not(.still, .gpuLimited) #listening:not([inert]) #lyricActivity.busy i {
     animation: lyricPulse 1.18s var(--phase, 0s) ease-in-out infinite;
   }
 }
@@ -999,6 +1003,17 @@ body[data-view='immersive'] #modal.lyricSettings {
   /* One layer for both text areas, with no overlap in the lower right. */
   background: radial-gradient(ellipse 33% 44% at 15% 27%, var(--wash), var(--reading-wash));
 }
+.ambientShade {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0;
+  background: rgba(3, 6, 15, .28);
+  transition: opacity .22s ease-out;
+}
+.darkInk .ambientShade { background: rgba(3, 6, 15, .12); }
+#ambientPreview > span { z-index: 4; }
 #listening.ambientLyrics.darkInk {
   --lyric-ink: #101321;
   --border: #1013214d;
@@ -1023,7 +1038,7 @@ body[data-view='immersive'] #modal.lyricSettings {
 .ambientLyrics #sleeve h1 {
   font-size: clamp(21px, min(2vw, 4vh), 40px);
   margin-top: clamp(16px, 3.5cqh, 36px);
-  text-shadow: 0 2px 12px #090b1233;
+  text-shadow: 0 2px 12px rgb(9 11 18 / calc(.2 * var(--play-light, 1)));
 }
 .ambientLyrics #sleeve p { color: var(--sub); }
 .ambientLyrics #listenTools :is(.collapse, .lyricModes, .lyricActions) {
@@ -1168,7 +1183,8 @@ body.chromeMotion {
     transparent calc(100% - var(--dock)), #151718 calc(100% - var(--dock)));
 }
 body.ambientView :is(#bar, #deck) {
-  --glow: #f3f3ff47;
+  --glow: color-mix(in srgb, #f3f3ff47 calc(100% * var(--play-light, 1)), transparent);
+  --glow-strong: color-mix(in srgb, #ffffff80 calc(100% * var(--play-light, 1)), transparent);
   background: transparent;
   box-shadow: none;
   transition: opacity .18s ease;
@@ -1195,7 +1211,7 @@ body.chromeMotion :is(#bar, #deck) {
   --glass-direction: to top;
   inset-block: -60% 0;
 }
-body:is(.chromeMotion,.ambientView) :is(#bar, #deck)::before {
+:root:not(.gpuLimited) body:is(.chromeMotion,.ambientView) :is(#bar, #deck)::before {
   /* The light beneath these bars is already diffuse. Bound the second
      filter in device pixels on high-density screens. */
   backdrop-filter: blur(var(--glass-blur, 15px)) saturate(115%);
@@ -1233,7 +1249,7 @@ body.ambientView #nav::after {
   bottom: 8px;
   height: 2px;
   border-radius: 2px;
-  box-shadow: 0 0 9px #ffffff80;
+  box-shadow: 0 0 9px var(--glow-strong);
 }
 body.ambientView #finder { border-radius: 10px; }
 body.ambientView #finder.open {
@@ -1268,6 +1284,8 @@ body.ambientView #transport .primary {
   background: #fafbff;
   color: #1f2030;
   box-shadow: 0 0 24px var(--glow), 0 4px 12px #080b1726;
+  /* The playback envelope already eases the shadow on each frame. */
+  transition-property: color, background, transform;
 }
 body.chromeMotion #transport .primary {
   transition: transform .22s var(--ease), color var(--chrome-time), background-color var(--chrome-time),
@@ -1285,13 +1303,27 @@ body.ambientView #seek #elapsed { color: white; }
 body.ambientView :is(#bar, #deck) .ib:not(.primary, [data-act='win.close']):is(.active, :hover) {
   background: #ffffff1a;
 }
-body.ambientView #volume { --glass-mix: 1; border-radius: 4px; }
+/* Animate hover separately so the thumb follows the playback light without
+   restarting a box-shadow transition on every frame. */
+@property --volume-hover {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
+body.ambientView #volume {
+  --glass-mix: 1;
+  border-radius: 4px;
+  transition: --volume-hover .28s ease;
+}
+body.ambientView #volume:is(:hover, :active, :focus-visible) { --volume-hover: 1; }
+body.ambientView #volumePop span { border-radius: 10px; }
 body.chromeMotion #volume::-webkit-slider-thumb {
   transition: width var(--chrome-time), height var(--chrome-time),
     border-radius var(--chrome-time), box-shadow var(--chrome-time);
 }
 body.ambientView #volume::-webkit-slider-thumb {
-  box-shadow: 0 0 8px var(--glow);
+  box-shadow: 0 0 calc(8px - 2px * var(--volume-hover)) var(--glow),
+    0 0 3px color-mix(in srgb, var(--glow-strong) calc(100% * var(--volume-hover)), transparent);
   width: 10px;
   height: 10px;
   border-radius: 50%;

@@ -29,6 +29,35 @@ class CreditTests(unittest.TestCase):
         ]
         self.assertEqual(credit_indices({}, lines), [i for i in range(len(lines)) if i not in {5, 10}])
 
+    def test_cover_with_original_artist_and_promotional_credits(self):
+        track = {"title": "青瓷【翻唱】", "artist": "新艺人"}
+        for heading in ("青瓷 - 林夏", "林夏——青瓷", "青瓷（原唱：林夏） - 另一位",
+                        "新艺人-青瓷 演唱：新艺人", "《青瓷》 – Old Artist"):
+            with self.subTest(heading=heading):
+                text = [heading, "词：小赵", "曲：林夏", "古筝：琴心", "录音工作室：青云",
+                        "封面：绘绘", "策划统筹：阿夏", "营销推广：云间文化", "出品监制：周浩",
+                        "【未经许可 禁止翻唱或使用】", "风从林中来", "青瓷", "青瓷"]
+                rows = [{"text": line, "start": i / 10} for i, line in enumerate(text)]
+                before = deepcopy(rows)
+                self.assertEqual(credit_indices(track, rows), list(range(10)))
+                self.assertEqual(rows, before)
+
+    def test_title_with_dash_needs_an_opening_credit_and_no_evidence_of_singing(self):
+        title = "青瓷 - 林夏"
+        for heading in ("青瓷 - 我在这里", "另一首 - 林夏", "青瓷 - 唱吗？", "合：青瓷"):
+            self.assertEqual(credit_indices(_TRACK, [heading, "词：星沙", "云间"]), [1])
+        self.assertEqual(credit_indices(_TRACK, [title, "云间"]), [])
+        self.assertEqual(credit_indices(_TRACK, ["云间", "词：星沙", title, "云间"]), [1])
+        self.assertEqual(credit_indices(_TRACK, [title, "词：星沙", title]), [1])
+        native = {"text": title, "words": [{"text": "青瓷"}, {"text": "林夏"}]}
+        self.assertEqual(credit_indices(_TRACK, [native, "词：星沙", "云间"]), [1])
+
+    def test_credits_either_side_do_not_erase_unrelated_dialogue(self):
+        lines = ["词：星沙", "男：好久不见", "营销推广：云间文化", "女：你好", "人声编辑：林夏",
+                 "封面：我的小时候", "箫：我会再来", "混音师：林夏", "Lead vocals: I fly away",
+                 "出品：青云", {"text": "伴唱：星沙", "words": [{"text": "星沙"}]}, "云间", "海报：空白"]
+        self.assertEqual(credit_indices(_TRACK, lines), [0, 2, 4, 7, 9])
+
     def test_preserve_dialogue_sung_roles_repeated_titles_and_ambiguous_names(self):
         lines = [
             "青瓷", "作词：小赵", "和声：我在这里", "星沙：下一行由我来唱", "男：先走一步",

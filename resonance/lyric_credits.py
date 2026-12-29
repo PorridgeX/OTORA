@@ -15,6 +15,8 @@ _ROLES = {
     "制作公司", "制作团队", "配唱制作人", "音乐制作", "音乐混音", "音乐总监", "音响总监", "舞台总监", "舞蹈总监",
     "企划", "策划", "总企划", "企划统筹", "策划统筹", "统筹", "艺人统筹", "制作统筹", "发行统筹", "词曲统筹",
     "发行公司", "项目统筹", "项目制片人", "项目总监", "执行制片人", "后期制片", "内容运营", "音乐营销", "宣传发行",
+    "营销推广", "宣传推广", "音乐策划", "音乐制作助理", "人声编辑", "录音工作室", "混音工作室", "母带后期制作人",
+    "母带后期处理工程师", "母带后期处理录音室", "念白指导", "人物原设", "日文版填词",
     "版权商务", "词曲版权管理", "营销", "宣发", "特别鸣谢", "鸣谢", "文案", "曲绘", "视频制作", "封面设计",
     "声乐指导", "和声演唱", "和声编写", "和声录制", "和声编唱", "和声设计", "和音编写", "弦乐编写", "弦乐录制",
     "吉他", "电吉他", "贝斯", "鼓", "钢琴", "小提琴", "弦乐", "二胡", "竹笛", "笛子", "作曲家", "调教", "調声",
@@ -24,11 +26,15 @@ _ROLES = {
     "written", "composed", "arranged", "mixed", "mastered", "recorded", "mixing", "mastering", "recording",
     "guitars", "guitar", "piano", "bass", "drums", "strings", "artist", "title", "album", "words",
     "music arrangement", "music producer", "executive producer", "mixing engineer",
-    "mastering engineer", "produced", "performed", "backing vocals",
+    "mastering engineer", "produced", "performed", "backing vocals", "electric guitar", "percussion",
     "版权商务 copyright & business", "宣传发行promotion and distribution",
 }
-# These labels can also introduce a duet part. Require corroborating credits.
-_AMBIGUOUS = {"歌", "唄", "演唱", "和声", "和音", "歌唱", "vocal", "vocals", "music", "singer", "보컬"}
+# Short labels may be sung words or introduce a duet part. Require corroborating credits.
+_AMBIGUOUS = {
+    "歌", "唄", "演唱", "和声", "和音", "歌唱", "vocal", "vocals", "music", "singer", "보컬",
+    "伴唱", "合声", "戏曲和音", "贴唱", "lead vocals", "原著", "封面", "题字", "海报", "设计", "压制",
+    "古筝", "箫", "唢呐", "打击乐", "键盘", "pgm",
+}
 _SECTION = re.compile(
     r"(?:前奏|间奏|間奏|尾奏|主歌|副歌|桥段|過門|过门|尾声|サビ|[ab]メロ|간주|후렴|"
     r"intro|outro|interlude|instrumental|solo|verse|pre[ -]?chorus|chorus|bridge|hook)"
@@ -36,6 +42,7 @@ _SECTION = re.compile(
 )
 _NOTICE = re.compile(
     r"^(?:[©℗]|[(][cp][)]\s*\d{4}|copyright\b|all rights reserved\b|版权声明|版权所有|版權所有)"
+    r"|^(?:商务合作|商务联系|业务联系|合作联系)\s*:\s*\S+"
     r"|未经.{0,24}(?:许可|授权|同意).{0,20}(?:不得|禁止)|未经.{0,12}禁止(?:翻唱|使用|转载)"
 )
 _PARTS = re.compile(r"\s*(?:[/、·・&+|]|\band\b)\s*")
@@ -45,6 +52,20 @@ _WRAPS = {"[": "]", "【": "】", "(": ")", "《": "》", "「": "」"}
 _SEPARATE = {"作词", "作詞", "作曲", "编曲", "編曲", "制作人", "作詩", "작사", "작곡", "편곡"}
 _NAME = re.compile(r"[\u3400-\u9fff가-힣]{2,4}|[A-Z][A-Za-z'-]{1,20}(?: [A-Z][A-Za-z'-]{1,20}){1,2}")
 _PHRASE = re.compile(r"[你我他她的了在是啊吗呢!?。]|\b(?:i|you|we|they|my|our)\b")
+
+
+def _cover_header(raw, titles):
+    # A cover can inherit the original artist's LRC. Require the title on
+    # one side of a dash, a short name on the other and a credit next door.
+    heading = re.split(r"\s+(?:演唱|翻唱|原唱|歌手)\s*:", raw, maxsplit=1)[0]
+    parts = re.split(r"\s*[-–—]+\s*", heading, maxsplit=1)
+    if len(parts) != 2:
+        return False
+    for title, artist in (parts, parts[::-1]):
+        if (0 < len(artist) <= 32 and norm(artist) and not _PHRASE.search(artist)
+                and (norm(title) in titles or norm(clean_title(title, "")) in titles)):
+            return True
+    return False
 
 
 def _role(label):
@@ -101,7 +122,7 @@ def credit_indices(track, lines) -> list[int]:
             label, value = match[1], match[2].strip()
             kind = _role(label)
             if kind:
-                if kind == 2 or norm(value) in artists or " by " in line:
+                if kind == 2 or not native and (norm(value) in artists or " by " in line):
                     credits.add(i)
                 elif counts[key] == 1 and not native and len(value) <= 24 and not _PHRASE.search(value):
                     possible.add(i)
@@ -110,12 +131,11 @@ def credit_indices(track, lines) -> list[int]:
             continue
         nearby = {keys[j] for j in (i - 1, i + 1) if 0 <= j < len(keys) and counts[keys[j]] == 1}
         if ((key in titles and (nearby & artists or raw.startswith("《")))
-                or (key in artists and nearby & titles)):
+                or (key in artists and nearby & titles)
+                or (key in combinations and re.search(r"[\s/《—–|:-]", raw))):
             credits.add(i)
-        elif key in artists or key in titles:
+        elif key in artists or key in titles or (i == 0 and titles and _cover_header(raw, titles)):
             possible.add(i)
-        elif key in combinations and re.search(r"[\s/《—–|:-]", raw):
-            credits.add(i)
     hidden.update(credits)
     hidden.update(i for i in possible if i - 1 in credits or i + 1 in credits)
     return sorted(hidden) if len(hidden) < len(lines) else []

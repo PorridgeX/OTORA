@@ -132,6 +132,7 @@ function scheduleLyricRematch() {
 }
 function refreshLyricView() {
   canvasDirty = true;
+  requestCreditReview();
   requestReadings();
   requestLocalTranslations();
   if (view === 'immersive' && listening.dataset.track === String(track?.id) && !$('#verses')?.inert &&
@@ -319,8 +320,8 @@ function releaseLyricBuffers() {
   if (!visual.light) return;
   const next = document.createElement('canvas');
   if (view === 'immersive' && track) {
-    const {phase, bass, loudness, energy, envelope} = visual.light;
-    suspendedPulse = {id: track.id, motion: {phase, bass, loudness, energy, envelope}};
+    const {phase, bass, loudness, energy, envelope, rest, silence} = visual.light;
+    suspendedPulse = {id: track.id, motion: {phase, bass, loudness, energy, envelope, rest, silence}};
     if (cfg.lyricStyle === 'ambient' && cfg.spectrum && !Artwork.pending && lightCanvas.style.opacity === '0.9') {
       try {
         if (visual.light.freezeInto(next)) next.style.opacity = .9;
@@ -388,9 +389,10 @@ function scheduleLyricPrep() {
   if (!track || lyricActivityLevel !== 'active' || lyricRetired ||
       visual.warming != null || document.hidden || !window.requestIdleCallback) return;
   scheduleLyricRetirement();
+  if (reduceGraphics()) return;
   visual.warming = requestIdleCallback(() => {
     visual.warming = null;
-    if (!track || document.hidden || lyricActivityLevel !== 'active') return;
+    if (!track || document.hidden || lyricActivityLevel !== 'active' || reduceGraphics()) return;
     if (lyrics.lines?.length && renderedLyrics !== lyrics) prepareLyricRows(lyrics);
     Artwork.backdrop();
     if (cfg.spectrum && !visual.fault && !(view === 'immersive' && cfg.lyricStyle === 'ambient')) {
@@ -401,6 +403,7 @@ function scheduleLyricPrep() {
   });
 }
 function syncSpectrum(opening = false) {
+  if (!cfg.spectrum) syncAmbientShade(lightCanvas, 0);
   if (view === 'immersive') {
     // An already staged or restored score may open without calling writeLines.
     if (opening && lyrics.timingWarning) syncLyricActivity();
@@ -432,6 +435,17 @@ function syncSpectrum(opening = false) {
       if (Artwork.pending) lightCanvas.style.opacity = 0;
       else paintLight(performance.now());
     }
+  }
+}
+// Darken only the backdrop, preserving the chosen lyric ink and the original
+// brightness. The renderer's rest envelope is shared by the live preview.
+function syncAmbientShade(canvas, rest) {
+  const shade = canvas.parentElement?.querySelector('.ambientShade');
+  if (!shade) return;
+  const level = cfg.ambientDimming && cfg.spectrum && cfg.motion ? rest : 0;
+  if (shade.level !== level) {
+    shade.level = level;
+    shade.style.opacity = level;
   }
 }
 function displayLyricRange(input) {
@@ -531,6 +545,7 @@ function immersive(shared, changingTrack = false) {
   </div>
   <div class="lightLayer" aria-hidden="true">
     <div class="listenPrint"><span class="printSource"></span></div>
+    <i class="ambientShade"></i>
   </div>
   <div id="lyricToolZone">
     <div id="listenTools">
@@ -1271,12 +1286,14 @@ function lyricPreferences() {
   ${readingPreferences()}
   <section id="lyricTrack">
     ${cueLink('alignLyrics', 'wand-sparkles', '歌词调整', '时间校正、歌词来源与自动对齐')}
-    ${typeof cfg.japaneseTranslation === 'boolean' ? cueLink('translationPacks', 'captions', '离线翻译', '日译中与英译中模型') : ''}
+    ${typeof cfg.deepseekTranslation === 'boolean' ? cueLink('translationPacks', 'captions', '歌词翻译', 'DeepSeek · 离线翻译') :
+      typeof cfg.japaneseTranslation === 'boolean' ? cueLink('translationPacks', 'captions', '离线翻译', '日译中与英译中模型') : ''}
+    ${typeof cfg.deepseekTranslation === 'boolean' ? cueLink('retranslateLyrics', 'rotate-ccw', '重新翻译', '向 DeepSeek 提交翻译建议') : ''}
   </section>`;
 }
 async function changeLyricPreference({name, checked}) {
   if (name === 'onlineLyrics') return setLyricNetwork(checked);
-  if (name === 'hideLyricCredits') return toggleCredits(checked);
+  if (name === 'hideLyricCredits' || name === 'deepseekCredits') return toggleCredits(checked, name);
   if (translationPacks.some(p => p.field === name)) {
     await configure({[name]:checked});
     if (cfg[name] === checked) await refreshLocalTranslations();
@@ -1289,6 +1306,7 @@ async function changeLyricPreference({name, checked}) {
 }
 function bindLyricPreferences(panel) {
   syncReadingTools();
+  syncRetranslateTools();
   const appearance = $('#lyricAppearance');
   const defaults = {lyricSize: 29, lyricWeight: null, lyricWeightEn: null, lyricWeightJa: null,
     lyricBlur: 100, lyricGlow: 100};
@@ -1322,7 +1340,7 @@ function bindLyricPreferences(panel) {
     if (appearance.contains(el)) return configure({[el.name]: el.valueAsNumber});
     if (el.name === 'lyricLayout') return configure({ [el.name]: el.value });
     if (el.name === 'japaneseReading') return setJapaneseReading(el.value);
-    if (el.name === 'translations') return setTranslations(el.checked);
+    if (el.name === 'translations') return setTranslations(el.checked).then(syncRetranslateTools);
     const restore = rememberReadingPosition();
     configure({ [el.name]: el.checked });
     if (el.name === 'autoHideLyrics') return syncLyricControls();
@@ -1570,6 +1588,12 @@ function generalPreferences() {
   return `<div class="subhead">窗口行为</div>
   ${toggle('tray', '点击关闭时收起到系统托盘')}
   ${miniSettings()}
+  <div class="subhead">性能</div>
+  ${toggle('adaptiveGpu', '其他应用占用大量 GPU 时降低渲染负载')}
+  <div class="lyricInkChoice">
+    ${select('adaptiveFps', '高负载时帧率上限', {30:'30 FPS',45:'45 FPS',60:'60 FPS'}, cfg.adaptiveFps)}
+  </div>
+  <small class="lyricPolicy">游戏等应用持续占用 GPU 时，即使播放器在前台也会限帧。歌词优先刷新，背景和频谱降低帧率。负载回落后自动解除限制。</small>
   <div class="subhead">文件关联<span class="spacer"></span>${label('defaultPlayer', 'file-audio', '设为默认播放器')}</div>
   <small class="lyricPolicy">在 Windows「默认应用」中选择用 OTORA 打开 MP3、FLAC、WAV 等格式。双击歌曲即可插播，播完接回原队列。</small>
   <div class="subhead">音乐库<span class="spacer"></span>${label('import', 'folder', '曲库管理')}</div>
@@ -1578,7 +1602,7 @@ function generalPreferences() {
   <details><summary>${icon('keyboard', 17)}快捷键</summary>
     <p>空格 播放或暂停　 ← / → 快进退 5 秒　 Ctrl + ← / → 切歌<br>Ctrl + K 搜索　Ctrl + O 导入　L / F 展开或收起歌词　Q 队列<br>A 选段循环　M 静音　F11 切换全屏　Esc 退出全屏或返回</p>
   </details>
-  <small class="version">OTORA　/　0.4.0　 ·　 音乐播放器</small>`;
+  <small class="version">OTORA　/　0.5.0　 ·　 音乐播放器</small>`;
 }
 
 function playbackPreferences() {
@@ -1597,13 +1621,15 @@ function visualPreferences() {
       <button id="resetPulse" type="button">${icon('rotate-ccw', 14)}重置色彩与呼吸</button>
     </div>
     <div class="previewStrip" aria-hidden="true">
-      <div id="ambientPreview"><span></span></div>
+      <div id="ambientPreview"><i class="ambientShade"></i><span></span></div>
     </div>
     <div class="lyricInkChoice">
       ${select('lyricInk', '沉浸歌词颜色', {auto:'自动',white:'白色',black:'黑色'}, cfg.lyricInk)}
     </div>
     ${toggle('autoBrightness', '根据封面自动调整背景亮度')}
     ${preferenceRange('lyricBrightness', '背景亮度', 0, 100, 1)}
+    ${toggle('ambientDimming', '暂停或持续静音时调暗背景')}
+    <small class="lyricPolicy">音乐可视化和界面动效开启时生效。关闭此项后，光影仍会减速停住，背景保持原有亮度。</small>
     ${preferenceRange('ambientRichness', '色彩丰富度', 0, 200, 5)}
     <small class="lyricPolicy" id="richnessHelp">调高可突出封面中的不同颜色。</small>
     ${preferenceRange('ambientPulse', '呼吸幅度', 0, 200, 5)}
@@ -1650,24 +1676,29 @@ function previewAmbient(panel, restoring = false) {
   }, {root: panel});
   visual.previewObserver = observer;
   observer.observe(holder);
-  let settled = false, last = 0, richness, strength;
+  let settled = false, last = 0, richness, strength, reduced, wasLive;
   function tick(now) {
     if (!panel.isConnected || panel.hidden || mask.hidden || light.canvas.parentNode !== holder) {
       stopAmbientPreview();
       return;
     }
     visual.previewFrame = requestAnimationFrame(tick);
-    if (!visible) return;
+    if (!visible || (last && !renderDue(now))) return;
     const pixels = Artwork.pixels || sample;
     const pulse = cfg.motion && cfg.spectrum ? cfg.ambientPulse / 100 : 0;
-    const live = pulse && clockRunning(state);
+    const live = !!cfg.motion && !!cfg.spectrum && playRequested(state);
+    const limited = reduceGraphics();
     if (pixels === light.samples && richness === cfg.ambientRichness && strength === pulse &&
-        ((!live && settled) || now - last < 45)) return;
+        reduced === limited && wasLive === live &&
+        ((settled && ambientAtRest(light, live, pulse)) || now - last < (limited ? 125 : 45))) return;
     if (!last || pixels !== light.samples) caption.textContent = Artwork.pixels ? '封面预览' : '示例配色';
     strength = pulse;
+    reduced = limited;
+    wasLive = live;
     richness = cfg.ambientRichness;
     settled = light.render(cfg.motion ? now / 1000 : 0, live ? state.spectrum : null,
-      live ? state.peak : 0, pixels, !last, strength, richness / 100);
+      live ? state.peak : 0, pixels, !last, strength, richness / 100, reduced);
+    syncAmbientShade(light.canvas, light.rest);
     last = now;
   }
   tick(performance.now());
@@ -1716,6 +1747,10 @@ function bindVisualPreferences(panel) {
     if (el.name === 'density') draw();
     if (el.name === 'font') fitTitle();
     if (el.name === 'spectrum') syncSpectrum();
+    if (['motion', 'ambientDimming', 'spectrum'].includes(el.name)) {
+      syncAmbientShade(lightCanvas, visual.light?.rest || 0);
+      if (visual.preview) syncAmbientShade(visual.preview.canvas, visual.preview.rest);
+    }
     if (el.name === 'spectrum' || el.name === 'motion') sync();
   };
   applyLyricTone();
@@ -1808,7 +1843,11 @@ function preferences(initial = 'general', popover = initial === 'lyrics' && view
   $('#pref-playback').onchange = ({target: el}) => {
     configure({[el.name]: el.hasAttribute('data-fade') ? el.valueAsNumber : el.checked});
   };
+  const cap = $('#pref-general [name="adaptiveFps"]');
+  cap.disabled = !cfg.adaptiveGpu;
   $('#pref-general').onchange = ({target: el}) => {
+    if (el === cap) return configure({adaptiveFps: Number(el.value)});
+    if (el.name === 'adaptiveGpu') cap.disabled = !el.checked;
     if (el.dataset.mini === 'visible') return changeMini(el.checked ? 'show' : 'hide', el);
     if (el.name === 'artistPhotos') return configure({artistPhotos: el.checked}).then(refreshPortraits);
     configure({[el.name]: el.checked});

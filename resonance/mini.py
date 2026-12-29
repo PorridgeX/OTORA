@@ -16,6 +16,7 @@ _LIMITS = {"width": (340, 920), "height": (68, 136), "opacity": (30, 100)}
 _GWL_EXSTYLE = -20
 _TRANSPARENT, _TOOLWINDOW, _APPWINDOW = 0x20, 0x80, 0x40000
 _LAYERED, _NOACTIVATE = 0x80000, 0x08000000
+_GCL_STYLE, _CS_DROPSHADOW = -26, 0x20000
 _RADIUS = 8  # CSS px, as in mini.css.
 
 
@@ -75,16 +76,32 @@ def _rounded_region(width, height, diameter):
         path.Dispose()
 
 
-def _shadow(hwnd, enabled):
-    from .window import _dwm
+def _show_strip(form, ambient, switching):
+    from .window import _user
 
-    # Ask the compositor for a native shadow without adding hit-test gutters.
-    # A zero margin and DWMNCRP_USEWINDOWSTYLE restore the frameless classic bar.
-    policy = ctypes.c_int(2 if enabled else 0)  # DWMNCRP_ENABLED
-    _dwm.DwmSetWindowAttribute(hwnd, 2, ctypes.byref(policy), ctypes.sizeof(policy))
-    margins = (ctypes.c_int * 4)(*([int(enabled)] * 4))
-    _dwm.DwmExtendFrameIntoClientArea.argtypes = [HWND, ctypes.c_void_p]
-    _dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
+    # Extending a DWM frame draws a square border outside the rounded region
+    # on Windows 10. The popup shadow follows the actual window shape instead.
+    # Windows samples this shared WinForms class flag at show time. Restore it
+    # on the same UI thread before returning to the main window's message loop.
+    hwnd = form.Handle.ToInt64()
+    _user.GetClassLongW.argtypes = [HWND, ctypes.c_int]
+    _user.SetClassLongW.argtypes = [HWND, ctypes.c_int, DWORD]
+    original = _user.GetClassLongW(hwnd, _GCL_STYLE)
+    style = original | _CS_DROPSHADOW if ambient else original & ~_CS_DROPSHADOW
+    if style != original:
+        _user.SetClassLongW(hwnd, _GCL_STYLE, style)
+    try:
+        if switching:
+            # Refresh only the native popup on a skin switch. Keep the same
+            # WebView, bounds, z-order and focus through both calls.
+            keep = 0x01 | 0x02 | 0x04 | 0x10  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE
+            _user.SetWindowPos(hwnd, None, 0, 0, 0, 0, keep | 0x80)  # SWP_HIDEWINDOW
+            _user.SetWindowPos(hwnd, None, 0, 0, 0, 0, keep | 0x40)  # SWP_SHOWWINDOW
+        else:
+            form.Show()
+    finally:
+        if style != original:
+            _user.SetClassLongW(hwnd, _GCL_STYLE, original)
 
 
 def _style(form, settings, opacity):
@@ -126,7 +143,6 @@ class MiniPlayer:
         self._api, self._main, self._page, self._reveal = api, main, page, reveal
         self._file = Path(home) / "mini.json"
         self._window = None
-        self._hwnd = None
         self._opacity = 0.0
         self._outline = None
         self._stopping = False
@@ -189,7 +205,6 @@ class MiniPlayer:
             form.Close()
             raise
         self._window = window
-        self._hwnd = form.Handle.ToInt64()
 
     def _shape(self, form, state):
         # DWM corner preferences are unavailable on Windows 10. Use a real
@@ -202,8 +217,6 @@ class MiniPlayer:
             return
         # WinForms owns and disposes each region when its replacement arrives.
         form.Region = _rounded_region(*outline) if outline else None
-        if bool(outline) != bool(self._outline):
-            _shadow(self._hwnd, bool(outline))
         self._outline = outline
 
     def _closing(self, sender, event):
@@ -376,7 +389,8 @@ class MiniPlayer:
             self._shape(form, state)
             if showing:
                 _style(form, state, self._opacity)
-                form.Show()
+            if showing or state["skin"] != previous["skin"]:
+                _show_strip(form, state["skin"] == "ambient", switching=not showing)
             if state["opacity"] != previous["opacity"]:
                 self._stop_fade()
                 self._opacity = state["opacity"] / 100

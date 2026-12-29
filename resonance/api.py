@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 
 from .bili_buffer import is_buffering
 from .bili_online import BiliOnline
+from .cloud_lyrics import CloudLyrics, translation_error
+from .credit_review import CreditReview, enabled as review_enabled
 from .library import EXTENSIONS, Library
 from .lyric_credits import credit_indices
 from .lyric_prefetch import TIMING_OPTIONS, LyricPrefetch
@@ -23,6 +25,7 @@ from .online_lyrics import OnlineLyrics
 from .player import Player
 from .portraits import ArtistPortraits
 from .waveform import waveform, waveform_with_bpm
+from .windows_gpu import GpuMonitor
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ROOT / "assets" / "scenes"
@@ -39,6 +42,8 @@ class DesktopAPI:
         self._online = OnlineLyrics(self._home)
         self._timing = LyricTiming(self._home)
         self._translation = LyricTranslation(self._home)
+        self._cloud = CloudLyrics(self._home)
+        self._credits = CreditReview(self._home)
         self._window = None
         self._development = False
         self._task = {"serial": 0, "busy": False}
@@ -59,6 +64,9 @@ class DesktopAPI:
             ]:
                 self._lib.create_playlist(name, rules)
         self._player = Player(self._lib, home, media=media)
+        if not self._cloud.secret.exists():
+            self._player.settings["deepseekTranslation"] = False
+        self._gpu = GpuMonitor(self._player.dead)
         self._prefetch = LyricPrefetch(self._player, self._timing, self._online, self._scenes)
         self._bili = BiliOnline(self._home, self._lib, self._player, self._index_download)
         self._portraits = ArtistPortraits(self._home, self._player.settings.get("artistPhotos", False))
@@ -220,8 +228,10 @@ class DesktopAPI:
 
     def _window_state(self):
         if self._placement:
-            return self._placement.status()
-        return {"maximized": False, "fullscreen": False}
+            mode = self._placement.status()
+            visible = not (mode.get("hidden") or mode.get("minimized"))
+            return dict(mode, gpuBusy=self._gpu.status(visible and self._player.settings.get("adaptiveGpu", True)))
+        return {"maximized": False, "fullscreen": False, "gpuBusy": False}
 
     def _summary(self):
         lib = self._lib
@@ -265,29 +275,54 @@ class DesktopAPI:
             pack = (getattr(self._translation, _TRANSLATION_PACKS[op]) if op in _TRANSLATION_PACKS
                     else getattr(self._timing, _RECOGNITION_PACKS[op]))
             return pack.install() if p.get("action") == "install" else pack.status()
-        if op == "localTranslations":
+        if op == "translationKey":
+            result = self._cloud.configure(player, p)
+            self._lyric_revision += 1
+            return result
+        if op in ("localTranslations", "translateLyrics", "lyricCredits"):
             # Resolve the track here, independent of model alignment. Never accept
-            # arbitrary strings or filenames from either webview.
+            # source lyrics, track metadata or filenames from either webview.
+            review = op == "lyricCredits"
+            cloud = op != "localTranslations"
             with player.lock:
-                options = {k: player.settings[k] for k in _TRANSLATION_FIELDS}
+                options = {} if review else {k: player.settings[k] for k in _TRANSLATION_FIELDS}
                 source = dict(player.notes.get(str(id), {}))
+                if cloud:
+                    revision = self._cloud.revision
+                    metadata = {k: (player.cur or {}).get(k) for k in ("title", "artist", "album")}
 
             def selected():
                 with player.lock:
                     note = player.notes.get(str(id), {})
+                    if review and not review_enabled(player.settings):
+                        return False
                     return (not player.dead.is_set() and player.cur and player.cur["id"] == id
+                            and (not cloud or (player.settings["deepseekTranslation"]
+                                 and (review or player.settings["translations"]) and revision == self._cloud.revision
+                                 and all(player.cur.get(k) == v for k, v in metadata.items())))
                             and all(player.settings[k] == v for k, v in options.items())
                             and all(note.get(k) == source.get(k) for k in ("file", "preferOnline")))
 
             if type(id) is not int or id < 0 or not p.get("key") or not selected():
                 return None
-            if not any(options[k] and getattr(self._translation, name).status()["installed"]
-                       for k, name in _TRANSLATION_FIELDS.items()):
+            if not cloud and not any(options[k] and getattr(self._translation, name).status()["installed"]
+                                     for k, name in _TRANSLATION_FIELDS.items()):
                 return None
             doc = self._call("lyrics", {"id": id})
             if p["key"] != doc.get("timingKey"):
                 return None
-            result = self._translation.apply(doc, options, selected)
+            if review:
+                values = self._credits.review(metadata, doc, self._cloud, selected)
+                return {"reviewedCredits": values} if selected() else None
+            if cloud:
+                refresh = p.get("refresh") is True
+                result = self._cloud.apply(doc, metadata, selected, self._translation, options,
+                                           refresh=refresh, feedback=p.get("feedback", "") if refresh else "",
+                                           line=p.get("line") if refresh else None)
+                if refresh and result and selected():
+                    self._lyric_revision += 1
+            else:
+                result = self._translation.apply(doc, options, selected)
             return result if selected() else None
         if op in ("japaneseReadings", "saveJapaneseReadings", "japaneseVoices"):
             # Resolve the local source ourselves. Don't accept arbitrary text,
@@ -336,6 +371,7 @@ class DesktopAPI:
             return dict(
                 summary=self._summary(),
                 settings=player.settings,
+                deepseekKeySet=self._cloud.secret.exists(),
                 installedTranslations=[op for op, name in _TRANSLATION_PACKS.items()
                                        if getattr(self._translation, name).status()["installed"]],
                 albumAccents=lib.album_accents(),
@@ -373,8 +409,9 @@ class DesktopAPI:
                         fadingOut=state.get("fadingOut", False),
                         volume=settings["volume"], motion=settings["motion"], accent=settings["accent"],
                         coverAccent=settings["coverAccent"],
+                        deepseekTranslation=settings["deepseekTranslation"] and settings["translations"],
                         mini=self._mini.status() if self._mini else None,
-                        lyricRevision=self._lyric_revision + self._prefetch.pack_revision
+                        lyricRevision=self._lyric_revision + self._prefetch.pack_revision + self._credits.revision
                         + self._translation.ja_pack.revision + self._translation.en_pack.revision)
         if op == "selectedTracks":
             ids = lib.query_ids(p["opts"])
@@ -455,8 +492,12 @@ class DesktopAPI:
         elif op == "start":
             player.start(p.get("opts", {}), id, p.get("random", False))
         elif op == "config":
+            if "deepseekTranslation" in p:
+                raise ValueError("请在歌词翻译中设置 DeepSeek")
             player.update(p)
-            if {*TIMING_OPTIONS, "hideLyricCredits", "japaneseTranslation", "englishTranslation"} & p.keys():
+            if p.get("translations") is False:
+                self._cloud.revision += 1
+            if {*TIMING_OPTIONS, "hideLyricCredits", "deepseekCredits", "translations", *_TRANSLATION_FIELDS} & p.keys():
                 self._lyric_revision += 1
             if "artistPhotos" in p:
                 self._portraits.enable(player.settings["artistPhotos"])
@@ -633,6 +674,7 @@ class DesktopAPI:
                     result["lyrics"] = self._timing.apply(track, result["lyrics"], override, options)
                 if "creditLines" not in result["lyrics"]:
                     result["lyrics"]["creditLines"] = credit_indices(track, result["lyrics"]["lines"])
+                    self._credits.annotate(track, result["lyrics"], player.settings)
                 result["lyrics"].update(canSearchOnline=True, canSearch=not local["lines"])
                 self._lyric_revision += 1
             return result
@@ -666,9 +708,11 @@ class DesktopAPI:
             self._timing.reading_revision(track, doc, settings.get("offset"))
             if doc.get("analysisKey") and doc["analysisKey"] == self._prefetch.analyzing_key:
                 doc["prefetching"] = True
-            return dict(doc, canSearch=can_search and not has_local, canSearchOnline=can_search,
-                        creditLines=credit_indices(track, doc["lines"]),
-                        hideLyricCredits=options["hideLyricCredits"], **settings)
+            result = dict(doc, canSearch=can_search and not has_local, canSearchOnline=can_search,
+                          creditLines=credit_indices(track, doc["lines"]),
+                          hideLyricCredits=options["hideLyricCredits"], **settings)
+            self._credits.annotate(track, result, options)
+            return result
         elif op == "window":
             return self._window_action(p["action"])
         else:
@@ -679,5 +723,8 @@ class DesktopAPI:
         try:
             return {"data": self._call(op, params or {})}
         except Exception as exc:
+            if op in ("translationKey", "translateLyrics", "lyricCredits"):
+                # Never log a credential or echo a raw transport exception.
+                return {"error": translation_error(exc)}
             logging.exception("Command %s", op)
             return {"error": str(exc)}

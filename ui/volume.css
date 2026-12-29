@@ -1,0 +1,18 @@
+.volumeRail {
+  position: relative;
+  display: grid;
+}
+.volumeRail canvas {
+  position: absolute;
+  pointer-events: none;
+  inset: -12px;
+  width: calc(100% + 24px);
+  height: calc(100% + 24px);
+}
+:where(body:not(.ambientView)) .volumeRail #volume::-webkit-slider-thumb {
+  transition: box-shadow .28s ease;
+}
+:where(body:not(.ambientView)) .volumeRail #volume:is(:hover, :active, :focus-visible)::-webkit-slider-thumb {
+  box-shadow: 0 0 3px #ffffff80, 0 0 6px #ffffff47;
+}
+:root.still .volumeRail #volume::-webkit-slider-thumb { transition: none; }

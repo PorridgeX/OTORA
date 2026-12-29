@@ -82,6 +82,7 @@ const trackDuration = () => track?.duration || state?.duration || 0;
 // button action. Conversely a pause fade advances the clock after the click.
 const playRequested = s => s?.playRequested ?? !!s?.playing;
 const clockRunning = s => !!(s?.playing || s?.fadingOut);
+const reduceGraphics = () => cfg.adaptiveGpu !== false && !!state?.gpuBusy;
 const playbackTime = (now) =>
   Math.min(
     trackDuration() || 1e9,
@@ -491,7 +492,26 @@ function collapseSearch() {
   searchToggle.focus({ preventScroll: true });
   setSearchOpen(false);
 }
-let volumePending = 0, volumeSerial = 0;
+let volumePending = false;
+async function adjustVolume(volume, immediate = false) {
+  cfg.volume = volume;
+  updateVolume();
+  // Coalesce frequent inputs but keep sending while scrolling. A mute click
+  // during a write must win over previously queued wheel or slider changes.
+  if (volumePending) return;
+  volumePending = true;
+  try {
+    do {
+      if (!immediate) await new Promise(resolve => setTimeout(resolve, 35));
+      volume = cfg.volume;
+      await api('config', {volume});
+    } while (volume !== cfg.volume);
+  } catch (err) {
+    console.warn('Volume', err);
+  } finally {
+    volumePending = false;
+  }
+}
 // Matching quadrilaterals let the two halves of the play triangle separate
 // into pause bars. Keep the path mounted so a second click can reverse it.
 const transportGlyph = {
@@ -546,21 +566,13 @@ function buildChrome() {
   $('#utility').innerHTML =
     '<div id="volumeControl">' + btn('mute', 'volume-2', '静音', '', 19) +
       '<div id="volumePop"><span aria-hidden="true"></span>' +
-      '<input id="volume" aria-label="音量" type="range" min="0" max="100"></div></div>' +
+      '<div class="volumeRail"><input id="volume" aria-label="音量" type="range" min="0" max="100">' +
+      '<canvas aria-hidden="true" hidden></canvas></div></div></div>' +
     '<i class="vline"></i>' +
     btn('lyrics', 'captions', '沉浸歌词 · L / F', '', 21) +
     btn('queue', 'list-music', '播放队列 · Q', '', 21);
   bindDeckVolume();
-  $('#volume').oninput = (e) => {
-    let volume = e.target.value / 100;
-    cfg.volume = volume;
-    updateButtons();
-    const serial = volumePending = ++volumeSerial;
-    later('volume', async () => {
-      try { await configure({volume}); }
-      finally { if (serial === volumePending) volumePending = 0; }
-    }, 45);
-  };
+  $('#volume').oninput = e => adjustVolume(e.target.valueAsNumber / 100);
   searchInput.oninput = (e) => {
     clearTimeout(searchTimer);
     if (!e.isComposing) searchTimer = setTimeout(applySearch, 180);
@@ -622,6 +634,10 @@ function syncAccent() {
   if (!signal || !canMove() || to === signal) return paint(to);
   const from = channels(signal), dest = channels(to), start = performance.now();
   function animate(now) {
+    if (!renderDue(now)) {
+      accentAnimation = requestAnimationFrame(animate);
+      return;
+    }
     const progress = clamp((now - start) / 560);
     const t = progress * progress * (3 - 2 * progress);
     paint(mixChannels(from, dest, t));
@@ -647,6 +663,7 @@ function syncTheme() {
 }
 async function configure(p) {
   Object.assign(cfg, p);
+  if ('adaptiveGpu' in p || 'adaptiveFps' in p) syncRenderBudget();
   syncTheme();
   await api('config', p);
   if ('shuffle' in p) {
@@ -663,18 +680,7 @@ function updateButtons() {
   const rep = $('[data-act="repeat"]');
   rep.innerHTML = icon(cfg.repeat === 'one' ? 'repeat-1' : 'repeat', 18);
   rep.title = { off: '顺序播放', one: '单曲循环', all: '列表循环' }[cfg.repeat];
-  const v = $('#volume');
-  v.value = Math.round(cfg.volume * 100);
-  v.style.setProperty('--at', v.value + '%');
-  $('#volumePop span').textContent = v.value + '%';
-  v.title = portraitWindow.matches ? '' : '音量 ' + v.value + '%';
-  const speaker = $('[data-act="mute"]');
-  speaker.ariaLabel = cfg.volume > 0 ? '静音' : '取消静音';
-  speaker.title = portraitWindow.matches ? '' : speaker.ariaLabel;
-  speaker.innerHTML = icon(
-    cfg.volume > 0 ? (cfg.volume > 0.5 ? 'volume-2' : 'volume-1') : 'volume-x',
-    19,
-  );
+  updateVolume();
   const willPause = playRequested(state);
   const toggleTitle = willPause ? '暂停 · 空格' : '播放 · 空格';
   $$('[data-act="toggle"]:not(.action)').forEach((el) => {
@@ -697,9 +703,54 @@ function updateButtons() {
   document.body.classList.toggle('playing', willPause);
   if (surface.className === 'online') OnlinePage.syncPlayback();
 }
+function updateVolume() {
+  const v = $('#volume');
+  v.value = Math.round(cfg.volume * 100);
+  v.style.setProperty('--at', v.value + '%');
+  $('#volumePop').style.setProperty('--level', v.value + '%');
+  $('#volumePop span').textContent = v.value + '%';
+  v.setAttribute('aria-valuetext', v.value + '%');
+  const speaker = $('[data-act="mute"]');
+  speaker.ariaLabel = cfg.volume > 0 ? '静音' : '取消静音';
+  speaker.title = portraitWindow.matches ? '' : speaker.ariaLabel;
+  const glyph = cfg.volume > 0 ? (cfg.volume > 0.5 ? 'volume-2' : 'volume-1') : 'volume-x';
+  if (speaker.dataset.glyph !== glyph) {
+    speaker.dataset.glyph = glyph;
+    speaker.innerHTML = icon(glyph, 19);
+  }
+}
 // WebView2 can continue reporting a visible document while its native host
-// is minimized. A visible, unfocused window still animates at full quality.
+// is minimized. Losing focus alone never reduces quality.
 let activityLevel = 'active', activityRevision = 0, pollTimer, frameRequest, releaseMeters;
+let renderInterval = 0, nextRender = 0, lastVsync, due;
+function syncRenderBudget() {
+  const reduced = reduceGraphics();
+  renderInterval = reduced ? 1000 / (cfg.adaptiveFps || 60) : 0;
+  nextRender = 0;
+  lastVsync = undefined;
+  document.documentElement.classList.toggle('gpuLimited', reduced);
+  if (titlePan) {
+    if (reduced) titlePan.pause();
+    else titlePan.play();
+  }
+  visual.settled = false;
+  canvasDirty = true;
+  if (!reduced) scheduleLyricPrep();
+}
+// Keep fractional deadlines across refreshes (e.g. 45 fps on a 144 Hz
+// display). Skip missed frames, never replay them or slow the audio clock.
+// All animation callbacks in the same vsync share one decision.
+function renderDue(now) {
+  if (!renderInterval) return true;
+  if (now === lastVsync) return due;
+  lastVsync = now;
+  due = now + .5 >= nextRender;
+  if (due) {
+    if (now - nextRender >= renderInterval) nextRender = now;
+    nextRender += renderInterval;
+  }
+  return due;
+}
 function getActivityLevel() { return activityLevel; }
 function requestPaint() {
   if (activityLevel !== 'hidden' && !frameRequest) frameRequest = requestAnimationFrame(frame);
@@ -713,7 +764,7 @@ function syncActivity(s) {
   setArtActivityLevel(level);
   setLyricActivityLevel(level);
   if (level === 'hidden') {
-    scrubTrail = null;
+    scrubTrail = hoverTrail = null;
     releaseIntro?.();
     cancelAnimationFrame(frameRequest);
     frameRequest = 0;
@@ -838,9 +889,13 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
   }
   const now = performance.now();
   const sameTrack = track?.id === s.track?.id && prev?.index === s.index;
+  if (!sameTrack || !!prev?.queueFinished !== !!s.queueFinished) {
+    endGlowAt = s.queueFinished && canMove() ? now : -Infinity;
+    waveDirty = true;
+  }
   if (!sameTrack) {
     cancelScrub();
-    scrubTrail = null;
+    scrubTrail = hoverTrail = null;
     pendingSeek = null;
   }
   // A delayed poll can trail the animation clock by a few milliseconds. Hold
@@ -850,6 +905,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
     : 0;
   state = s;
   if (activity === activityRevision) syncActivity(s);
+  if (!!prev?.gpuBusy !== !!s.gpuBusy && cfg.adaptiveGpu !== false) syncRenderBudget();
   if (s.mini) syncMini(s.mini);
   const heartChanged = sameTrack && track && track.favorite !== s.track.favorite;
   const albumChanged = track?.albumKey !== s.track?.albumKey;
@@ -1050,6 +1106,7 @@ const deckTitleSize = new ResizeObserver(() => {
     {transform:'none'}, {transform:'none', offset:pause / duration},
     {transform:end, offset:1 - pause / duration}, {transform:end},
   ], {duration, direction:'alternate', iterations:Infinity});
+  if (reduceGraphics()) titlePan.pause();
 });
 function deckTrack(onHome = surface.className === 'home') {
   let box = $('#deckTrack');
@@ -1605,7 +1662,7 @@ function useAction(el, e) {
   }
   if (act === 'mute') {
     if (cfg.volume) window.prevVol = cfg.volume;
-    return configure({ volume: cfg.volume ? 0 : window.prevVol || 0.4 });
+    return adjustVolume(cfg.volume ? 0 : window.prevVol || 0.4, true);
   }
   if (act === 'back') return back();
   if (actions[act]) return actions[act](el, t, key, e);
@@ -1763,29 +1820,58 @@ addEventListener('resize', () => {
 const wave = $('#wave'),
   wc = $('canvas', wave),
   waveHint = $('output', wave);
+// Share one reversible fade between the lyric halos, chrome and canvas. The
+// requested transport state stays stable while a seek buffers, and does not
+// wait for the audio fade to finish. Keep the actual text and controls opaque.
+const litSurfaces = [listening, $('#bar'), $('#deck')];
+let playLight = 1, lightPhase, lightTick;
+function updatePlayLight(now) {
+  const target = Number(playRequested(state));
+  if (lightPhase !== target) {
+    if (lightPhase == null || !canMove() || !document.body.classList.contains('ambientView')) {
+      lightPhase = target;
+    } else {
+      lightPhase = clamp(lightPhase + Math.max(0, now - lightTick) / (target ? 750 : -1300));
+    }
+  }
+  lightTick = now;
+  const gain = Math.round(lightPhase * lightPhase * (3 - 2 * lightPhase) * 1000) / 1000;
+  if (gain === playLight) return false;
+  playLight = gain;
+  for (const surface of litSurfaces) surface.style.setProperty('--play-light', gain);
+  return true;
+}
 // One expiry per waveform column. Only pointer travel writes light, so a
 // seek, a new track or a delayed playback response cannot draw a streak.
-const trailLife = 600;
-let scrubTrail = null;
-function traceScrub(fraction) {
-  const time = performance.now(), previous = scrub.movedAt;
-  scrub.movedAt = time;
-  if (previous == null || !canMove() || !document.body.classList.contains('ambientView')) return;
-  const width = scrub.bounds.width, from = scrub.position / scrub.duration;
+let scrubTrail = null, hoverTrail = null, hoverTick;
+const endGlowDuration = 1150;
+let endGlowAt = -Infinity;
+function traceWave(fraction, width) {
+  const time = performance.now();
+  const previous = scrub ? scrub.movedAt : hoverTick;
+  const from = scrub ? scrub.position / scrub.duration : hoverPos;
+  if (scrub) scrub.movedAt = time;
+  else hoverTick = time;
+  if (previous == null || from == null || !canMove() || !document.body.classList.contains('ambientView')) return;
   const distance = Math.abs(fraction - from) * width;
   if (!distance) return;
   const dt = clamp(time - previous, 4, 50);
-  const strength = clamp((distance / dt - .14) / .9);
+  // Even a slow hover leaves a soft, short preview. A drag gets the longer,
+  // brighter streak only at speed. Neither erases the other's fading tail.
+  const strength = scrub ? clamp((distance / dt - .14) / .9) : .72 + .28 * clamp(distance / dt);
   if (!strength) return;
   const n = Math.max(1, Math.floor(width / 4));
-  if (!scrubTrail || scrubTrail.until.length !== n) {
-    scrubTrail = {until: new Float64Array(n), advance: 0, end: 0};
+  let trail = scrub ? scrubTrail : hoverTrail;
+  if (!trail || trail.until.length !== n) {
+    trail = {until: new Float64Array(n), advance: 0, end: 0, life: scrub ? 600 : 420};
+    if (scrub) scrubTrail = trail;
+    else hoverTrail = trail;
   }
-  const trail = scrubTrail;
   // Age very fast sweeps by distance too, keeping the light local on 4K.
-  const span = Math.max(dt, distance * trailLife / clamp(width * .42, 140, 420));
+  const reach = scrub ? clamp(width * .42, 140, 420) : clamp(width * .24, 90, 200);
+  const span = Math.max(dt, distance * trail.life / reach);
   trail.advance += span - dt;
-  const expiry = time + trailLife * strength;
+  const expiry = time + trail.life * strength;
   trail.end = Math.max(trail.end, expiry);
   const start = Math.min(n - 1, Math.floor(from * n));
   const end = Math.min(n - 1, Math.floor(fraction * n));
@@ -1811,7 +1897,7 @@ function syncProgressStyle() {
   wave.classList.toggle('lineProgress', !!target);
   waveDirty = true;
 }
-function drawProgressLine(c, progress, duration, tint, amount, thickness, width) {
+function drawProgressLine(c, progress, duration, tint, amount, thickness, width, glow) {
   const height = wc.height;
   const top = Math.floor((height - thickness) / 2), mid = top + thickness / 2;
   const position = progress * width;
@@ -1837,7 +1923,8 @@ function drawProgressLine(c, progress, duration, tint, amount, thickness, width)
     c.arc(x, mid, radius, 0, 2 * Math.PI);
     c.fillStyle = '#fff';
     c.shadowColor = tint;
-    c.shadowBlur = 8 * devicePixelRatio;
+    c.shadowBlur = 8 * devicePixelRatio * glow;
+    c.globalAlpha *= .65 + .35 * glow;
     c.fill();
   }
   c.restore();
@@ -1894,12 +1981,22 @@ function waveform(pos, dur) {
     x = now * w,
     tint = glass === 0 ? signal : glass === 1 ? '#f5f4ff' : mixChannels(channels(signal), [245,244,255], glass);
   const time = performance.now();
-  if (scrubTrail && (time >= scrubTrail.end || !glass || !dur || !canMove())) scrubTrail = null;
-  const trail = scrubTrail, trailTime = time + (trail?.advance || 0);
-  const afterglow = i => {
-    const remaining = clamp((trail.until[i] - trailTime) / trailLife);
+  // A queue ending has its own fade in both skins. Combine the two limits
+  // without double-dimming the last beat. Pointer feedback stays independent.
+  const fade = state?.queueFinished && !scrub && !pendingSeek
+    ? cfg.motion ? clamp((time - endGlowAt) / endGlowDuration) : 1
+    : 0;
+  const glow = Math.min(1 - fade * fade * (3 - 2 * fade), 1 - glass * (1 - playLight));
+  const expired = trail => time >= trail.end || !glass || !dur || !canMove() || trail.until.length !== n;
+  if (scrubTrail && expired(scrubTrail)) scrubTrail = null;
+  if (hoverTrail && expired(hoverTrail)) hoverTrail = null;
+  const trail = scrubTrail || hoverTrail;
+  const residual = (path, i) => {
+    if (!path) return 0;
+    const remaining = clamp((path.until[i] - time - path.advance) / path.life);
     return remaining * remaining * (2 - remaining);
   };
+  const afterglow = i => Math.max(residual(scrubTrail, i), .6 * residual(hoverTrail, i));
   let played = tint;
   if (glass && dur && (line < 1 || trail)) {
     // Share the playhead's soft halo with the fading path in both styles.
@@ -1923,7 +2020,7 @@ function waveform(pos, dur) {
         c.restore();
       }
     }
-    c.globalAlpha = glass * (1 - line);
+    c.globalAlpha = glass * (1 - line) * glow;
     c.fillRect(-h / 2, -h / 2, h, h);
     c.restore();
   }
@@ -1955,8 +2052,8 @@ function waveform(pos, dur) {
     // into the next bar as it approaches the cursor instead of snapping by 4px.
     const distance = cursor - i;
     const falloff = glass && dur ? clamp(1 - (distance < 0 ? -distance : distance / 4.5)) : 0;
-    const residue = trail ? .68 * afterglow(Math.floor(i * trail.until.length / n)) : 0;
-    const light = glass * Math.max(falloff * falloff * (3 - 2 * falloff), residue);
+    const residue = trail ? .68 * afterglow(i) : 0;
+    const light = glass * Math.max(glow * falloff * falloff * (3 - 2 * falloff), residue);
     const height = Math.max(3 + 3 * light, Math.round(peak ** 1.65 * (h - 8 - 6 * glass)));
     c.globalAlpha = (1 - line * line) * (before?.length ? 1 : clamp(2 * blend + .25 - i / n, .12, 1));
     c.fillStyle = distance >= 0 ? played : hoverPos != null && i / n < hoverPos
@@ -1978,7 +2075,7 @@ function waveform(pos, dur) {
     c.fillRect((state.loop[0] / dur) * trackWidth, inset,
       ((state.loop[1] - state.loop[0]) / dur) * trackWidth, wc.height - 2 * inset);
   }
-  if (line > 0) drawProgressLine(c, now, dur, tint, line, thickness, trackWidth);
+  if (line > 0) drawProgressLine(c, now, dur, tint, line, thickness, trackWidth, glow);
   if (!dur || glass === 1 || line === 1) return;
   // Retract the classic marker as its light transfers to the waveform.
   const flat = Math.max(1, Math.round(2 * d));
@@ -2002,7 +2099,8 @@ function waveform(pos, dur) {
 function frame(now) {
   frameRequest = 0;
   requestPaint();
-  if (!state || document.hidden || activityLevel === 'hidden') return;
+  if (!state || document.hidden || activityLevel === 'hidden' || !renderDue(now)) return;
+  const lightChanged = updatePlayLight(now);
   if (linePhase !== lineTarget) {
     const step = Math.max(0, now - lineTick) / 380;
     linePhase = clamp(linePhase + (lineTarget ? step : -step));
@@ -2010,17 +2108,19 @@ function frame(now) {
     waveDirty = true;
   }
   if (chromeMotion) waveDirty = true;
+  const ending = cfg.motion && now < deckHiddenAt && lastPaint < endGlowAt + endGlowDuration;
   let position = currentTime(),
     duration = scrub?.duration ?? trackDuration();
   if (
     !canvasDirty &&
     !waveDirty &&
-    !scrubTrail &&
+    !lightChanged && !scrubTrail && !hoverTrail &&
+    !ending &&
     !(visual.waveStart && cfg.motion && now < visual.waveStart + 480) &&
     (visual.settled || (view !== 'home' && view !== 'immersive')) &&
     !clockRunning(state) &&
     position === prevTime &&
-    now - lastPaint < 450
+    (now >= deckHiddenAt || now - lastPaint < 450)
   )
     return;
   if (view === 'immersive' && $('#verses')) syncLines(position);
@@ -2043,7 +2143,8 @@ function frame(now) {
       waveHint.style.left = hoverPos * 100 + '%';
     }
   }
-  if (now < deckHiddenAt && (canvasDirty || waveDirty || scrubTrail || now - lastPaint > 35)) {
+  if (now < deckHiddenAt && (canvasDirty || waveDirty || lightChanged || scrubTrail || hoverTrail ||
+      now - lastPaint > (reduceGraphics() ? 75 : ending ? 16 : 35))) {
     waveform(position, duration);
     lastPaint = now;
   }
@@ -2055,11 +2156,10 @@ function hoverWave(e) {
   if (!track || (scrub && e.pointerId !== scrub.id)) return;
   const b = scrub?.bounds ?? wave.getBoundingClientRect();
   if (!b.width) return;
-  hoverPos = clamp((e.clientX - b.left) / b.width);
-  if (scrub) {
-    traceScrub(hoverPos);
-    scrub.position = hoverPos * scrub.duration;
-  }
+  const next = clamp((e.clientX - b.left) / b.width);
+  if (scrub || (e.pointerType === 'mouse' && !e.buttons)) traceWave(next, b.width);
+  hoverPos = next;
+  if (scrub) scrub.position = hoverPos * scrub.duration;
   waveDirty = true;
 }
 function cancelScrub(keepHover = false, committed = false) {
@@ -2127,6 +2227,7 @@ async function boot() {
   }
   cfg = init.settings;
   installedTranslations = init.installedTranslations || [];
+  deepseekKeySet = !!init.deepseekKeySet;
   // A development refresh can pair the new UI with the previous Python host.
   artistPortraitsAvailable = !window.otoraDev || !!init.artistPortraits || 'artistPhotos' in cfg;
   AlbumColors.restore(init.albumAccents);
@@ -2136,6 +2237,9 @@ async function boot() {
   cfg.autoHideLyrics ??= true;
   cfg.lyricCountIn ??= true;
   cfg.autoBrightness ??= true;
+  cfg.ambientDimming ??= true;
+  cfg.adaptiveGpu ??= true;
+  cfg.adaptiveFps ??= 60;
   cfg.lyricBrightness ??= 44;
   cfg.ambientPulse ??= 125;
   cfg.ambientRichness ??= 100;
@@ -2149,6 +2253,7 @@ async function boot() {
   cfg.hideLyricCredits ??= true;
   summary = init.summary;
   state = init.state;
+  if (reduceGraphics()) syncRenderBudget();
   buildChrome();
   syncTheme();
   applyStatus(init.state);
@@ -2166,29 +2271,40 @@ async function boot() {
 window.addEventListener('pywebviewready', boot);
 addEventListener('DOMContentLoaded', boot);
 
+function ambientAtRest(light, live, strength) {
+  if (!live) return !cfg.motion || !cfg.spectrum || light.rest === 1;
+  // Keep listening for a new signal even after the shader has stopped.
+  if (light.rest === 1) return AmbientLight.isSilent(state.spectrum, state.peak, true);
+  return !strength && !AmbientLight.isSilent(state.spectrum, state.peak);
+}
 function paintLight(now) {
   if (!cfg.spectrum || Artwork.pending || !visual.light || visual.fault) return true;
   const strength = cfg.motion ? cfg.ambientPulse / 100 : 0;
   const richness = cfg.ambientRichness / 100;
-  if (!canvasDirty && !strength && visual.settled) return true;
+  // A seek can temporarily stop the decoder without a pause request.
+  const reduced = reduceGraphics(), live = !!cfg.motion && playRequested(state);
+  if (!visual.primeLight && !canvasDirty && visual.settled &&
+      ambientAtRest(visual.light, live, strength)) return true;
   // Opening primes the light synchronously. The following animation frame
   // and the accent tween also dirty the controls, but the shader uses only
   // the artwork, never that animated accent.
-  const live = clockRunning(state) && strength > 0;
   if (!visual.primeLight && strength === visual.lastStrength &&
-      richness === visual.lastRichness && now - visual.lastLight < 32) {
+      richness === visual.lastRichness && visual.lastReduced === reduced &&
+      now - visual.lastLight < (reduced ? 76 : 32)) {
     const first = visual.lightPrimed;
     if (first && first.motion === cfg.motion && first.live === live &&
-        first.pixels === Artwork.pixels && lightCanvas.style.opacity === '0.9') return !live;
+        first.pixels === Artwork.pixels && lightCanvas.style.opacity === '0.9') return first.settled;
     if (!canvasDirty || (cfg.motion && signal !== visual.lightSignal)) return false;
   }
   visual.lastLight = now;
   visual.lastStrength = strength;
   visual.lastRichness = richness;
+  visual.lastReduced = reduced;
   try {
     const settled = visual.light.render(cfg.motion ? now / 1000 : 0,
-      live ? state.spectrum : null, live ? state.peak : 0, Artwork.pixels, visual.primeLight, strength, richness);
-    visual.lightPrimed = visual.primeLight && { motion: cfg.motion, live, pixels: Artwork.pixels };
+      live ? state.spectrum : null, live ? state.peak : 0, Artwork.pixels, visual.primeLight, strength, richness, reduced);
+    syncAmbientShade(lightCanvas, visual.light.rest);
+    visual.lightPrimed = visual.primeLight && { motion: cfg.motion, live, pixels: Artwork.pixels, settled };
     visual.lightSignal = signal;
     visual.primeLight = false;
     if (lightCanvas.style.opacity !== '0.9') lightCanvas.style.opacity = .9;
@@ -2247,7 +2363,8 @@ function audioPaint(now, position) {
   }
   // Spectrum samples arrive every 75 ms. Smooth between them at ~30 fps,
   // even on high-refresh monitors, and leave static canvases untouched.
-  if (!canvasDirty && (!cfg.spectrum || !cfg.motion || now - visual.last < 32)) return;
+  const reduced = reduceGraphics();
+  if (!canvasDirty && (!cfg.spectrum || !cfg.motion || now - visual.last < (reduced ? 76 : 32))) return;
   const el = full ? $('#field') : $('#meter');
   if (!el) return;
   if (!cfg.spectrum) {
@@ -2260,7 +2377,7 @@ function audioPaint(now, position) {
   }
   const w = el.clientWidth,
     h = el.clientHeight,
-    d = Math.min(devicePixelRatio, 2),
+    d = Math.min(devicePixelRatio, reduced ? 1 : 2),
     ctx = el.getContext('2d');
   if (w < 5 || h < 5) {
     visual.settled = true;

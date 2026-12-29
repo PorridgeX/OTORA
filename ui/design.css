@@ -1213,7 +1213,7 @@ body > .art.large {
 }
 #wave:hover::before { opacity: 1; }
 #wave.lineProgress::before { opacity: 0; }
-#wave output {
+#wave output, #volumePop span {
   position: absolute;
   pointer-events: none;
   white-space: nowrap;
@@ -1231,7 +1231,7 @@ body > .art.large {
   /* Keep left locked to the pointer while the label lifts off the timeline. */
   transition: opacity .15s ease-out, transform .21s var(--ease), display .15s allow-discrete;
 }
-#wave output[hidden] {
+#wave output[hidden], :where(#volumeControl:not(:hover, :has(#volume:is(:active, :focus-visible)))) #volumePop span {
   opacity: 0;
   transform: translate(-50%, 6px) scale(.92);
   transition-duration: .13s;
@@ -1249,8 +1249,14 @@ body > .art.large {
 #utility {
   gap: 4px;
 }
-#volumeControl, #volumePop { display: contents; }
-#volumePop span { display: none; }
+#volumeControl { display: contents; }
+#volumePop { position: relative; margin: 0 2px; }
+#volumePop span {
+  min-width: 3.75em;
+  left: var(--level);
+  bottom: calc(50% + 30px);
+}
+#volume:focus-visible { outline: 1px dashed #ffffff80; outline-offset: 2px; }
 input[type='range'] {
   cursor: pointer;
   accent-color: var(--signal);
@@ -1263,9 +1269,10 @@ input[type='range'] {
 #volume {
   --fill: color-mix(in srgb, #fafbff calc(var(--glass-mix) * 100%), var(--track-accent));
   width: clamp(56px, 6.5vw, 110px);
-  height: 4px;
+  height: 28px;
+  margin: 0;
   appearance: none;
-  background: linear-gradient(to right, var(--fill) var(--at), #ffffff42 var(--at));
+  background: linear-gradient(to right, var(--fill) var(--at), #ffffff42 var(--at)) center / 100% 4px no-repeat;
 }
 #volume::-webkit-slider-thumb {
   appearance: none;
@@ -1587,6 +1594,7 @@ input[type='range'] {
   animation-iteration-count: infinite;
   animation-direction: alternate;
 }
+.gpuLimited .playing .levels b { animation-play-state: paused; }
 @keyframes bounce {
   0% {
     height: 20%;
@@ -2882,6 +2890,7 @@ input[type='range'] {
   }
   #volumePop {
     display: grid;
+    margin: 0;
     justify-items: center;
     gap: 10px;
     position: absolute;
@@ -2914,7 +2923,17 @@ input[type='range'] {
   }
   #deck:has(#volumeControl.open) { z-index: 10; }
   #volumeControl.open .ib { color: var(--signal); background: #ffffff12; }
-  #volumePop span { display: block; font: 650 12px/16px var(--sans); color: var(--signal); }
+  #volumePop span {
+    position: static;
+    min-width: 0;
+    background: none;
+    padding: 0;
+    box-shadow: none;
+    opacity: 1;
+    transform: none;
+    font: 650 12px/16px var(--sans);
+    color: var(--signal);
+  }
   #volume {
     writing-mode: vertical-lr;
     direction: rtl;
@@ -2924,7 +2943,6 @@ input[type='range'] {
     height: clamp(110px, 17vh, 170px);
     background: linear-gradient(to top, var(--fill) var(--at), #ffffff42 var(--at)) center / 4px 100% no-repeat;
   }
-  #volume:focus-visible { outline: 1px dashed #ffffff80; outline-offset: 2px; }
   #volume::-webkit-slider-thumb { width: 15px; height: 6px; }
   .ambientView #volumePop::before {
     background: linear-gradient(#272834a6, #10121ccc);

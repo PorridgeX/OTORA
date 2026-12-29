@@ -4,6 +4,7 @@
 // button, the gap and the flyout share a single pointer boundary.
 function bindDeckVolume() {
   const group = $('#volumeControl'), volume = $('#volume');
+  bindVolumeRange(group, volume, renderDue);
   const open = () => {
     if (portraitWindow.matches) group.classList.add('open');
   };

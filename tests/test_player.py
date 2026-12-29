@@ -319,6 +319,41 @@ class PlayerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.player.update({key: bad})
 
+    def test_background_dimming_and_gpu_governor_are_independent(self):
+        for key in ("ambientDimming", "adaptiveGpu"):
+            self.assertIs(self.player.settings[key], True)
+            with self.assertRaises(ValueError):
+                self.player.update({key: 1})
+            self.player.update({key: False})
+            self.assertIs(self.reopen().settings[key], False)
+        self.assertTrue(self.player.settings["autoBrightness"])
+        self.assertTrue(self.player.settings["motion"])
+        self.assertTrue(self.player.settings["spectrum"])
+
+    def test_adaptive_frame_rate_persists_independently_of_gpu_switch(self):
+        self.assertEqual(self.player.settings["adaptiveFps"], 60)
+        for fps in (30, 60, 45):
+            self.player.update({"adaptiveFps": fps})
+            self.assertEqual(self.reopen().settings["adaptiveFps"], fps)
+        self.player.update({"adaptiveGpu": False})
+        self.assertEqual(self.reopen().settings["adaptiveFps"], 45)
+        for value in (True, None, "60", 45.0, 0, 24, 48, 120):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.player.update({"adaptiveGpu": True, "adaptiveFps": value})
+        self.assertFalse(self.player.settings["adaptiveGpu"])
+        self.assertEqual(self.player.settings["adaptiveFps"], 45)
+
+    def test_missing_or_invalid_saved_frame_rate_keeps_other_preferences(self):
+        for fields in ({}, {"adaptiveFps": 30.0}, {"adaptiveFps": 90}, {"adaptiveFps": "45"}):
+            with self.subTest(fields=fields):
+                self.player.close()
+                state = {"settings": {"adaptiveGpu": False, "lyricSize": 22, **fields}}
+                (self.root / "session.json").write_text(json.dumps(state), encoding="utf-8")
+                self.player = Player(self.lib, self.root, engine=Clock(), media=False)
+                self.assertEqual(self.player.settings["adaptiveFps"], 60)
+                self.assertFalse(self.player.settings["adaptiveGpu"])
+                self.assertEqual(self.player.settings["lyricSize"], 22)
+
     def test_ambient_pulse_persists_including_static_background(self):
         self.assertEqual(self.player.settings["ambientPulse"], 125)
         for percent in (200, 100, 5, 0):
@@ -847,6 +882,31 @@ class PlayerTests(unittest.TestCase):
         p = self.reopen()
         p.update(dict(shuffle=False))
         self.assertEqual((p.queue, p.index), ([self.a, self.d, self.b, self.c], 2))
+
+    def test_queue_finished_only_on_natural_exhaustion(self):
+        p = self.player
+        p.update({"repeat": "off"})
+        p.start({}, self.c)
+        self.clock.end(4.0)
+        self.assertFalse(p.status()["queueFinished"])
+        p._tick()
+        self.assertEqual(p.cur["id"], self.d)
+        self.assertFalse(p.status()["queueFinished"])
+        p.command("seek", .04)
+        self.clock.end(.04)
+        p._tick()
+        self.assertFalse(p.status()["queueFinished"])
+        p.command("play")
+        self.clock.end(.04)
+        p._tick()
+        self.assertTrue(p.status()["queueFinished"])
+        p.command("seek", .01)
+        self.assertFalse(p.status()["queueFinished"])
+        p.command("play")
+        p.update({"repeat": "all"})
+        self.clock.end(.04)
+        p._tick()
+        self.assertFalse(p.status()["queueFinished"])
 
     def test_repeat_modes_and_automatic_advance(self):
         p = self.player
