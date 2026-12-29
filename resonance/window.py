@@ -9,6 +9,8 @@ import ctypes as c
 import logging
 from ctypes.wintypes import BOOL, DWORD, HWND, LPARAM, POINT, RECT, UINT, WPARAM
 
+from .file_handoff import WM_COPYDATA, WM_REVEAL_FILES, FileHandoff
+
 
 class _MonitorInfo(c.Structure):
     _fields_ = [("size", DWORD), ("bounds", RECT), ("work", RECT), ("flags", DWORD)]
@@ -50,11 +52,16 @@ _user.SendMessageW.argtypes = [HWND, UINT, WPARAM, LPARAM]
 _user.SendMessageW.restype = LPARAM
 _user.SetWindowPos.argtypes = [HWND, HWND, c.c_int, c.c_int, c.c_int, c.c_int, UINT]
 _user.PostMessageW.argtypes = [HWND, UINT, WPARAM, LPARAM]
-_user.IsZoomed.argtypes = _user.IsIconic.argtypes = [HWND]
-_user.IsZoomed.restype = _user.IsIconic.restype = BOOL
+_user.IsZoomed.argtypes = _user.IsIconic.argtypes = _user.IsWindowVisible.argtypes = [HWND]
+_user.IsZoomed.restype = _user.IsIconic.restype = _user.IsWindowVisible.restype = BOOL
+_user.GetForegroundWindow.argtypes = []
+_user.GetForegroundWindow.restype = HWND
+_user.ShowWindow.argtypes = [HWND, c.c_int]
+_user.SetForegroundWindow.argtypes = [HWND]
 _dwm.DwmSetWindowAttribute.argtypes = [HWND, DWORD, c.c_void_p, DWORD]
 
-WM_SIZE, WM_MOVE, WM_SETTINGCHANGE = 0x0005, 0x0003, 0x001A
+WM_SIZE, WM_MOVE, WM_SHOWWINDOW, WM_SETTINGCHANGE = 0x0005, 0x0003, 0x0018, 0x001A
+WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED = 0x0046, 0x0047
 WM_GETMINMAXINFO, WM_DISPLAYCHANGE, WM_NCDESTROY = 0x0024, 0x007E, 0x0082
 WM_SYSCOMMAND, WM_DPICHANGED = 0x0112, 0x02E0
 WM_STYLECHANGING, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, HTCAPTION = 0x007C, 0x0083, 0x00A1, 2
@@ -62,6 +69,7 @@ SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 1, 2, 4
 GWL_STYLE, WS_OVERLAPPEDWINDOW, WS_POPUP = -16, 0x00CF0000, 0x80000000
 SC_SIZE, SC_MOVE, SC_MAXIMIZE, SC_RESTORE = 0xF000, 0xF010, 0xF030, 0xF120
 WM_REFIT = 0x8000 + 391  # Private WM_APP message, after the native resize finishes.
+_LOW_MEMORY_DELAY_MS = 8000
 
 
 def _monitor(hwnd, suggested=None):
@@ -105,7 +113,15 @@ def _frame_style(style, full):
 class WindowController:
     def __init__(self, window):
         self._window = window
+        self._hwnd = None
+        self._layout_paused = False
+        self._shelved = False
+        self._webview_visible = True
+        self._memory_timer = None
+        self._memory_low = False
         self.on_settings_change = None
+        self.on_open_files = None
+        self._handoff = None
         self._mode = "normal"
         self._full = self._return_max = self._pending = False
         self._callback = _proc(self._dispatch)  # Keep alive until WM_NCDESTROY.
@@ -113,7 +129,7 @@ class WindowController:
 
     def _attach(self):
         # pywebview fires before_show synchronously on the WinForms STA.
-        from System.Windows.Forms import FormStartPosition
+        from System.Windows.Forms import FormStartPosition, Timer
 
         window = self._window
         form = window.native
@@ -128,6 +144,16 @@ class WindowController:
             raise c.WinError(c.get_last_error())
         form.StartPosition = FormStartPosition.Manual
         self._layout(form._scale)
+        # All WebView2 access stays on the owner STA, even after the form is
+        # hidden to the tray. The mini player has its own WebView and lifetime.
+        timer = self._memory_timer = Timer()
+        timer.Interval = _LOW_MEMORY_DELAY_MS
+        timer.Tick += self._memory_tick
+        if self.on_open_files:
+            try:
+                self._handoff = FileHandoff(self._hwnd, self.on_open_files)
+            except OSError:
+                _log.exception("Registering Explorer file handoff")
 
     def _layout(self, scale, suggested=None):
         from System.Drawing import Size
@@ -152,8 +178,96 @@ class WindowController:
 
     def status(self):
         # The frequent audio status poll must never block on the UI thread.
-        mode = self._mode
-        return {"maximized": mode == "maximized", "fullscreen": mode == "fullscreen"}
+        mode, hwnd = self._mode, self._hwnd
+        minimized = bool(hwnd and _user.IsIconic(hwnd))
+        hidden = not hwnd or not _user.IsWindowVisible(hwnd)
+        return {
+            "maximized": mode == "maximized",
+            "fullscreen": mode == "fullscreen",
+            "minimized": minimized,
+            "hidden": hidden,
+            "foreground": not hidden and not minimized and _user.GetForegroundWindow() == hwnd,
+        }
+
+    def _dispose_memory_timer(self):
+        timer, self._memory_timer = self._memory_timer, None
+        if timer is not None:
+            timer.Dispose()
+
+    def _show_content(self, visible):
+        if self._webview_visible == visible:
+            return
+        try:
+            self._window.native.webview.Visible = visible
+            self._webview_visible = visible
+        except Exception:  # noqa: BLE001 - WinForms exceptions cannot cross the Win32 callback.
+            _log.debug("WebView2 visibility unavailable", exc_info=True)
+
+    def _window_activity(self, hwnd, *, before):
+        iconic = bool(_user.IsIconic(hwnd))
+        # A docked WebView otherwise shrinks to 0x0 while iconic. On restore
+        # Chromium can present the bare document colour before rerasterizing
+        # the page. Keep the last viewport until the form has its real bounds.
+        if before and iconic and not self._layout_paused:
+            self._window.native.SuspendLayout()
+            self._layout_paused = True
+        elif not before and not iconic and self._layout_paused:
+            self._layout_paused = False
+            self._window.native.ResumeLayout(True)
+
+        shelved = iconic or not _user.IsWindowVisible(hwnd)
+        if self._shelved == shelved:
+            return
+        self._shelved = shelved
+        self._update_memory()
+        if not shelved:
+            self._show_content(True)
+        # A retained viewport doesn't receive visibilitychange on minimize.
+        # Wake before the restore paints, without waiting on JS from the STA.
+        core = self._window.native.webview.CoreWebView2
+        if core is not None:
+            core.PostWebMessageAsString("otora:hidden" if shelved else "otora:visible")
+
+    def _memory_tick(self, sender, event):
+        if self._memory_timer is not None and sender.Enabled:
+            self._update_memory(elapsed=True)
+
+    def _update_memory(self, *, elapsed=False):
+        timer = self._memory_timer
+        if timer is None:
+            return
+        low = bool(_user.IsIconic(self._hwnd) or not _user.IsWindowVisible(self._hwnd))
+        if low == self._memory_low:
+            if timer.Enabled:
+                timer.Stop()
+            return
+        if low and not elapsed:
+            if not timer.Enabled:
+                timer.Start()
+            return
+        # Only hide the child after the grace period. Its dock layout stays
+        # suspended, so showing it again won't rebuild a zero-sized viewport.
+        if low:
+            self._show_content(False)
+        try:
+            # A low memory hint keeps JS timers, downloads and transport alive.
+            # If the SDK is still initializing, leave the timer armed to retry.
+            core = self._window.native.webview.CoreWebView2
+            if core is None:
+                if not timer.Enabled:
+                    timer.Start()
+                return
+            from Microsoft.Web.WebView2.Core import (
+                CoreWebView2MemoryUsageTargetLevel as Level,
+            )
+
+            core.MemoryUsageTargetLevel = Level.Low if low else Level.Normal
+            self._memory_low = low
+            timer.Stop()
+        except Exception:  # noqa: BLE001 - the installed WebView2 runtime can raise COM exceptions.
+            # Older installed runtimes can lack this optional SDK interface.
+            _log.debug("WebView2 memory target unavailable", exc_info=True)
+            self._dispose_memory_timer()
 
     def _record(self, zoomed=None):
         if _user.IsIconic(self._hwnd):
@@ -197,6 +311,39 @@ class WindowController:
             raise c.WinError(c.get_last_error())
 
     def _dispatch(self, hwnd, msg, wp, lp, subclass, ref):
+        if self._handoff:
+            if msg == WM_COPYDATA:
+                try:
+                    return int(self._handoff.receive(lp))
+                except Exception:  # noqa: BLE001 - never propagate an error from the window procedure.
+                    _log.exception("Receiving Explorer file handoff")
+                    return 0
+            if msg == WM_REVEAL_FILES:
+                # The tray hides the managed form. Show it on its owner STA
+                # before restoring the HWND, or the WebView can stay hidden.
+                try:
+                    form = self._window.native
+                    if not form.Visible:
+                        form.Show()
+                except Exception:  # noqa: BLE001 - never propagate across the window procedure.
+                    _log.exception("Showing player from Explorer")
+                # SW_RESTORE only when iconic, so a maximized form stays maximized.
+                _user.ShowWindow(hwnd, 9 if _user.IsIconic(hwnd) else 5)
+                _user.SetForegroundWindow(hwnd)
+                return 0
+            if msg == WM_NCDESTROY:
+                self._handoff.close()
+                self._handoff = None
+        if msg == WM_SHOWWINDOW and not wp:
+            # A tray hide removes the form itself. Hide the child first:
+            # after that WinForms reports Visible=False without notifying
+            # WebView2. Taskbar minimization keeps the form visible.
+            self._show_content(False)
+        if msg in (WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED):
+            try:
+                self._window_activity(hwnd, before=True)
+            except Exception:  # noqa: BLE001 - never propagate across the window procedure.
+                _log.debug("Preparing WebView2 visibility change", exc_info=True)
         if msg == WM_STYLECHANGING and c.c_int(wp).value == GWL_STYLE and lp:
             # WinForms may reapply its borderless CreateParams when shown.
             styles = (DWORD * 2).from_address(lp)  # STYLESTRUCT { old, new }
@@ -222,6 +369,12 @@ class WindowController:
         result = _controls.DefSubclassProc(hwnd, msg, wp, lp)
         # Let WinForms populate MINMAXINFO first, including the minimum size.
         try:
+            if msg == WM_NCDESTROY:
+                self._hwnd = None
+                self._dispose_memory_timer()
+            elif msg in (WM_SIZE, WM_WINDOWPOSCHANGED):
+                # Includes ShowWindow from the tray, even without a resize.
+                self._window_activity(hwnd, before=False)
             if msg == WM_GETMINMAXINFO and lp:
                 _max_bounds(_MinMaxInfo.from_address(lp), _monitor(hwnd), self._full)
             elif msg == WM_REFIT:

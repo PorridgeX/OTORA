@@ -15,6 +15,7 @@ hidden = [
     "webview.platforms.winforms", "webview.platforms.edgechromium", "webview.platforms.win32",
     "pystray._win32", "clr", "clr_loader.netfx", "pythonnet", "bottle", "proxy_tools",
     "av", "numpy", "sounddevice", "_sounddevice", "_sounddevice_data", "_cffi_backend",
+    "onnxruntime", "onnxruntime.capi.onnxruntime_pybind11_state",
     "winrt.runtime", "winrt.windows.foundation", "winrt.windows.foundation.collections",
     "winrt.windows.media", "winrt.windows.media.playback", "winrt.windows.storage.streams",
 ]
@@ -27,6 +28,11 @@ analysis = Analysis(
     hiddenimports=hidden,
     excludes=[
         "scipy", "matplotlib", "pandas", "pytest", "IPython", "tkinter", "_tkinter", "PIL.ImageTk",
+        # We run a pre-trained model. Skip exporters, training, quantization
+        # and their conversion-only dependencies in the pinned CPU wheel.
+        "onnxruntime.tools", "onnxruntime.datasets", "onnxruntime.training", "onnxruntime.transformers",
+        "onnxruntime.quantization", "onnxruntime.backend", "onnx", "torch", "sympy", "ml_dtypes",
+        "flatbuffers", "google.protobuf",
         "PySide6", "PySide2", "PyQt6", "PyQt5", "qtpy", "cefpython3", "gi", "objc", "AppKit",
         "webview.platforms.android", "webview.platforms.cocoa", "webview.platforms.gtk",
         "webview.platforms.cef", "webview.platforms.qt", "pystray._darwin", "pystray._gtk",
@@ -38,6 +44,10 @@ analysis = Analysis(
 
 def include_file(entry):
     name = entry[0].replace("\\", "/").lower()
+    # The 1.32.0 Windows CPU .pyd already contains the inference engine.
+    # Keep its providers_shared.dll but skip the duplicate standalone C API.
+    if name in ("onnxruntime/capi/onnxruntime.dll", "onnxruntime.dll"):
+        return False
     if name.startswith("_sounddevice_data/portaudio-binaries/libportaudio"):
         return name.endswith("/libportaudio64bit.dll")
     # EdgeChromium explicitly probes all three win-* native loader directories.

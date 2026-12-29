@@ -414,15 +414,36 @@
       glow(4, .52+.17*Math.cos(t*.73), .54+.21*Math.sin(t*.89-.9), .5*mid);
     }
 
+    // Only on retirement. Preserve the light field (no UI or artwork) at
+    // thumbnail size, then release the entire WebGL context as usual.
+    freezeInto(still) {
+      const {canvas, gl} = this;
+      if (!canvas || this.lost || !this.colors || !canvas.width || !canvas.height) return false;
+      const scale = Math.min(1, 192 / Math.max(canvas.width, canvas.height));
+      still.width = Math.max(1, Math.round(canvas.width * scale));
+      still.height = Math.max(1, Math.round(canvas.height * scale));
+      const ctx = still.getContext('2d', {willReadFrequently: true});
+      if (!ctx) return false;
+      // preserveDrawingBuffer is off. Re-issue the last draw with the same
+      // uniforms before copying, without advancing the pulse or music clock.
+      if (gl) gl.drawArrays(gl.TRIANGLES, 0, 3);
+      ctx.drawImage(canvas, 0, 0, still.width, still.height);
+      return true;
+    }
+
     dispose() {
       if (!this.canvas) return;
       this.canvas.removeEventListener('webglcontextlost', this.onLoss);
       this.canvas.removeEventListener('webglcontextrestored', this.onRestore);
+      // A detached canvas still owns its swap chain. This renderer and its
+      // canvas are retired together, so no listener should restore this one.
+      this.canvas.width = this.canvas.height = 1;
       if (this.gl) {
         this.gl.useProgram(null);
         this.gl.bindTexture(this.gl.TEXTURE_2D, null);
         this.gl.deleteTexture(this.noise);
         this.gl.deleteProgram(this.pass);
+        this.gl.getExtension('WEBGL_lose_context')?.loseContext();
       }
       this.gl = this.canvas = this.pass = this.noise = this.uniform = this.samples = null;
       this.ctx = null;

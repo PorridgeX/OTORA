@@ -1191,10 +1191,13 @@ body > .art.large {
   touch-action: none;
 }
 #wave canvas {
+  /* Leave room for the bloom on both sides of the seekable track.
+     The widest glow has radius 0.775 × the 50px deck waveform. */
+  --bleed: 40px;
   position: absolute;
-  inset: 0;
+  inset: 0 auto 0 calc(-1 * var(--bleed));
   pointer-events: none;
-  width: 100%;
+  width: calc(100% + 2 * var(--bleed));
   height: 100%;
   display: block;
 }

@@ -1,7 +1,9 @@
 """Read-only local input shared by playback and audio analysis."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
+
+from .bili_buffer import buffer_for
 
 
 def _missing_end_flag(stream):
@@ -47,8 +49,13 @@ class _MarkedInput:
 
 
 @contextmanager
-def open_audio(path):
+def open_audio(path, *, cancelled=None):
     path = Path(path)
+    buffer = buffer_for(path)
+    if buffer is not None:
+        with closing(buffer.reader(cancelled)) as stream:
+            yield stream
+        return
     with path.open("rb") as stream:
         if path.suffix.lower() == ".flac":
             position = _missing_end_flag(stream)

@@ -54,7 +54,7 @@ def _bands(samples: np.ndarray) -> np.ndarray:
     return bands
 
 
-def _decode(path: str) -> tuple[np.ndarray, float]:
+def _decode(path: str, active=None) -> tuple[np.ndarray, float]:
     with (
         open_audio(path) as source,
         av.open(source, options={"protocol_whitelist": "pipe,fd"}, metadata_errors="replace") as audio,
@@ -71,6 +71,8 @@ def _decode(path: str) -> tuple[np.ndarray, float]:
         tail = np.zeros((2, _HOP), dtype=np.float32)
         for frame in chain(audio.decode(stream), (None,)):
             for block in converter.resample(frame):
+                if active is not None and not active():
+                    raise ValueError("歌词分析已取消。")
                 total += block.samples
                 if total > _RATE * _MAX_SECONDS:
                     raise ValueError("歌曲超过 20 分钟，请手动校准。")
@@ -203,7 +205,38 @@ def _repeat_offset(corr, period, distance):
     return None
 
 
-def _match(lines: list[str], bands: np.ndarray) -> list[float]:
+def _vocal_motion(bands: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """Find sustained changes in spectral shape, not just changes in loudness."""
+    if len(bands) < 2 * _FPS or not np.isfinite(bands).all():
+        return None
+    energy = np.linalg.norm(bands, axis=1)
+    scale = np.percentile(energy, 95)
+    if scale < 1e-5:
+        return None
+    shape = bands / np.maximum(energy, 1e-5)[:, None]
+    spread = shape.sum(axis=1)
+    # A held instrument often occupies one narrow band. Percussion can
+    # occupy almost every band, but rarely sustains changing formants.
+    audible = energy > max(0.025 * scale, 1e-5)
+    varied = (spread > 1.65) & (spread < 4.4) & (np.linalg.norm(shape[:, 10:], axis=1) > 0.08)
+    similarity = np.einsum("ij,ij->i", shape[3:], shape[:-3])
+    changing = np.clip((0.985 - similarity) / 0.085, 0, 1)
+    moving = np.r_[0., 0., 0., changing * varied[3:] * audible[3:] * audible[:-3]]
+    motion = np.convolve(moving, np.ones(23) / 23, mode="same")
+    level = np.minimum(energy / scale, 1)
+    # Require evidence over a full phrase, with extra room for soft initial
+    # consonants and a held final. Do not edit the bands shared with word cues.
+    confidence = np.convolve(motion * (level > 0.1), np.ones(61) / 61, mode="same")
+    voiced = np.flatnonzero(confidence >= max(0.06, np.percentile(confidence, 85) * 0.37))
+    if len(voiced) < max(count * 6, 0.07 * len(bands)):
+        return None
+    left, right = max(0, voiced[0] - 25), min(len(bands), voiced[-1] + 32)
+    trimmed = np.zeros_like(bands)
+    trimmed[left:right] = bands[left:right]
+    return trimmed, motion * np.sqrt(level)
+
+
+def _path(lines: list[str], bands: np.ndarray, motion=None) -> tuple[list[float], bool]:
     frames, rewards, progress = _onsets(bands)
     n = len(lines)
     if len(frames) < n or progress[-1] < 0.12 * n:
@@ -230,6 +263,19 @@ def _match(lines: list[str], bands: np.ndarray) -> list[float]:
         scores = rewards
     targets = np.r_[0, expected.cumsum()] * (length / expected.sum())
     average = length / n
+    if motion is not None:
+        # Prefer a new, changing sound after a breath over a louder drum hit.
+        active = np.r_[0, np.cumsum(motion)]
+        before = active[frames] - active[np.maximum(0, frames - 20)]
+        after = active[np.minimum(len(motion), frames + 20)] - active[frames]
+        scores += (0.4 if pulse else 1.2) * (after - before) / 20
+        # An accompaniment period can be a beat or a subdivision rather than
+        # a sung phrase. Bound accumulated drift with a second, independent
+        # clock based on audible time and approximate syllable count.
+        clock = np.cumsum(np.minimum(np.diff(progress) * _FPS * 2, 1))
+        sung = clock[frames] * n / clock[-1]
+        units = np.sqrt(weights)
+        anchors = np.r_[0, units.cumsum()[:-1]] * n / units.sum()
 
     # Viterbi over possible line starts. Bound the search around each line's
     # expected progress so work stays linear in the number of lyric lines.
@@ -266,7 +312,10 @@ def _match(lines: list[str], bands: np.ndarray) -> list[float]:
                 distance = frames[choices] - (first[line] + offset)
                 cost -= 2.4 * np.exp(-(distance / (0.5 * _FPS)) ** 2)
             first.setdefault(line, frames[choices[cost.argmin()]])
-        cost += (0.003 if pulse else 0.08 / average) * np.abs(here - targets[i]) - scores[choices]
+        if motion is not None:
+            cost += 0.2 * np.abs(sung[choices] - anchors[i]) - scores[choices]
+        else:
+            cost += (0.003 if pulse else 0.08 / average) * np.abs(here - targets[i]) - scores[choices]
         path.append((choices, parent))
 
     if pulse:
@@ -276,12 +325,40 @@ def _match(lines: list[str], bands: np.ndarray) -> list[float]:
     best = cost.argmin()
     if not np.isfinite(cost[best]):
         raise ValueError(_UNCLEAR)
-    result = []
+    chosen = []
     for choices, parent in reversed(path):
-        result.append(int(frames[choices[best]]) / _FPS)
+        chosen.append(choices[best])
         if parent is not None:
             best = parent[best]
-    return result[::-1]
+    # Keep the existing beat path when it independently explains the line
+    # count, or when the selected attacks consistently follow strong breaths.
+    stable = pulse is not None and (
+        abs(length / n - 1) <= 0.05
+        or (np.mean(rewards[chosen]) > 2 and np.mean(rise[keep][chosen]) > 0.35)
+    )
+    return [int(frames[i]) / _FPS for i in reversed(chosen)], bool(stable)
+
+
+def _match(lines: list[str], bands: np.ndarray) -> list[float]:
+    from .mandarin import is_mandarin
+
+    starts, stable = _path(lines, bands)
+    if not is_mandarin(lines):
+        return starts
+    estimate = _vocal_motion(bands, len(lines))
+    if estimate is None:
+        return starts
+    trimmed, motion = estimate
+    first = round(starts[0] * _FPS)
+    # Even a strong beat may be the intro if the entire first phrase has
+    # virtually no spectral movement. Otherwise keep a convincing beat path.
+    if stable and motion[first:first + 75].max() > 0.03:
+        return starts
+    try:
+        return _path(lines, trimmed, motion)[0]
+    except ValueError:
+        # A quiet singer can be missed by the extra spectral check.
+        return starts
 
 
 _CREDIT = re.compile(
@@ -301,14 +378,14 @@ def _intro(lines):
     return start if start < len(lines) else 0
 
 
-def audio_features(path: str, duration: float) -> np.ndarray:
+def audio_features(path: str, duration: float, *, active=None) -> np.ndarray:
     """Decode once per analysis, shared by phrase and syllable alignment."""
     if duration > _MAX_SECONDS:
         raise ValueError("歌曲超过 20 分钟，请手动校准。")
     try:
         if not Path(path).is_file():
             raise ValueError("找不到本地音频文件。")
-        bands, seconds = _decode(path)
+        bands, seconds = _decode(path, active)
     except (OSError, av.FFmpegError, TypeError, ArithmeticError, LookupError, RuntimeError) as exc:
         raise ValueError("无法读取本地音频，请检查文件是否可播放。") from exc
     if duration and abs(seconds - duration) > max(0.5, 0.02 * duration):

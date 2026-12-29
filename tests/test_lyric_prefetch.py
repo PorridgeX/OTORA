@@ -1,0 +1,199 @@
+"""Offline queue prefetch through the real player, lyric sources and desktop bridge."""
+
+import json
+import unittest
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import patch
+
+from resonance.api import DesktopAPI
+from resonance.library import Library
+from resonance.lyric_alignment import audio_features
+from resonance.player import Player
+from tests.test_player import Clock
+
+_SCORE = "[00:01]甲乙\n[00:04]丙丁"
+
+
+def estimates(lines, frames, duration, *, offset):
+    return [[{"text": row["text"], "start": row["start"], "end": row["start"] + .3}] for row in lines]
+
+
+class PrefetchTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        folder = self.home / "songs"
+        folder.mkdir()
+        for name in "abcdef":
+            with wave.open(str(folder / f"{name}.wav"), "wb") as wav:
+                wav.setparams((1, 2, 8000, 0, "NONE", ""))
+                wav.writeframes(bytes(16000 * 8))
+            (folder / f"{name}.lrc").write_text(_SCORE, encoding="utf-8")
+        library = Library(str(self.home))
+        library.scan([folder])
+        self.enterContext(patch.object(Player, "_run", lambda p: None))
+        self.clock = Clock()
+        self.enterContext(patch("resonance.player.Engine", return_value=self.clock))
+        self.network = self.enterContext(patch("resonance.online_lyrics.HTTPSConnection", side_effect=AssertionError))
+        self.addCleanup(self.network.assert_not_called)
+        self.align = self.enterContext(patch("resonance.lyric_words.align_words", side_effect=estimates))
+        self.api = DesktopAPI(self.home, media=False)
+        self.player = self.api._player
+        self.addCleanup(self.player.close)
+        self.warm = self.api._prefetch
+        self.player.start({})
+        self.a, self.b, self.c, self.d, self.e, self.f = self.player.queue
+        self.paths = {i: Path(library.get(i)["path"]) for i in self.player.queue}
+
+    def read(self, i):
+        return self.api._call("lyrics", {"id": i})
+
+    def run_steps(self, n=5):
+        for _ in range(n):
+            self.warm.step()
+
+    def test_quiet_three_track_window_slides_without_redecoding(self):
+        self.warm.step()
+        self.align.assert_not_called()
+        self.run_steps(8)
+        self.assertIsNone(self.api._lyric_job)
+        self.assertFalse(self.player.notes)
+        self.assertEqual(self.api._lyric_revision, 0)
+        self.assertEqual(self.align.call_count, 3)
+        self.assertIn("analysisKey", self.read(self.a))
+        self.assertIn("analysisKey", self.read(self.e))
+        self.clock.splice()
+        self.player.status()
+        for i in (self.b, self.c, self.d):
+            doc = self.read(i)
+            self.assertNotIn("analysisKey", doc)
+            self.assertTrue(doc["lines"][0]["estimatedWords"])
+        self.run_steps()
+        self.assertEqual(self.align.call_count, 4)
+        self.assertNotIn("analysisKey", self.read(self.e))
+        self.assertIn("analysisKey", self.read(self.f))
+
+    def test_pause_skip_and_queue_change_retarget_before_work(self):
+        self.warm.step()
+        self.player.command("next")
+        self.warm.step()
+        self.player.command("pause")
+        self.run_steps()
+        self.align.assert_not_called()
+        self.player.command("play")
+        self.warm.step()
+        self.player.insert_album([self.f])
+        self.warm.step()
+        self.align.assert_not_called()
+        self.warm.step()
+        self.assertNotIn("analysisKey", self.read(self.f))
+        self.assertIn("analysisKey", self.read(self.c))
+        self.player.dead.set()
+        self.run_steps()
+        self.align.assert_called_once()
+
+    def test_manual_offset_preferences_and_model_installation(self):
+        self.player.notes[str(self.b)] = {"offset": .5}
+        self.player.update({"audioWordTiming": False})
+        self.run_steps()
+        self.align.assert_not_called()
+        self.player.update({"audioWordTiming": True})
+        self.run_steps(2)
+        self.assertEqual(self.align.call_args.kwargs["offset"], .5)
+        self.assertNotIn("analysisKey", self.read(self.b))
+        self.api._timing.pack.revision += 1
+        with patch.object(self.api._timing.pack, "status", return_value={"installed": True}), \
+                patch.object(self.api._timing, "_recognize", return_value=(None, {})) as model, \
+                patch("resonance.lyric_timing.is_mandarin", return_value=True):
+            self.run_steps(2)
+            model.assert_called_once()
+
+    def test_missing_score_uses_only_enabled_automatic_lookup(self):
+        self.paths[self.b].with_suffix(".lrc").unlink()
+        self.player.update({"onlineLyrics": False})
+        self.run_steps(2)
+        self.align.assert_not_called()
+
+        def lookup(track, *, background, active):
+            self.assertTrue(active() and background)
+            path = self.api._online._file(track)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps({"text": _SCORE, "source": "LRCLIB"}), encoding="utf-8")
+            return {"lyrics": self.api._online.cached(track)}
+
+        with patch.object(self.api._online, "lookup", side_effect=lookup) as search:
+            self.player.update({"onlineLyrics": True})
+            self.run_steps()
+            search.assert_called_once()
+            self.assertNotIn("analysisKey", self.read(self.b))
+
+    def test_cancel_mid_decode_and_retry_on_resume(self):
+        def interrupt(*args, active):
+            self.assertTrue(active())
+            self.player.command("pause")
+            self.assertFalse(active())
+            self.player.command("play")
+            self.assertFalse(active())
+            raise ValueError("interrupted")
+
+        with patch("resonance.lyric_alignment.audio_features", side_effect=interrupt):
+            self.run_steps(2)
+        self.assertIn("analysisKey", self.read(self.b))
+        self.assertFalse(self.api._timing.results)
+        self.run_steps(2)
+        self.assertNotIn("analysisKey", self.read(self.b))
+        with self.assertRaisesRegex(ValueError, "取消"):
+            audio_features(str(self.paths[self.b]), 8, active=lambda: False)
+
+    def test_editor_preempts_but_playback_reuses_running_job(self):
+        self.warm.step()
+        with self.warm.foreground():
+            self.run_steps()
+            self.align.assert_not_called()
+        entered, requested = Event(), Event()
+
+        def decode(*args, active):
+            entered.set()
+            self.assertTrue(requested.wait(4))
+            self.assertTrue(active())
+            return audio_features(*args, active=active)
+
+        original = self.api._timing.analyze
+
+        def incoming(*args, **kwargs):
+            if "progress" in kwargs:
+                requested.set()
+            return original(*args, **kwargs)
+
+        with patch.object(self.api._timing, "analyze", side_effect=incoming), \
+                patch("resonance.lyric_alignment.audio_features", side_effect=decode) as features, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(self.warm.step)
+            self.assertTrue(entered.wait(4))
+            self.assertIsNone(self.api._lyric_job)
+            self.player.command("next")
+            first = self.read(self.b)
+            self.assertTrue(first["prefetching"])
+            params = {"action": "auto", "id": self.b, "key": first["analysisKey"]}
+            result = self.api._call("lyricTiming", params)
+            job.result(timeout=4)
+            features.assert_called_once()
+            self.align.assert_called_once()
+            self.assertNotIn("analysisKey", result)
+            self.assertNotIn("prefetching", result)
+            self.assertTrue(result["lines"][0]["estimatedWords"])
+
+    def test_priority_cancellation_cannot_publish_partial_results(self):
+        def interrupt(*args, active):
+            with self.warm.foreground("another track"):
+                self.assertFalse(active())
+            raise ValueError("interrupted")
+
+        with patch("resonance.lyric_alignment.audio_features", side_effect=interrupt):
+            self.run_steps(2)
+        self.assertIn("analysisKey", self.read(self.b))
+        self.run_steps(2)
+        self.assertNotIn("analysisKey", self.read(self.b))

@@ -38,7 +38,8 @@ async function refreshAutomaticLyrics() {
 }
 function showLyricProgress(job) {
   if (track?.id !== job.id || (job.key ? lyrics.analysisKey !== job.key : lyrics.status !== 'loading')) return;
-  const message = {
+  const speech = /^mandarin(?::(\d+))?$/.exec(job.phase);
+  const message = speech ? '正在识别普通话歌声' + (speech[1] ? ` ${clamp(+speech[1], 0, 100)}%` : '') + '…' : {
     comparing:'正在比较相近版本的逐行时间…', lines:'正在匹配逐行时间…',
     checking:'正在核对逐行时间…', words:'正在匹配逐字时间…',
   }[job.phase];
@@ -51,6 +52,7 @@ function showLyricProgress(job) {
 function finishLyricMatch(doc) {
   if (!doc.approximate || doc.analysisKey || doc.rematching || doc.status || !doc.lines?.length) return;
   delete doc.approximate;
+  if (doc.timingWarning) return;
   const words = doc.lines.some(row => row.words?.length || row.estimatedWords?.length);
   doc.activity = '已自动应用相近歌词 · ' + (words ? '逐行与逐字同步' : doc.synced ? '逐行同步' : '纯文本');
   doc.offerVersions = true;
@@ -83,6 +85,7 @@ function scheduleLyricAlignment() {
     if (!current()) return;
     delete doc.activity;
     delete doc.analysisKey;
+    delete doc.prefetching;
     if (result && result.analysisKey !== key) {
       // A sidecar can be replaced during a decode. Schedule the new version,
       // but never repeatedly submit a rejected request for the same key.
@@ -112,7 +115,7 @@ function scheduleLyricRematch() {
       scheduleLyricAlignment();
     } else if (doc.approximate) {
       finishLyricMatch(doc);
-    } else if (cfg.onlineLyrics && !doc.offset) {
+    } else if (cfg.onlineLyrics && !doc.offset && !doc.timingWarning) {
       doc.activity = '未找到更合适的版本，已保留当前歌词';
       later('lyricFitNotice', () => {
         if (lyrics === doc && fetchSeq === seq) {
@@ -277,16 +280,86 @@ async function setLyricNetwork(enabled) {
   else clearTimeout(timers.autoLyrics);
   if (!lyrics.lines?.length) refreshLyricView();
 }
-// Reuse the renderer on repeated opens, including the software fallback.
-const lightCanvas = document.createElement('canvas');
+// Across a long absence keep only the pulse state and a thumbnail of the
+// light field. The GL context and its drawing buffers can be retired.
+let lyricActivityLevel = 'active', lyricRetired = false, suspendedPulse;
+let lightCanvas = document.createElement('canvas');
 lightCanvas.id = 'light';
+function replaceLightCanvas(next) {
+  next.id = 'light';
+  if (lightCanvas.isConnected) lightCanvas.replaceWith(next);
+  lightCanvas = next;
+}
 function prepareLight() {
-  if (!cfg.spectrum || !window.AmbientLight || visual.light || visual.fault) return;
+  if (lyricActivityLevel === 'hidden' || !cfg.spectrum || !window.AmbientLight || visual.light || visual.fault) return;
   try {
+    // Swap the small 2D still and prime the live canvas in the same turn.
+    if (suspendedPulse?.still) replaceLightCanvas(document.createElement('canvas'));
     visual.light = new AmbientLight(lightCanvas, () => { canvasDirty = true; });
+    if (suspendedPulse && suspendedPulse.id === track?.id) Object.assign(visual.light, suspendedPulse.motion);
+    suspendedPulse = null;
   } catch {
     visual.fault = true;
   }
+}
+function releaseLyricBuffers() {
+  if (visual.warming != null) cancelIdleCallback(visual.warming);
+  visual.warming = null;
+  if (view !== 'immersive') {
+    discardStagedScore();
+    if (lyrics?.lines) preparedScores.delete(lyrics.lines);
+  }
+  const field = $('#field', listening);
+  if (field) field.width = field.height = 1;
+  if (!visual.light) return;
+  const next = document.createElement('canvas');
+  if (view === 'immersive' && track) {
+    const {phase, bass, loudness, energy, envelope} = visual.light;
+    suspendedPulse = {id: track.id, motion: {phase, bass, loudness, energy, envelope}};
+    if (cfg.lyricStyle === 'ambient' && cfg.spectrum && !Artwork.pending && lightCanvas.style.opacity === '0.9') {
+      try {
+        if (visual.light.freezeInto(next)) next.style.opacity = .9;
+      } catch (error) {
+        console.warn('Ambient still', error);
+      }
+      suspendedPulse.still = true;
+    }
+  }
+  visual.light.dispose();
+  visual.light = visual.lightPrimed = null;
+  replaceLightCanvas(next);
+}
+function scheduleLyricRetirement() {
+  if (view === 'immersive' || lyricRetired || timers.lyricRetire || lyricActivityLevel === 'hidden') return;
+  // Track changes outside the score must not keep restarting this timer.
+  timers.lyricRetire = setTimeout(() => {
+    timers.lyricRetire = 0;
+    if (view === 'immersive') return;
+    if (transition) return scheduleLyricRetirement();
+    lyricRetired = true;
+    releaseLyricBuffers();
+  }, 60000);
+}
+function setLyricActivityLevel(level) {
+  const previous = lyricActivityLevel;
+  if (level === previous) return;
+  lyricActivityLevel = level;
+  if (level !== 'active' && visual.warming != null) {
+    cancelIdleCallback(visual.warming);
+    visual.warming = null;
+  }
+  if (level === 'hidden') {
+    stopAmbientPreview();
+    later('lyricSuspend', releaseLyricBuffers, 6000);
+    return;
+  }
+  if (previous === 'hidden') {
+    clearTimeout(timers.lyricSuspend);
+    if (view === 'immersive' && track && state) syncSpectrum(true);
+    const panel = $('#mask:not([hidden]) #pref-visual:not([hidden])');
+    if (panel) previewAmbient(panel, true);
+  }
+  if (level === 'active') scheduleLyricPrep();
 }
 // Prepare the first score in its real, inert scroller. This gets font shaping
 // and line wrapping out of the first click without painting a hidden view or
@@ -307,10 +380,12 @@ function stageScore() {
   immersive(true);
 }
 function scheduleLyricPrep() {
-  if (!track || visual.warming || document.hidden || !window.requestIdleCallback) return;
+  if (!track || lyricActivityLevel !== 'active' || lyricRetired ||
+      visual.warming != null || document.hidden || !window.requestIdleCallback) return;
+  scheduleLyricRetirement();
   visual.warming = requestIdleCallback(() => {
     visual.warming = null;
-    if (!track || document.hidden) return;
+    if (!track || document.hidden || lyricActivityLevel !== 'active') return;
     if (lyrics.lines?.length && renderedLyrics !== lyrics) prepareLyricRows(lyrics);
     Artwork.backdrop();
     if (cfg.spectrum && !visual.fault && !(view === 'immersive' && cfg.lyricStyle === 'ambient')) {
@@ -320,8 +395,17 @@ function scheduleLyricPrep() {
     stageScore();
   });
 }
-document.addEventListener('visibilitychange', scheduleLyricPrep);
 function syncSpectrum(opening = false) {
+  if (view === 'immersive') {
+    // An already staged or restored score may open without calling writeLines.
+    if (opening && lyrics.timingWarning) syncLyricActivity();
+    clearTimeout(timers.lyricRetire);
+    timers.lyricRetire = 0;
+    if (lyricRetired) {
+      lyricRetired = false;
+      scheduleLyricPrep();
+    }
+  }
   canvasDirty = true;
   visual.settled = false;
   const button = $('#listenTools [data-act="spectrum"]');
@@ -332,8 +416,9 @@ function syncSpectrum(opening = false) {
   if (cfg.spectrum && cfg.lyricStyle !== 'ambient' && listening.classList.contains('skinMotion')) return;
   // A late cover can arrive after the page has already faded in.
   lightCanvas.classList.toggle('switching', !opening || Artwork.pending);
+  if (suspendedPulse?.still && suspendedPulse.id !== track?.id) lightCanvas.style.opacity = 0;
   if (!cfg.spectrum || cfg.lyricStyle !== 'ambient') lightCanvas.style.opacity = 0;
-  else if (lightCanvas.isConnected) {
+  else if (lightCanvas.isConnected && lyricActivityLevel !== 'hidden') {
     prepareLight();
     if (opening) {
       // The page itself supplies the fade. Repaint the reattached canvas
@@ -753,6 +838,10 @@ async function artistFilter() {
   render();
 }
 function trackMenu(t, e, el) {
+  if (t.online) return pop(el, [
+    ['radio', '返回在线', () => go('online')],
+    ['timer', '睡眠定时', sleepMenu],
+  ], e);
   const p = summary.playlists.find((p) => p.id === page.playlist);
   // Right-clicking a queue entry over a detail page must not play the page.
   const detail = playbackCollection(list?.opts) && (el || e?.target)?.closest('#results .song') && list.opts;
@@ -1167,6 +1256,7 @@ function lyricPreferences() {
     ${select('lyricLayout', '经典歌词排列', {diagonal:'沿斜线',vertical:'竖直'}, cfg.lyricLayout)}
   </div>
   ${toggle('autoHideLyrics', '自动隐藏歌词控件')}
+  ${toggle('lyricCountIn', '前奏和长间奏结束前倒数四拍')}
   ${toggle('translations', '显示翻译和音译')}
   <section id="lyricTrack">
     ${cueLink('alignLyrics', 'wand-sparkles', '歌词调整', '时间校正、歌词来源与自动对齐')}
@@ -1175,7 +1265,7 @@ function lyricPreferences() {
 async function changeLyricPreference({name, checked}) {
   if (name === 'onlineLyrics') return setLyricNetwork(checked);
   if (name === 'hideLyricCredits') return toggleCredits(checked);
-  if (name === 'autoAlignLyrics' || name === 'audioWordTiming') {
+  if (name === 'autoAlignLyrics' || name === 'audioWordTiming' || name === 'mandarinTiming') {
     await configure({[name]: checked});
     if (cfg[name] === checked) await refreshAutomaticLyrics();
   }
@@ -1214,6 +1304,7 @@ function bindLyricPreferences(panel) {
     const restore = rememberReadingPosition();
     configure({ [el.name]: el.checked });
     if (el.name === 'autoHideLyrics') return syncLyricControls();
+    if (el.name === 'lyricCountIn') return refreshCountIns();
     if (view === 'immersive') writeLines();
     restore?.();
   };
@@ -1227,20 +1318,24 @@ async function setLyricOffset(value, confirm = false) {
   if (view === 'immersive' && (doc !== renderedLyrics || listening.dataset.track !== String(id))) return;
   const previous = doc.offset || 0;
   const offset = Math.round(value * 1000) / 1000;
-  doc.offset = offset;
-  followLine();
-  canvasDirty = true;
+  const applyOffset = seconds => {
+    doc.offset = seconds;
+    if (lyricBpm && renderedLyrics === doc && $('#verses')) {
+      planCountIns(prepareLyricRows(doc).timings);
+    }
+    followLine();
+    canvasDirty = true;
+  };
+  applyOffset(offset);
   try {
     await api('note', { id, offset });
   } catch {
-    if (doc === lyrics && doc.offset === offset) {
-      doc.offset = previous;
-      followLine();
-    }
+    if (doc === lyrics && doc.offset === offset) applyOffset(previous);
     return;
   }
   if (confirm && doc === lyrics && doc.offset === offset) notify('已同步整首歌词 · ' + offsetText(offset));
-  if (doc === lyrics && (cfg.audioWordTiming || doc.forceWords) && doc.lines.some(row => !row.words?.length)) {
+  if (doc === lyrics && (cfg.audioWordTiming || doc.forceWords) &&
+      doc.lines.some(row => !row.words?.length || row.inferredWordEnd)) {
     // Apply the shift immediately. Recheck the audio only once after nudging.
     later('recheckLyricOffset', async () => {
       const current = () => doc === lyrics && doc.offset === offset && !doc.status &&
@@ -1252,7 +1347,7 @@ async function setLyricOffset(value, confirm = false) {
       if (next.analysisKey) {
         doc.analysisKey = next.analysisKey;
         scheduleLyricAlignment();
-      } else applyWordOverlay(displayLyrics(next));
+      } else if (applyWordOverlay(displayLyrics(next))) syncLyricActivity();
     }, 650);
   }
   return true;
@@ -1453,13 +1548,15 @@ function generalPreferences() {
   return `<div class="subhead">窗口行为</div>
   ${toggle('tray', '点击关闭时收起到系统托盘')}
   ${miniSettings()}
+  <div class="subhead">文件关联<span class="spacer"></span>${label('defaultPlayer', 'file-audio', '设为默认播放器')}</div>
+  <small class="lyricPolicy">在 Windows「默认应用」中选择用 OTORA 打开 MP3、FLAC、WAV 等格式。双击歌曲即可插播，播完接回原队列。</small>
   <div class="subhead">音乐库<span class="spacer"></span>${label('import', 'folder', '曲库管理')}</div>
   ${artistPortraitsAvailable ? toggle('artistPhotos', '自动获取艺术家图片') +
     '<small class="lyricPolicy">浏览时仅用艺术家名称查询 QQ 音乐和网易云音乐。关闭后仍可显示本机缓存。</small>' : ''}
   <details><summary>${icon('keyboard', 17)}快捷键</summary>
     <p>空格 播放或暂停　 ← / → 快进退 5 秒　 Ctrl + ← / → 切歌<br>Ctrl + K 搜索　Ctrl + O 导入　L / F 展开或收起歌词　Q 队列<br>A 选段循环　M 静音　F11 切换全屏　Esc 退出全屏或返回</p>
   </details>
-  <small class="version">OTORA　/　0.2.0　 ·　 本地播放器</small>`;
+  <small class="version">OTORA　/　0.3.0　 ·　 音乐播放器</small>`;
 }
 
 function playbackPreferences() {
@@ -1492,9 +1589,22 @@ function visualPreferences() {
     <small id="pulseStatus" role="status" hidden></small>`;
 }
 
-// The visual tab can be opened from the library, where the main light has
-// no surface. Reuse one small renderer and stop scheduling when the tab closes.
-function previewAmbient(panel) {
+// A short grace period keeps switching preference tabs instant.
+function stopAmbientPreview() {
+  if (!visual.preview) return;
+  cancelAnimationFrame(visual.previewFrame);
+  visual.previewObserver?.disconnect();
+  visual.previewObserver = null;
+  if (lyricActivityLevel !== 'hidden') visual.preview.canvas.remove();
+  later('previewRetire', () => {
+    visual.preview.canvas.remove();
+    visual.preview.dispose();
+    visual.preview = null;
+  }, 6000);
+}
+function previewAmbient(panel, restoring = false) {
+  if (lyricActivityLevel === 'hidden') return;
+  clearTimeout(timers.previewRetire);
   const holder = $('#ambientPreview', panel), caption = $('span', holder);
   const mask = $('#mask');
   const sample = new Uint8ClampedArray([
@@ -1511,7 +1621,7 @@ function previewAmbient(panel) {
   holder.prepend(light.canvas);
   // The appearance controls can fill the whole viewport above the sample.
   // Don't keep drawing a second animated background while it is offscreen.
-  let visible = false;
+  let visible = restoring;
   visual.previewObserver?.disconnect();
   const observer = new IntersectionObserver(entries => {
     visible = entries.at(-1).isIntersecting;
@@ -1521,9 +1631,7 @@ function previewAmbient(panel) {
   let settled = false, last = 0, richness, strength;
   function tick(now) {
     if (!panel.isConnected || panel.hidden || mask.hidden || light.canvas.parentNode !== holder) {
-      observer.disconnect();
-      visual.previewObserver = null;
-      if (light.canvas.parentNode === holder) light.canvas.remove();
+      stopAmbientPreview();
       return;
     }
     visual.previewFrame = requestAnimationFrame(tick);
@@ -1780,7 +1888,7 @@ async function equalizer() {
   }
   async function pollDevices() {
     if (!open()) return;
-    if (!device.disabled && !document.hidden) {
+    if (!device.disabled && !document.hidden && getActivityLevel() !== 'hidden') {
       const prior = cfg.device;
       // A transient failure should not clear the list or stop future refreshes.
       const result = await api('devices').catch(() => null);
@@ -1869,6 +1977,16 @@ Object.assign(actions, {
   rescan: () => scan('refresh'),
   scenes: () => scan('scenes'),
   settings: () => preferences(),
+  defaultPlayer: async el => {
+    el.disabled = true;
+    try {
+      await api('defaultPlayer');
+    } catch {
+      // api() has already shown the Windows error.
+    } finally {
+      el.disabled = false;
+    }
+  },
   eq: equalizer,
   saveEq: () =>
     modal(
@@ -2003,6 +2121,20 @@ Object.assign(actions, {
     syncSpectrum();
   },
   lyricOptions,
+  dismissTiming: () => {
+    dismissTimingPrompt();
+    $('#verses')?.focus({preventScroll:true});
+  },
+  reviewTiming: () => {
+    if (!timingPrompt || !canEditLyrics()) return;
+    dismissTimingPrompt();
+    actions.editCues($('#listenTools [data-act="alignLyrics"]'));
+  },
+  retryTimingLyrics: () => {
+    if (!timingPrompt || !lyrics.canSearchOnline) return;
+    dismissTimingPrompt();
+    showLyricMatches($('#listenTools [data-act="alignLyrics"]'));
+  },
   changeLyricVersion: () => {
     if (!lyrics.offerVersions) return;
     delete lyrics.offerVersions;

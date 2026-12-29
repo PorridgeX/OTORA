@@ -306,7 +306,8 @@ def exercise(win, api):
         # Mock only the physical mouse, then stop Windows at SC_MOVE before
         # its interactive move loop. All messages target the private HWND.
         from unittest.mock import patch
-        from resonance.window import _controls, _proc, _user, SC_MOVE, WM_SYSCOMMAND
+
+        from resonance.window import SC_MOVE, WM_SYSCOMMAND, _controls, _proc, _user
 
         moves = []
 
@@ -344,8 +345,10 @@ def exercise(win, api):
 
     def action(name, maximized=False, fullscreen=False):
         result = api.invoke("window", {"action": name})
+        data = result.get("data") or {}
         require(
-            result.get("data") == {"maximized": maximized, "fullscreen": fullscreen},
+            data.get("maximized") is maximized and data.get("fullscreen") is fullscreen
+            and data.get("minimized") is (name == "minimize"),
             f"Unexpected {name} response: {result}",
         )
 
@@ -353,13 +356,16 @@ def exercise(win, api):
         iconic = winapi(ct.windll.user32, "IsIconic", wt.BOOL, wt.HWND)
         show = winapi(ct.windll.user32, "ShowWindow", wt.BOOL, wt.HWND, ct.c_int)
         hwnd = ui(lambda: form.Handle.ToInt64())
+        viewport = ui(lambda: form.webview.Size)
         action("minimize", maximized=not fullscreen, fullscreen=fullscreen)
         wait(lambda: iconic(hwnd), "Minimize did not set IsIconic")
+        require(ui(lambda: form.webview.Size == viewport), "WebView collapsed while minimized")
         require(
             ui(lambda: form.Opacity == 0), "Expected the form to remain transparent"
         )
         ui(lambda: show(hwnd, 9))  # SW_RESTORE on the form's STA
         wait(lambda: not iconic(hwnd), "SW_RESTORE did not clear IsIconic")
+        require(ui(lambda: form.webview.Size == viewport), "Restore resized the viewport")
         mode(
             "Restore minimized " + ("fullscreen" if fullscreen else "maximized"),
             maximized=not fullscreen,

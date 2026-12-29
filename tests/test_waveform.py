@@ -2,16 +2,19 @@
 
 import os
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 import wave
+from zlib import crc32
 
 import av
 import numpy as np
 
 from resonance.audio_source import open_audio
-from resonance.waveform import waveform
+from resonance.lyric_beats import estimate_bpm
+from resonance.waveform import waveform, waveform_with_bpm
 
 
 class WaveformTests(unittest.TestCase):
@@ -32,6 +35,70 @@ class WaveformTests(unittest.TestCase):
 
     def rms(self):
         return waveform(str(self.file), str(self.cache), rms=True)
+
+    def tempo(self):
+        return waveform_with_bpm(str(self.file), str(self.cache))
+
+    def test_bpm_uses_full_resolution_rms_and_one_decode(self):
+        # Opposite-phase pulses at 120 BPM. A mono downmix would be silent.
+        data = np.zeros((20 * 44100, 2), dtype=np.int16)
+        data.reshape(-1, 22050, 2)[:, :1102, :] = (16384, -16384)
+        self.write(data, 44100)
+        with (
+            patch("resonance.waveform.av.open", wraps=av.open) as decode,
+            patch("resonance.lyric_beats.estimate_bpm", wraps=estimate_bpm) as estimate,
+        ):
+            values = self.rms()
+            cached, bpm = self.tempo()
+            self.assertEqual(1, decode.call_count)
+            estimate.assert_called_once()
+            rms, fps = estimate.call_args.args
+            self.assertEqual(55125, len(rms))
+            self.assertEqual(44100 / 16, fps)
+            self.assertAlmostEqual(0.5, rms.max())
+            self.assertAlmostEqual(120, bpm, delta=1)
+            self.assertEqual(cached, values)
+            self.read()
+            estimate.assert_called_once()  # Peak-only requests skip tempo.
+
+    def test_missing_bpm_is_cached_even_if_estimation_fails(self):
+        self.assertEqual(([], None), self.tempo())
+        self.write(np.full((8000, 1), 8192))
+        expected = ([1.0] * 640, None)
+        with patch("resonance.lyric_beats.estimate_bpm", side_effect=RuntimeError("unavailable")):
+            self.assertEqual(expected, self.tempo())
+        with patch("resonance.waveform._overview", side_effect=AssertionError("cache miss")):
+            self.assertEqual(expected, self.tempo())
+            self.assertEqual(expected[0], self.rms())
+        self.write(np.zeros((64000, 1)))
+        self.assertEqual(([0.0] * 640, None), self.tempo())
+
+    def test_rms_cache_migration_and_bpm_integrity(self):
+        self.write(np.full((8000, 1), 8192))
+        self.read()
+        (peak,) = self.cache.glob("*.wfp")
+        old = peak.read_bytes()
+        cached = peak.with_suffix(".rms.wfp")
+        cached.write_bytes(old)  # Pre-BPM RMS files used the peak cache format.
+        with patch("resonance.lyric_beats.estimate_bpm", return_value=97.5) as estimate:
+            expected = ([1.0] * 640, 97.5)
+            self.assertEqual(expected, self.tempo())
+            valid = cached.read_bytes()
+            self.assertEqual(expected, self.tempo())
+            estimate.assert_called_once()
+            # A plausible tempo with a stale CRC still requires a fresh decode.
+            cached.write_bytes(valid[:-8] + struct.pack("<d", 120))
+            self.assertEqual(expected, self.tempo())
+            # Also reject impossible tempos even when the CRC matches.
+            header = struct.Struct("<4sqqI")
+            version, stamp, size, _ = header.unpack_from(valid)
+            for invalid in (float("nan"), 999):
+                payload = valid[header.size:-8] + struct.pack("<d", invalid)
+                cached.write_bytes(header.pack(version, stamp, size, crc32(payload)) + payload)
+                self.assertEqual(expected, self.tempo())
+            self.assertEqual(4, estimate.call_count)
+            self.assertEqual(old, peak.read_bytes())
+            self.assertEqual(valid, cached.read_bytes())
 
     def test_rms_preserves_energy_and_independent_disk_cache(self):
         data = np.zeros((64000, 2))

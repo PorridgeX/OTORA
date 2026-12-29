@@ -48,6 +48,72 @@ class LyricWordsTests(unittest.TestCase):
             np.testing.assert_allclose([w["start"] for w in words], [0.12, middle, 1.8], atol=0.04)
             np.testing.assert_allclose([w["end"] for w in words], [0.32, 1.48, 2.36], atol=0.04)
 
+    def test_backing_after_a_phrase_does_not_pull_its_last_words_into_the_break(self):
+        lines = [cue("甲乙丙丁戊己", end=7.2), cue("未唱到", 7.2, 8), cue("未唱到", 8, 10)]
+        for joined in (False, True):
+            with self.subTest(joined=joined):
+                # Six clean attacks or three legato pairs needing soft timing.
+                bands = np.zeros((500, 32), dtype=np.float32)
+                for i in range(0, 6, 2 if joined else 1):
+                    left = 20 * i
+                    bands[left:left + (34 if joined else 14), 2 + i] = 1
+                clean = align_words(lines, bands, 10)[0]
+                self.assertEqual(len(clean), 6)
+                self.assertAlmostEqual(clean[-1]["end"], 2.28)
+                # The interlude is still audible and includes percussive clicks.
+                bands[114:360, 21] = 0.35
+                bands[122:360:22, 24] = 1
+                self.assertEqual(align_words(lines, bands, 10)[0], clean)
+                self.assertEqual(lines[0]["end"], 7.2)
+
+    def test_equal_level_backing_needs_an_extra_attack_after_the_last_word(self):
+        lines = [cue("甲乙丙丁戊己", end=7.2), cue("未唱到", 7.2, 8), cue("未唱到", 8, 10)]
+        bands = np.zeros((500, 32), dtype=np.float32)
+        for i in range(6):
+            left = i * 20
+            bands[left:left + 14, 2 + i] = 1
+        clean = align_words(lines, bands, 10)[0]
+        self.assertEqual(len(clean), 6)
+        bands[114:360, 21] = 1  # New sustained tone, no intervening silence.
+        self.assertEqual(align_words(lines, bands, 10)[0], clean)
+        bands[114:360, 21] = 0
+        bands[114:240, 7] = 1  # The last syllable itself is held instead.
+        held = align_words(lines, bands, 10)[0]
+        self.assertEqual(held[:-1], clean[:-1])
+        self.assertAlmostEqual(held[-1]["end"], 4.8)
+
+    def test_soft_timing_checks_beyond_its_budget_for_a_late_drop(self):
+        # With three characters the fallback budget is just over two seconds,
+        # leaving less than a second to detect the trailing accompaniment.
+        lines = [cue("甲乙丙", end=4), cue("未唱到", 4, 4.5), cue("未唱到", 4.5, 5)]
+        bands = bursts((0, 0.7))
+        bands[35:75, 7] = 1
+        bands[75:200, 21] = 0.35
+        words = align_words(lines, bands, 5)[0]
+        self.assertEqual(len(words), 3)
+        self.assertAlmostEqual(words[-1]["end"], 1.5)
+
+    def test_held_final_vowel_and_quiet_last_attack_survive_a_long_gap(self):
+        bands = bursts((0, 0.3), (0.5, 0.78), (1, 3.1))
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet):
+                if quiet:
+                    bands[50:155, 3] = 0.45
+                bands[155:, 21] = 0.22
+                words, = align_words([cue("甲乙丙")], bands, 5)
+                self.assertEqual([w["start"] for w in words], [0, 0.5, 1])
+                self.assertAlmostEqual(words[-1]["end"], 3.1)
+
+    def test_long_final_note_keeps_earlier_attacks_and_stops_before_outro(self):
+        bands = np.zeros((500, 32), dtype=np.float32)
+        bands[:15, 2] = 1
+        bands[25:42, 5] = 1
+        bands[50:315, 3] = 1
+        bands[315:, 20] = .25
+        words, = align_words([cue("甲乙丙", end=10)], bands, 10)
+        np.testing.assert_allclose([w["start"] for w in words], [0, .5, 1], atol=.04)
+        self.assertAlmostEqual(words[-1]["end"], 6.3, delta=.06)
+
     def test_continuous_spectral_changes_over_a_stereo_bed(self):
         t = np.arange(5 * 8000) / 8000
         centre = 0.25 * np.sin(2 * np.pi * 1060 * t)

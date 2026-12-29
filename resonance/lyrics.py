@@ -12,6 +12,7 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from statistics import median
 
 
 _EXTS = (".ttml", ".yrc", ".qrc", ".lrc", ".txt")
@@ -87,6 +88,24 @@ def _append_unique(target: list[str], text: str, original: str) -> None:
         target.append(text)
 
 
+def _infer_release(words):
+    """Estimate only a missing note-off. One timed fragment can be a whole phrase."""
+    last = words[-1]
+    remaining = last["end"] - last["start"]
+    if remaining <= 1.1:
+        return False
+    from .lyric_words import _tokens
+
+    lengths = [(w["end"] - w["start"]) / max(1, len(_tokens(w["text"]))) for w in words[-6:-1]]
+    pace = min(.85, max(.14, median(lengths))) if lengths else .4
+    units = max(1, len(_tokens(last["text"])))
+    span = (units - 1) * pace
+    if remaining <= span + max(1.1, pace * 2.2):
+        return False
+    last["end"] = round(last["start"] + span + max(.35, pace * 1.35), 6)
+    return True
+
+
 def _finish(cues: list[_Cue], duration: float, offset: float = 0) -> dict:
     """Coalesce simultaneous lines before inferring missing ends from the next cue."""
     if not cues:
@@ -143,6 +162,12 @@ def _finish(cues: list[_Cue], duration: float, offset: float = 0) -> dict:
                 "translations": cue.translations,
             }
         )
+        # Enhanced LRC and SYLT can give only the last word's start. A
+        # following lyric or EOF is a display boundary, not a note-off.
+        # Respect explicit ends, including empty markers that close a cue.
+        if (words and cue.words[-1].end is None and cue.end is None
+                and (i + 1 == len(timeline) or timeline[i + 1].text) and _infer_release(words)):
+            lines[-1]["inferredWordEnd"] = True
     return {"source": "", "synced": bool(lines), "lines": lines}
 
 

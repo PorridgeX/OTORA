@@ -226,13 +226,17 @@ class PlayerTests(unittest.TestCase):
         self.assertEqual(p.settings["lyricStyle"], "ambient")
         self.assertEqual(p.settings["lyricLayout"], "diagonal")
         self.assertIs(p.settings["autoHideLyrics"], True)
+        self.assertIs(p.settings["lyricCountIn"], True)
         p.start({}, self.b)
         loads = self.clock.loads
-        p.update({"lyricStyle": "classic", "lyricLayout": "vertical", "autoHideLyrics": False})
+        p.update({"lyricStyle": "classic", "lyricLayout": "vertical", "autoHideLyrics": False, "lyricCountIn": False})
         self.assertEqual(self.clock.loads, loads)
         self.assertEqual(self.reopen().settings["lyricStyle"], "classic")
         self.assertEqual(self.player.settings["lyricLayout"], "vertical")
         self.assertIs(self.player.settings["autoHideLyrics"], False)
+        self.assertIs(self.player.settings["lyricCountIn"], False)
+        with self.assertRaises(ValueError):
+            self.player.update({"lyricCountIn": "false"})
         with self.assertRaises(ValueError):
             self.player.update({"autoHideLyrics": "false"})
         with self.assertRaises(ValueError):

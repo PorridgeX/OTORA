@@ -42,6 +42,8 @@ RUNTIME = (
     ),
     "numpy/_core/_multiarray_umath*.pyd",
     "numpy.libs/libscipy_openblas*.dll",
+    "onnxruntime/capi/onnxruntime_pybind11_state*.pyd",
+    "onnxruntime/capi/onnxruntime_providers_shared.dll",
     "av/audio/resampler*.pyd",
     *(
         f"av.libs/{name}-*.dll"
@@ -69,6 +71,8 @@ def verify(exe: Path):
     ]
     if missing:
         raise ValueError("Missing bundled runtime files: " + ", ".join(missing))
+    if any(path.endswith((".onnx", "/onnxruntime.dll")) or path == "onnxruntime.dll" for path in paths):
+        raise ValueError("Unexpected model weights or duplicate ONNX Runtime engine")
     if "otoraw" not in archive.toc or archive.toc["otoraw"][-1] != PKG_ITEM_PYSOURCE:
         raise ValueError("Missing OTORA entry point")
 
@@ -85,6 +89,8 @@ def verify(exe: Path):
         "pythonnet",
         "winrt.runtime",
         "numpy",
+        "onnxruntime",
+        "onnxruntime.capi.onnxruntime_inference_collection",
         "sounddevice",
         "mutagen",
         "av",
@@ -99,6 +105,9 @@ def verify(exe: Path):
     if missing:
         raise ValueError("Missing Python modules: " + ", ".join(missing))
     for name in pyz.toc:
+        if name.startswith(("onnxruntime.tools", "onnxruntime.training", "onnxruntime.transformers",
+                            "onnxruntime.quantization", "onnxruntime.datasets")):
+            raise ValueError(f"Unexpected ONNX model development module: {name}")
         pyz.extract(
             name, raw=True
         )  # Check compressed modules without loading their code.

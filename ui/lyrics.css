@@ -185,6 +185,18 @@
   position: relative;
 }
 #listenTools [data-act='lyricOptions'] { anchor-name: --lyric-options; }
+#listenTools [data-act='alignLyrics']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--signal) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--signal) 48%, transparent),
+    0 0 13px color-mix(in srgb, var(--signal) 24%, transparent);
+  opacity: 0;
+}
+#listenTools .timingHint::after { opacity: 1; }
 #listenTools .ib:not(.engaged):hover { background: #ffffff27; }
 #listenTools .engaged {
   color: #17191a;
@@ -360,6 +372,50 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   scale: 1;
   opacity: 1;
 }
+/* A silent line in the score. Inherit the same margins, tilt, focus and
+   scroll transitions as the surrounding verses, in both skins. */
+#verses.timed > .countIn {
+  pointer-events: none;
+  user-select: none;
+}
+.countIn > span {
+  display: inline-flex;
+  align-items: center;
+  gap: .35em;
+  vertical-align: middle;
+  height: 1em;
+}
+.countIn i {
+  position: relative;
+  width: .36em;
+  height: .36em;
+  background: radial-gradient(circle closest-side, currentColor calc(100% - .8px), transparent 100%);
+  opacity: .32;
+  transition: opacity .16s ease;
+}
+/* Keep the lit core unchanged at hand-off. Fade a second, fixed-size
+   disc and halo instead of re-rasterizing a scaled shadow down to zero. */
+.countIn.at .beatLit { opacity: 1; }
+#listening.glowingLyrics .countIn {
+  --beat-halo: color-mix(in srgb, var(--halo) calc(var(--halo-strength) * .65 * var(--lyric-glow)), transparent);
+}
+.countIn i::before {
+  content: '';
+  position: absolute;
+  inset: -100%;
+  /* The fixed disc fills one third of the overlay. At 100% lyric glow
+     the pulse adds just 7% to its radius, with a soft rim one radius wide. */
+  --core: calc(33.333% + 2.333% * var(--lyric-glow));
+  --rim: calc(33.333% + 33.333% * var(--lyric-glow));
+  background: radial-gradient(circle closest-side, currentColor calc(var(--core) - .8px),
+    var(--beat-halo, transparent) var(--core), transparent var(--rim));
+  opacity: 0;
+  transition: opacity .24s ease-out;
+}
+/* Keep only these four tiny overlays composited until the line changes,
+   including the frame where each glow reaches zero. */
+.countIn.at i::before { will-change: opacity; }
+.glowingLyrics .countIn.at .beatPulse::before { opacity: 1; transition-duration: .12s; }
 #verses .original {
   display: block;
   position: relative;
@@ -401,6 +457,22 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   display: block;
   transform-origin: center 72%;
 }
+/* Keep the glyph, its underline and its trailing marks together on wrap.
+   The marks catch up in the final tenth without taking time from the note. */
+.wordEnding, .cueEnding {
+  display: inline-grid;
+  grid-auto-flow: column;
+  --tail-fill: clamp(0%, calc((var(--word, 0%) - 90%) * 10), 100%);
+}
+.wordEnding::after {
+  grid-column: 1 / 2;
+  --underline-fill: min(100%, calc(var(--word, 0%) / .9));
+}
+.at .wordTail {
+  --word: var(--tail-fill);
+  color: color-mix(in srgb, var(--ink) var(--word), color-mix(in srgb, var(--ink) var(--word-dim, 42%), transparent));
+}
+.ambientLyrics .at .wordTail { --word-dim: 58%; }
 /* The glyph can lift and glow without moving or brightening a segment of the line. */
 .at .wordSlot::after {
   content: '';
@@ -411,7 +483,7 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   bottom: .075em;
   height: .104em;
   background: linear-gradient(90deg, color-mix(in srgb, var(--signal) 76%, var(--score-paper))
-    var(--word, 0%), transparent 0);
+    var(--underline-fill, var(--word, 0%)), transparent 0);
   transition: opacity .26s ease;
 }
 .ambientLyrics:not(.skinMotion) .wordSlot::after { content: none; }
@@ -497,14 +569,14 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   text-overflow: ellipsis;
   overflow: hidden;
 }
-#lyricActivity.matched {
+#lyricActivity:is(.matched, .timingWarning) {
   z-index: 2;
   pointer-events: auto;
   max-width: min(48vw, 48em);
   opacity: 1;
 }
 /* Keep the right-hand result action above the transparent hover target. */
-#lyricToolZone:has(+ .listenBody #lyricActivity.matched:not([hidden])) {
+#lyricToolZone:has(+ .listenBody #lyricActivity:is(.matched, .timingWarning):not([hidden])) {
   right: 48%;
 }
 #lyricActivity button {
@@ -517,6 +589,13 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 }
 #lyricActivity button:hover { background: color-mix(in srgb, currentColor 17%, transparent); }
 .ambientLyrics #lyricActivity button { border-radius: 7px; }
+#lyricActivity [data-act='reviewTiming'] {
+  gap: 5px;
+  background: color-mix(in srgb, var(--signal) 32%, transparent);
+}
+#lyricActivity [data-act='reviewTiming']:hover { background: color-mix(in srgb, var(--signal) 52%, transparent); }
+#lyricActivity [data-act='dismissTiming'] { padding: 7px; }
+#lyricActivity [data-act='dismissTiming']:not(:hover,:focus-visible) { background: none; opacity: .72; }
 #lyricActivity > span:first-child {
   display: flex;
   gap: .1em;
@@ -541,10 +620,13 @@ body:has(#lyricBlur:focus) #verses.timed > button {
     transition: opacity .2s ease, translate .32s var(--ease), color .26s ease;
     @starting-style { opacity: 0; translate: 0 5px; }
   }
-  :root:not(.still) #lyricActivity.matched {
+  :root:not(.still) #listenTools [data-act='alignLyrics']::after { transition: opacity .3s ease; }
+  :root:not(.still) #lyricActivity:is(.matched, .timingWarning) {
     transition: opacity .2s ease, translate .32s var(--ease), color .26s ease, display .2s allow-discrete;
   }
-  :root:not(.still) #lyricActivity.matched[hidden] { opacity: 0; translate: 0 -3px; pointer-events: none; }
+  :root:not(.still) #lyricActivity:is(.matched, .timingWarning)[hidden] {
+    opacity: 0; translate: 0 -3px; pointer-events: none;
+  }
   :root:not(.still) #listening:not([inert]) #lyricActivity.busy i {
     animation: lyricPulse 1.18s var(--phase, 0s) ease-in-out infinite;
   }
@@ -564,10 +646,16 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   }
 }
 @media (width < 960px) {
-  #lyricActivity.matched {
+  #lyricActivity:is(.matched, .timingWarning) {
     top: calc(var(--head) * .5 + 34px);
     max-width: calc(100vw - 2 * var(--gutter));
   }
+  #lyricActivity.timingWarning { top: calc(var(--head) + 14px); }
+}
+@media (width < 480px) {
+  #lyricActivity.timingWarning { gap: 4px; }
+  #lyricActivity.timingWarning button { padding-inline: 6px; }
+  #lyricActivity.timingWarning [data-act='reviewTiming'] svg { display: none; }
 }
 @media (width < 720px) and (aspect-ratio < 1/1) {
   #lyricActivity.compact {
@@ -953,7 +1041,7 @@ body[data-view='immersive'] #modal.lyricSettings {
   border-block: 6px solid transparent;
   border-left: 8px solid currentColor;
 }
-#verses.calibrating .at .word {
+#verses.calibrating .at :is(.word, .wordTail) {
   color: inherit;
   background: none;
   filter: none;
@@ -1027,6 +1115,9 @@ body.fullscreen .ambientLyrics :is(.listenBody, .scorePaper) { --bar: 0px; }
     padding-left: 12vw;
   }
 }
+/* Match the compositor's clear colour to the light layer if the viewport
+   has to be recreated, e.g. after a monitor or DPI change while asleep. */
+body.ambientView:not(.chromeMotion) { background-color: #17191c; }
 /* Fade the glass itself into the artwork, keeping controls sharp and clickable. */
 body.ambientView :is(#bar, #deck, .lyricModes) { --signal: #fafbff; }
 /* Prevent paper from showing through the glass during a crossfade. */
@@ -1170,7 +1261,7 @@ body.ambientView.fullscreen #bar {
    available even when the pointer is in the lyrics or the player below. */
 body[data-view='immersive'] #listenTools { transition: opacity .18s ease; }
 body:not(:has(#mask:not([hidden]) #modal.fromLyrics))
-  .hoverTools #lyricToolZone:not(:hover):not(:has(:focus-visible)) #listenTools {
+  .hoverTools #lyricToolZone:not(:hover):not(:has(:focus-visible)) #listenTools:not(:has(.timingHint)) {
   opacity: 0;
   pointer-events: none;
 }

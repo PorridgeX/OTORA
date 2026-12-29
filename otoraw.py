@@ -1,4 +1,4 @@
-"""OTORA Windows entrypoint. No server, browser login, remote fonts or streaming."""
+"""OTORA Windows entry point for the local UI and Explorer file opens."""
 
 import ctypes
 import logging
@@ -40,7 +40,7 @@ def reveal_window(hwnd):
     user32.SetForegroundWindow(handle)
 
 
-def launch(profile=None, paths=(), hook=None, *, render_cache=None):
+def launch(profile=None, paths=(), hook=None, *, render_cache=None, open_files=()):
     # Use each monitor's native work-area coordinates before creating any HWND.
     # Older Windows builds fall back to pywebview's process DPI setting.
     user32 = ctypes.windll.user32
@@ -51,7 +51,9 @@ def launch(profile=None, paths=(), hook=None, *, render_cache=None):
     logging.basicConfig(filename=str(home / "otora.log"), level=logging.WARNING, encoding="utf-8")
     api = DesktopAPI(home, media=not hook)
     api._development = DEVELOPMENT
-    if paths:
+    if open_files:
+        api._open_files(open_files)
+    elif paths:
         api._scan(paths)
     webview.settings["SHOW_DEFAULT_MENUS"] = False
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
@@ -81,6 +83,9 @@ def launch(profile=None, paths=(), hook=None, *, render_cache=None):
         hidden=bool(hook),
     )
     api._bind(win)
+    if hook:
+        # Disposable diagnostic windows must never accept real Explorer requests.
+        api._placement.on_open_files = None
     api._mini = MiniPlayer(
         api, home, win, ROOT / "ui" / "mini.html", reveal_window, auto_restore=not hook
     )
@@ -144,6 +149,7 @@ def launch(profile=None, paths=(), hook=None, *, render_cache=None):
     # pywebview's startup callback runs before the main HWND is available.
     # The shown event runs on a worker and only fires on the form's first show.
     if not hook:
+        api._prefetch.start()
         win.events.shown += start_tray
     win.events.closed += stop_tray
     # The development UI loads local files only. Give WebView2 its own data
@@ -163,13 +169,27 @@ def launch(profile=None, paths=(), hook=None, *, render_cache=None):
                       private_mode=not render_cache, storage_path=str(render_cache) if render_cache else None,
                       icon=str(ROOT / "ui" / "app.ico"))
     finally:
-        api._player.close()
+        api._bili.stop()
+        try:
+            api._player.close()
+        finally:
+            api._bili.close()
 
 
 def verify_release():
-    """Exercise the packaged WebView and bridge with no media, tray or live profile."""
+    """Exercise the bundled CPU runtime, WebView and bridge without a live profile."""
     import tempfile
     import time
+
+    # Exercise the native extension in the frozen build without downloading weights.
+    import numpy as np
+    import onnxruntime as ort
+
+    if "CPUExecutionProvider" not in ort.get_available_providers():
+        return 1
+    sample = np.array([0.25], dtype=np.float32)
+    if not np.array_equal(ort.OrtValue.ortvalue_from_numpy(sample).numpy(), sample):
+        return 1
 
     passed = False
 
@@ -210,18 +230,39 @@ def already_running():
     return False
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--check-release"]:
-        raise SystemExit(verify_release())
+def main(args):
+    if args == ["--check-release"]:
+        return verify_release()
+    from resonance.file_handoff import local_audio_paths, send_files
+
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OTORA.Desktop.Player")
+    from_shell = args[:1] == ["--open"]
+    # Only plain command-line launches may still import directories.
+    files = local_audio_paths(args[1:] if from_shell else [os.path.abspath(a) for a in args])
+    if from_shell and not files:
+        ctypes.windll.user32.MessageBoxW(
+            None, "无法打开文件。请确认文件仍在本地，并且是支持的音频格式。", TITLE, 0x30
+        )
+        return 1
     if already_running():
+        if files and send_files(files, TITLE):
+            return 0
         ctypes.windll.user32.FindWindowW.restype = ctypes.c_void_p
         h = ctypes.windll.user32.FindWindowW(None, TITLE)
         if h:
             reveal_window(h)
-        else:
+        if files or not h:
             ctypes.windll.user32.MessageBoxW(
-                None, "播放器已在运行。请先从托盘退出，再启动 OTORA。", TITLE, 0x40
+                None, "正在运行的 OTORA 暂时无法接收文件。请从托盘退出后重新打开文件。"
+                if files else "播放器已在运行。请先从托盘退出，再启动 OTORA。", TITLE, 0x40
             )
+            return 1
+    elif files:
+        launch(open_files=files)
     else:
-        launch(paths=[a for a in sys.argv[1:] if os.path.exists(a)])
+        launch(paths=[a for a in args if os.path.exists(a)])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

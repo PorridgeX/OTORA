@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -9,8 +10,10 @@ from http.client import HTTPException, HTTPSConnection
 from itertools import pairwise
 import json
 import math
+import os
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 import threading
 import time
 from urllib.parse import urlencode
@@ -227,7 +230,7 @@ def _scrollable(doc, duration):
             or 0 < duration <= 10)
 
 
-def _approximate_match(track, hits, active):
+def _approximate_match(track, hits, active, *, background=False):
     """Compare plausible recordings against one local decode, best timeline first."""
     from .lyric_alignment import audio_features
     from .lyric_fit import timing_fit
@@ -262,7 +265,8 @@ def _approximate_match(track, hits, active):
     if not timelines or not track.get("path"):
         return fallback, keep_timing
     try:
-        bands = audio_features(track["path"], duration)
+        bands = (audio_features(track["path"], duration, active=active) if background
+                 else audio_features(track["path"], duration))
     except ValueError:
         return fallback, keep_timing
     best, winner, timed = None, fallback, keep_timing
@@ -293,6 +297,10 @@ class OnlineLyrics:
         self._lock = threading.Lock()
         self._pending = set()
         self._recent = {}
+        # Preloading must neither reserve a foreground slot nor displace a
+        # manual search's candidates. Only one speculative lookup at a time.
+        self._prefetching = {}
+        self._prefetch_misses = {}
         self._retry_at = {}
         self._rankings = {}
         self._rematching = set()
@@ -324,21 +332,42 @@ class OnlineLyrics:
         except (OSError, ValueError, RecursionError):
             return None
 
-    def _match(self, path, hit, duration, *, plain=False, auto_plain=False, manual=False):
+    def _match(self, path, hit, duration, *, plain=False, auto_plain=False, manual=False, prefetch=None):
         source = hit.meta["source"]
         doc = _parse(hit.text, duration, source, plain, auto_plain=auto_plain)
         doc["versionId"] = hit.meta["id"]
         doc["manualChoice"] = manual
+        tmp = None
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
             payload = dict(text=hit.text, source=source, plain=plain, versionId=doc["versionId"], manualChoice=manual)
             if auto_plain:
                 payload["autoPlain"] = True
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8", newline="")
-            tmp.replace(path)
+            with NamedTemporaryFile("w", encoding="utf-8", dir=self.folder, delete=False) as handle:
+                tmp = Path(handle.name)
+                json.dump(payload, handle, ensure_ascii=False)
+            if prefetch is None:
+                tmp.replace(path)
+            else:
+                # Even another instance may have published a selection since
+                # the search started. Publish atomically only if still absent.
+                if not prefetch() or path.with_suffix(".txt").exists():
+                    return {"status": "unavailable"}
+                with self._lock:
+                    if self._prefetching[path].is_set():
+                        return {"status": "unavailable"}
+                    if os.name == "nt":
+                        tmp.rename(path)  # Windows refuses to replace an existing destination.
+                    else:
+                        path.hardlink_to(tmp)
         except OSError:
+            if prefetch is not None:
+                return {"status": "unavailable"}
             return dict(status="matched", lyrics=doc, cached=False)
+        finally:
+            if tmp is not None:
+                with suppress(OSError):
+                    tmp.unlink(missing_ok=True)
         return dict(status="matched", lyrics=doc)
 
     def _ranked(self, source, target, active, skip=None, *, automatic=False):
@@ -545,7 +574,9 @@ class OnlineLyrics:
                     self._checked[path, version] = time.monotonic() + 15 * 60
 
     def lookup(self, track: dict, *, refresh=False, choice=None, plain=False, query=None,
-               active=lambda: True, progress=None) -> dict:
+               active=lambda: True, progress=None, background=False) -> dict:
+        if background and (refresh or choice is not None or not active()):
+            return {"status": "unavailable"}
         target = _target(track, query if refresh else None)
         if not target:
             return dict(status="none")
@@ -556,11 +587,14 @@ class OnlineLyrics:
             if saved:
                 return dict(status="matched", lyrics=saved)
 
+        stop = None
         with self._lock:
             now = time.monotonic()
             if path in self._pending:
                 return dict(status="busy")
             expires, status, hits = self._recent.get(path, (0, "none", []))
+            if not background and path in self._prefetching:
+                self._prefetching[path].set()
             if choice is not None:
                 if type(choice) is int and expires > now:
                     for hit in hits:
@@ -569,33 +603,55 @@ class OnlineLyrics:
                 return dict(status="none")
             if not refresh and expires > now and not hits and status != "manual":
                 return dict(status=status, candidates=[])
-            if len(self._pending) >= 3:
-                return dict(status="busy")
-            self._pending.add(path)
-            self._recent.pop(path, None)
+            if background:
+                if self._prefetching or expires > now or path in self._rematching:
+                    return {"status": "busy"}
+                until, miss = self._prefetch_misses.get(path, (0, None))
+                if until > now:
+                    return {"status": miss}
+                stop = self._prefetching[path] = threading.Event()
+                progress = None
+            else:
+                if len(self._pending) >= 3:
+                    return dict(status="busy")
+                self._pending.add(path)
+                self._recent.pop(path, None)
+
+        def running():
+            return (stop is None or not stop.is_set()) and active()
 
         try:
-            status, hits, retry = self._find(target, refresh, active)
+            status, hits, retry = self._find(target, refresh, running)
             approximate = False
             auto_plain = False
             if not refresh and hits and (not hits[0].score.same_recording or
                     any(hit.score.close and hit.meta["synced"] for hit in hits[1:])):
-                if progress and active():
+                if progress and running():
                     progress("comparing")
-                winner, timed = _approximate_match(track, hits, active)
+                winner, timed = _approximate_match(track, hits, running, background=background)
                 if winner is None:
                     return dict(status="unavailable")
                 hits = [winner, *(hit for hit in hits if hit is not winner)]
                 approximate = not winner.score.same_recording
                 auto_plain = winner.meta["synced"] and not timed
-            if status == "unavailable" or not active():
+            if status == "unavailable" or not running():
                 return dict(status="unavailable")
             if status == "limited":
                 return dict(status=status, retryAfter=retry)
+            ttl = 20 if status == "offline" else 15 * 60
+            if background:
+                if status == "matched":
+                    if current := self.cached(track):
+                        return {"status": "matched", "lyrics": current}
+                    return self._match(path, hits[0], duration, auto_plain=auto_plain, prefetch=running)
+                with self._lock:
+                    if len(self._prefetch_misses) >= 32:
+                        self._prefetch_misses.pop(next(iter(self._prefetch_misses)))
+                    self._prefetch_misses[path] = (time.monotonic() + ttl, status)
+                return {"status": status}
             with self._lock:
                 if len(self._recent) >= 16:
                     self._recent.pop(next(iter(self._recent)))
-                ttl = 20 if status == "offline" else 15 * 60
                 # A manual query may contain different metadata. Only reuse
                 # unresolved searches made automatically for this track.
                 recent = "manual" if refresh or status == "matched" else status
@@ -612,4 +668,7 @@ class OnlineLyrics:
             return dict(result, candidates=[h.meta.copy() for h in hits])
         finally:
             with self._lock:
-                self._pending.discard(path)
+                if background:
+                    self._prefetching.pop(path, None)
+                else:
+                    self._pending.discard(path)

@@ -105,7 +105,9 @@ class ScrubbingTests(unittest.TestCase):
                             const i = 4*x;
                             if(data[i]===255 && data[i+1]===255 && data[i+2]===255 && data[i+3]===255) idx.push(x);
                           }
-                          const b = wave.getBoundingClientRect();
+                          // Measure pixels against the canvas, which now extends
+                          // past the unchanged pointer target for edge glow.
+                          const b = wc.getBoundingClientRect();
                           return b.left + (idx[0]+idx[idx.length-1]+1) / 2 * b.width / wc.width;
                         }""")
                         self.assertLessEqual(abs(drawn - x), .6)

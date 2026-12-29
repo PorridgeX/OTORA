@@ -112,7 +112,7 @@ function sizeBrowser(l, anchor) {
 function songCover(t) {
   const title = esc(t.title), artist = esc(t.artist);
   return `<button class="cardCover" data-act="song" title="播放 ${title}">
-      ${img(t.id, '', true)}<time>${clock(t.duration)}</time>
+      ${img(t.id, '', list.side)}<time>${clock(t.duration)}</time>
       <i class="levels"><b></b><b></b><b></b><b></b></i>
       <i class="playCard cut">${icon('play', 17, true)}</i>
     </button>
@@ -130,7 +130,7 @@ function songCover(t) {
 function groupArt(g, kind, grid = false) {
   if (g.system === 'favorites') return `<span class="art favoriteArt">${icon('heart', 24, true)}</span>`;
   if (usePortraits(kind)) return portrait(g.name, grid);
-  if (g.coverId) return img(g.coverId, '', grid);
+  if (g.coverId) return img(g.coverId, '', grid ? list.side : 0);
   const fallback = !grid && kind === 'folder' ? 'folder' : 'list-music';
   return `<span class="art">${icon(fallback, grid ? 40 : 20)}</span>`;
 }

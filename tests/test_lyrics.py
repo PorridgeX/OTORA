@@ -113,6 +113,25 @@ class ParseTests(unittest.TestCase):
         doc = parse_lyrics("[00:03.2]石[00:03.4]阶[00:03.9]\n[00:10.0]石梯")
         self.assertEqual(["石", "阶"], [w["text"] for w in doc["lines"][0]["words"]])
 
+    def test_missing_word_release_is_not_the_next_line_or_end_of_track(self):
+        text = "[00:01]<00:01>甲<00:01.30>乙\n[00:10]<00:10>丙<00:10.5>丁"
+        first, last = parse_lyrics(text, duration=30)["lines"]
+        self.assertEqual((first["end"], last["end"]), (10, 30))
+        self.assertTrue(1.6 <= first["words"][-1]["end"] < 2)
+        self.assertTrue(11 <= last["words"][-1]["end"] < 11.5)
+
+    def test_explicit_held_note_and_empty_end_cue_are_preserved(self):
+        text = "[00:01]<00:01>甲<00:01.30>乙<00:05>\n[00:09]<00:09>丙<00:09.5>丁\n[00:14]"
+        first, last = parse_lyrics(text, duration=30)["lines"]
+        self.assertEqual(first["words"][-1]["end"], 5)
+        self.assertEqual(last["words"][-1]["end"], 14)
+
+    def test_missing_end_for_a_multi_character_fragment_uses_its_whole_length(self):
+        text = "[00:01]<00:01>甲<00:01.3>乙<00:01.6>丙丁戊己庚辛\n[00:12]<00:12>甲乙丙丁戊己"
+        first, second = parse_lyrics(text, duration=25)["lines"]
+        self.assertTrue(3.4 < first["words"][-1]["end"] < 4)
+        self.assertTrue(14 < second["words"][-1]["end"] < 15)
+
     def test_plain_qrc_and_yrc(self):
         qrc = (
             '<?xml version="1.0"?><QrcInfos><Lyric_1 LyricContent="[ti:甲]\n'

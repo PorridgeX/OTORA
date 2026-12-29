@@ -11,8 +11,10 @@ from PIL import Image
 # including the pause decay. Capture after that frame, before WebGL discards it.
 METERS = """fallback => {
   if (fallback) {
-    const get = lightCanvas.getContext.bind(lightCanvas);
-    lightCanvas.getContext = (type, ...args) => type === 'webgl2' ? null : get(type, ...args);
+    const get = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, ...args) {
+      return type === 'webgl2' ? null : get.call(this, type, ...args);
+    };
   }
   const api = window.pywebview.api, invoke = api.invoke;
   let meter = {};
@@ -87,6 +89,36 @@ def verify_entry(page):
         if source.startswith("coverTone"):
             page.evaluate("back()")
             page.wait_for_function("view==='home' && !transition && !flight && !lightCanvas.isConnected")
+
+
+def verify_restore(page):
+    # Keep a standby request in flight across a restore. Releasing its old
+    # reply must not undo the wake-up or delay the first paint.
+    result = page.evaluate("""async () => {
+      const bridge = window.pywebview.api, invoke = bridge.invoke;
+      onVisibility(true);
+      while (busy) await new Promise(requestAnimationFrame);
+      clearTimeout(pollTimer);
+      const old = visual.light;
+      releaseLyricBuffers();
+      const preview = lightCanvas;
+      const frozen = readLight();
+      let release;
+      bridge.invoke = (op, args) => op === 'status'
+        ? new Promise(resolve => { release = resolve; }) : invoke(op, args);
+      const pending = poll();
+      onVisibility(false);
+      const painted = visual.light && lightCanvas !== preview && +lightCanvas.style.opacity > .8;
+      const live = readLight();
+      bridge.invoke = invoke;
+      release({data:{...state, minimized:true}});
+      await pending;
+      return {retired:!old.canvas, painted, hidden:getActivityLevel()==='hidden',
+              size:Math.max(preview.width, preview.height), peak:Math.max(...frozen),
+              delta:live.reduce((d,c,i)=>d+Math.abs(c-frozen[i]),0)/live.length};
+    }""")
+    assert result["retired"] and result["painted"] and not result["hidden"], result
+    assert result["size"] <= 192 and result["peak"] > 0 and result["delta"] < 5, result
 
 
 def verify_cover_palette(page):
@@ -319,6 +351,31 @@ def verify_brightness(page, level, ink):
                 )
 
 
+def verify_progress_glow(page):
+    # Both waveform bloom and the line marker need room to fade beyond
+    # the hit target. Moving back to the middle must clear both margins.
+    page.wait_for_function("!chromeMotion && glassAmount()===1")
+    assert page.evaluate("""() => {
+      const phase = linePhase;
+      const alpha = x => wc.getContext('2d').getImageData(x, Math.floor(wc.height/2), 1, 1).data[3];
+      try {
+        for (linePhase of [0, 1]) {
+          waveform(0, 1);
+          const pad = (wc.width - Math.round(wave.clientWidth * devicePixelRatio))/2;
+          if (pad < 1 || !alpha(pad - 1) || alpha(0)) return false;
+          waveform(1, 1);
+          if (alpha(pad - 1) || !alpha(wc.width - pad) || alpha(wc.width - 1)) return false;
+          waveform(.5, 1);
+          if (alpha(pad - 1) || alpha(wc.width - pad)) return false;
+        }
+        return true;
+      } finally {
+        linePhase = phase;
+        waveform(currentTime(), trackDuration());
+      }
+    }""")
+
+
 def verify(page, fallback):
     wait, evaluate = page.wait_for_function, page.evaluate
     page.set_default_timeout(8000)
@@ -338,6 +395,7 @@ def verify(page, fallback):
     }"""
     assert evaluate(flat_deck)
     verify_entry(page)
+    verify_progress_glow(page)
     field = page.locator("#field")
     toggle = page.locator('#listenTools [data-act="spectrum"]')
     assert field.is_hidden()
@@ -363,6 +421,7 @@ def verify(page, fallback):
     assert not evaluate("visual.settled")
     wait("visual.settled && visual.light.energy.every(v => v < .01)")
     assert evaluate("visual.light.phase") == paused
+    verify_restore(page)
 
     toggle.click()
     wait("!cfg.spectrum && +getComputedStyle(lightCanvas).opacity === 0")

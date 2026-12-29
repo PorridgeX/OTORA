@@ -540,6 +540,9 @@ class Library:
         self.covers.mkdir(exist_ok=True, parents=True)
         self.database = root / "library.sqlite3"
         self._lock = threading.Lock()
+        self._preview_lock = threading.Lock()
+        self._previews: dict[int, tuple[dict, str | None]] = {}
+        self._next_preview = -1
         self._cover_locks = [threading.Lock() for _ in range(8)]
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -654,7 +657,16 @@ class Library:
     def present_ids(self):
         """An existing queue only loses files that were removed or went missing."""
         with self._db() as db:
-            return [r[0] for r in db.execute("SELECT id FROM tracks WHERE missing=0")]
+            ids = [r[0] for r in db.execute("SELECT id FROM tracks WHERE missing=0")]
+        with self._preview_lock:
+            ids.extend(self._previews)
+        return ids
+
+    def id_for_path(self, path: Path) -> int | None:
+        """Look up a scanned file by the same normalized key used during import."""
+        with self._db() as db:
+            row = db.execute("SELECT id FROM tracks WHERE pathKey=? AND missing=0", (_key(path),)).fetchone()
+        return row[0] if row else None
 
     def indexed_folder_ids(self, path):
         """Management and test artwork also need tracks hidden from browsing."""
@@ -663,7 +675,7 @@ class Library:
                 "SELECT id FROM tracks WHERE pathKey>=? AND pathKey<? ORDER BY id", _folder_bounds(path)
             )]
 
-    def scan(self, paths: list[str], progress=None):
+    def scan(self, paths: list[str], progress=None, *, files_only=False):
         """Probe outside write transactions, then commit batches so playback stays responsive."""
         with self._lock, self._db() as db:
             result = dict(
@@ -765,7 +777,7 @@ class Library:
                 if root.is_file():
                     visit(root)
                     continue
-                if not root.is_dir():
+                if files_only or not root.is_dir():
                     failure(root, "找不到文件或目录")
                     continue
                 with db:
@@ -797,6 +809,15 @@ class Library:
                 result["missing"] += len(stale)
             commit_batch()
             result["current"] = ""
+            if files_only:
+                # Explorer selections are ordered. A failed probe must not
+                # resurrect stale metadata for a file that has been replaced.
+                keys = list(dict.fromkeys(_key(path) for path in paths if path))
+                result["ids"] = [row[0] for row in db.execute(
+                    "SELECT tracks.id FROM json_each(?) AS files "
+                    "JOIN tracks ON tracks.pathKey=files.value WHERE tracks.missing=0 ORDER BY files.key",
+                    (json.dumps([key for key in keys if key in seen]),),
+                )]
             report(True)
             return result
 
@@ -1092,7 +1113,31 @@ class Library:
                 db.execute("INSERT OR REPLACE INTO album_accents(identity,color) VALUES(?,?)", (identity, color))
         return color
 
+    def register_preview(self, path: Path, *, title: str, artist: str, duration: float,
+                         cover: Path | None = None) -> int:
+        """Expose an in-progress local stream to the player without probing or indexing it."""
+        duration = float(duration)
+        if not math.isfinite(duration) or duration < 0:
+            raise ValueError("无效的试听时长")
+        row = dict.fromkeys(_VISIBLE, 0)
+        row.update(path=str(path), folder="", title=title, artist=artist, album="", albumArtist="",
+                   genre="", duration=duration, format="在线")
+        with self._preview_lock:
+            track_id = self._next_preview
+            self._next_preview -= 1
+            row["id"] = track_id
+            self._previews[track_id] = (row, str(cover) if cover else None)
+            return track_id
+
+    def forget_preview(self, id):
+        with self._preview_lock:
+            self._previews.pop(int(id), None)
+
     def get(self, id):
+        if int(id) < 0:
+            with self._preview_lock:
+                preview = self._previews.get(int(id))
+            return dict(_track(preview[0]), online=True) if preview else None
         with self._db() as db:
             return _track(db.execute("SELECT * FROM tracks WHERE id=?", (int(id),)).fetchone())
 
@@ -1105,7 +1150,7 @@ class Library:
             rows = db.execute(f"SELECT {columns} FROM tracks WHERE id IN (SELECT value FROM json_each(?))",
                               (json.dumps(ids),))
             by_id = {row["id"]: _track(row) for row in rows}
-        return [by_id.get(i) for i in ids]
+        return [self.get(i) if type(i) is int and i < 0 else by_id.get(i) for i in ids]
 
     def edit(self, id, fields: dict):
         """Store overrides separately. Passing null for a field restores its scanned value."""
@@ -1296,6 +1341,10 @@ class Library:
 
     def cover(self, id, size=512):
         """Create a disk thumbnail lazily. Never accept arbitrary paths from the UI."""
+        if int(id) < 0:
+            with self._preview_lock:
+                preview = self._previews.get(int(id))
+            return preview[1] if preview else None
         size = max(32, min(2048, int(size)))
         with self._db() as db:
             row = db.execute("SELECT path,mtime,size FROM tracks WHERE id=?", (int(id),)).fetchone()

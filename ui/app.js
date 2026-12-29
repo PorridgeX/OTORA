@@ -89,40 +89,120 @@ const playbackTime = (now) =>
   );
 const currentTime = () => scrub?.position ?? pendingSeek?.position ?? playbackTime(performance.now());
 const digits = (n) => pad(n, 3);
-function img(id, cls = '', big = false) {
-  const key = id + (big ? 'L' : 'S');
-  return `<span class="art ${cls}" data-art="${key}">${icon('audio-lines', 27)}${arts.get(key) ? `<img draggable="false" src="${esc(arts.get(key))}">` : ''}</span>`;
+// true is reserved for full-resolution sleeves and their animated counterparts.
+// Browsers supply a width hint so a cached grid can paint before layout is known.
+const artSizes = {S: 128, M: 320, H: 480, L: 760};
+const artTier = px => px <= 128 ? 'S' : px <= 320 ? 'M' : px <= 480 ? 'H' : 'L';
+const artQueue = new Map(); // live element -> requested id + tier
+let artTimer, artHidden = false, artGeneration = 0, artPixels = 0;
+function cachedArt(key) {
+  const url = arts.get(key);
+  if (url) {
+    arts.delete(key);
+    arts.set(key, url);
+  }
+  return url;
 }
-let artWatch,
-  artQueue = new Set(),
-  artTimer;
-function mountArts(scope = document) {
-  if (!artWatch)
-    artWatch = new IntersectionObserver(
-      (entries) => {
-        for (let e of entries)
-          if (e.isIntersecting) {
-            const k = e.target.dataset.art;
-            artWatch.unobserve(e.target);
-            if (!k || !e.target.isConnected) continue;
-            if (arts.has(k)) applyArt(k, e.target);
-            else artQueue.add(k);
-          }
-        if (artQueue.size && !artTimer) artTimer = setTimeout(loadArts, 16);
-      },
-      { rootMargin: '160px' },
-    );
-  $$('[data-art]:not([data-seen])', scope).forEach((el) => {
-    el.dataset.seen = 1;
-    if (arts.has(el.dataset.art)) applyArt(el.dataset.art, el);
-    else if (el.dataset.art === track?.id + 'L') warmCover(track.id);
-    else artWatch.observe(el);
+function cacheArt(key, url) {
+  // Retain only URLs. Bound the working set by rendition cost as well as count.
+  const pixels = k => arts.get(k) ? artSizes[k.at(-1)] ** 2 : 0;
+  artPixels -= pixels(key);
+  arts.delete(key);
+  arts.set(key, url || null);
+  artPixels += pixels(key);
+  for (const old of arts.keys()) {
+    if (arts.size <= 512 && artPixels <= 24 * 1024 * 1024) break;
+    if (old === track?.id + 'L') continue;
+    artPixels -= pixels(old);
+    arts.delete(old);
+  }
+}
+function img(id, cls = '', side = 0) {
+  const key = id + (side === true ? 'L' : artTier(side * devicePixelRatio));
+  const url = !artHidden || side === true ? cachedArt(key) : null;
+  return `<span class="art ${cls}" data-art="${key}"${side === true ? '' : ' data-fit-art'}>${icon('audio-lines', 27)}${url ? `<img draggable="false" src="${esc(url)}">` : ''}</span>`;
+}
+function requestArt(el, key) {
+  if (artQueue.get(el) === key) return;
+  artQueue.delete(el);
+  if (el.dataset.art !== key) el.dataset.art = key;
+  // Re-entering the viewport need not reload a retained virtual row, even
+  // after its URL has been evicted or its size changed within the same tier.
+  if (el.renderedArt === key && el.artGeneration === artGeneration) return;
+  if (arts.has(key)) applyArt(key, el);
+  else if (key === track?.id + 'L') warmCover(track.id);
+  else {
+    artQueue.set(el, key);
+    if (!artTimer) artTimer = setTimeout(loadArts, 12);
+  }
+}
+const artWatch = (() => {
+  // Only measure thumbnails in or just outside the viewport. Device pixels
+  // track per-monitor DPI changes without forcing a layout on each scroll.
+  const sizes = new ResizeObserver(entries => {
+    for (const e of entries) {
+      const el = e.target, key = el.dataset.art;
+      if (artHidden || !el.isConnected || !key) continue;
+      // Some hosts expose the outer display's scale in devicePixelContentBoxSize
+      // even when the WebView itself is zoomed. Use the page's CSS pixel ratio.
+      const px = Math.max(e.contentRect.width, e.contentRect.height) * devicePixelRatio;
+      if (px > 0) requestArt(el, key.slice(0, -1) + artTier(px));
+    }
   });
+  const observer = new IntersectionObserver(entries => {
+    for (const {target: el, isIntersecting} of entries) {
+      if (artHidden || !el.isConnected || !isIntersecting || !el.dataset.art) {
+        artQueue.delete(el);
+        sizes.unobserve(el);
+        if (!el.isConnected || !el.dataset.art) observer.unobserve(el);
+      } else if (el.hasAttribute('data-fit-art')) {
+        sizes.observe(el, {box: 'device-pixel-content-box'});
+      } else {
+        requestArt(el, el.dataset.art);
+      }
+    }
+  }, {rootMargin: '96px', scrollMargin: '96px'});
+  return {
+    observe(el) { observer.observe(el); },
+    unobserve(el) {
+      artQueue.delete(el);
+      observer.unobserve(el);
+      sizes.unobserve(el);
+    },
+    disconnect() {
+      observer.disconnect();
+      sizes.disconnect();
+      artQueue.clear();
+      for (const el of $$('[data-art][data-seen]')) delete el.dataset.seen;
+    },
+  };
+})();
+function setArtActivityLevel(level) {
+  const hidden = level === 'hidden';
+  if (artHidden === hidden) return;
+  artHidden = hidden;
+  if (hidden) artWatch.disconnect();
+  else mountArts();
+}
+function mountArts(scope = document) {
+  if (artHidden) return;
+  for (const el of $$('[data-art]:not([data-seen])', scope)) {
+    el.dataset.seen = 1;
+    const key = el.dataset.art;
+    if (!el.hasAttribute('data-fit-art') && (arts.has(key) || key === track?.id + 'L'))
+      requestArt(el, key);
+    else artWatch.observe(el);
+  }
 }
 function applyArt(k, el) {
-  const u = arts.get(k);
-  if (u && !el.querySelector(':scope > img'))
-    el.insertAdjacentHTML('beforeend', `<img src="${esc(u)}" draggable="false">`);
+  el.renderedArt = k;
+  el.artGeneration = artGeneration;
+  const u = cachedArt(k);
+  if (u) {
+    const current = el.querySelector(':scope > img');
+    if (!current) el.insertAdjacentHTML('beforeend', `<img src="${esc(u)}" draggable="false">`);
+    else if (current.getAttribute('src') !== u) current.src = u;
+  }
   const scene = summary.scenes.indexOf(parseInt(k));
   if (!u && scene >= 0) {
     el.style.backgroundImage = 'url(covers.png)';
@@ -150,28 +230,36 @@ function applyArt(k, el) {
   }
 }
 async function loadArts() {
+  const generation = artGeneration;
+  const keys = new Set();
   try {
-    for (const size of ['L', 'S']) {
-      const keys = [...artQueue].filter((k) => k.endsWith(size)).slice(0, 40);
-      if (!keys.length) continue;
-      keys.forEach((k) => artQueue.delete(k));
-      const result = await api('covers', {
-        big: size === 'L',
-        ids: keys.map((k) => parseInt(k)).filter(Boolean),
-      });
-      for (const k of keys) {
-        arts.set(k, result[parseInt(k)] || null);
-        $$(`[data-art="${k}"]`).forEach((el) => applyArt(k, el));
+    // A small in-flight batch lets a fast scrollbar jump over the old requests.
+    // Keep pending elements registered until the reply so duplicate covers join it.
+    let tier;
+    for (const [el, key] of artQueue) {
+      if (!el.isConnected || el.dataset.art !== key) {
+        artQueue.delete(el);
+        continue;
       }
-      if (arts.size > 1500) {
-        for (const key of arts.keys()) {
-          if (key !== track?.id + 'L') arts.delete(key);
-          if (arts.size <= 1150) break;
-        }
-      }
+      tier ??= key.at(-1);
+      if (key.endsWith(tier)) keys.add(key);
+      if (keys.size >= (tier === 'S' ? 24 : 12)) break;
     }
+    if (!keys.size || artHidden) return;
+    const result = await api('covers', {size: artSizes[tier], ids: [...keys].map(k => parseInt(k))});
+    if (generation !== artGeneration || artHidden) return;
+    for (const [el, key] of artQueue) {
+      if (!keys.has(key)) continue;
+      artQueue.delete(el);
+      if (!el.isConnected || el.dataset.art !== key) continue;
+      if (!arts.has(key)) cacheArt(key, result[parseInt(key)]);
+      applyArt(key, el);
+    }
+  } catch (err) {
+    console.warn('Cover batch unavailable', err);
+    for (const [el, key] of artQueue) if (keys.has(key)) artQueue.delete(el);
   } finally {
-    artTimer = artQueue.size ? setTimeout(loadArts, 15) : null;
+    artTimer = artQueue.size && !artHidden ? setTimeout(loadArts, 8) : null;
   }
 }
 // Portraits are keyed by the artist, never by a representative song. Keep
@@ -242,7 +330,7 @@ function refreshPortraits() {
 }
 function schedulePortraits(delay = 32) {
   clearTimeout(portraitTimer);
-  if (!portraitLoading && visiblePortraits.size && !document.hidden && view !== 'immersive')
+  if (!portraitLoading && visiblePortraits.size && !artHidden && !document.hidden && view !== 'immersive')
     portraitTimer = setTimeout(loadPortraits, delay);
 }
 // Opening lyrics keeps the library mounted underneath it.
@@ -298,14 +386,14 @@ async function loadPortraits() {
 let swapNo = 0;
 function warmCover(id) {
   return Artwork.select(id, async () => {
-    const key = id + 'L';
+    const key = id + 'L', generation = artGeneration;
     if (!arts.has(key)) {
       const data = await api('covers', { big: true, ids: [id] });
-      if (track?.id !== id) return null;
-      arts.set(key, data[id] || null);
+      if (track?.id !== id || artGeneration !== generation) return null;
+      cacheArt(key, data[id]);
       $$('[data-art="' + key + '"]').forEach((el) => applyArt(key, el));
     }
-    return arts.get(key);
+    return cachedArt(key);
   }, summary.scenes.indexOf(id));
 }
 async function changeTrack(id, ready, localLyrics) {
@@ -335,7 +423,7 @@ async function changeTrack(id, ready, localLyrics) {
   }
 }
 const quality = (t) =>
-  t
+  t?.online ? '<b>在线</b>' : t
     ? `<b>${esc(t.format)}</b>${t.bitDepth ? ' ' + t.bitDepth + ' bit' : ''} <em>/</em> ${+(t.sampleRate / 1000).toFixed(2)} kHz`
     : '';
 const rank = (t) =>
@@ -414,6 +502,7 @@ function buildChrome() {
   const tabs = [
     ['home', '播放台'],
     ['library', '音乐库'],
+    ['online', '在线'],
     ['playlists', '歌单'],
     ['history', '最近播放'],
     ['stats', '统计'],
@@ -600,21 +689,76 @@ function updateButtons() {
     }
   });
   $$('.nowlike').forEach((el) => {
+    el.hidden = !!track?.online;
     el.innerHTML = icon('heart', 20, track?.favorite);
     el.classList.toggle('liked', !!track?.favorite);
     el.title = track?.favorite ? '取消喜欢' : '我喜欢';
   });
   document.body.classList.toggle('playing', willPause);
+  if (surface.className === 'online') OnlinePage.syncPlayback();
 }
+// WebView2 can continue reporting a visible document while its native host
+// is minimized. A visible, unfocused window still animates at full quality.
+let activityLevel = 'active', activityRevision = 0, pollTimer, frameRequest, releaseMeters;
+function getActivityLevel() { return activityLevel; }
+function requestPaint() {
+  if (activityLevel !== 'hidden' && !frameRequest) frameRequest = requestAnimationFrame(frame);
+}
+function syncActivity(s) {
+  const level = document.hidden || s?.hidden || s?.minimized ? 'hidden'
+    : s?.foreground === false ? 'background' : 'active';
+  if (activityLevel === level) return;
+  const waking = activityLevel === 'hidden';
+  activityLevel = level;
+  setArtActivityLevel(level);
+  setLyricActivityLevel(level);
+  if (level === 'hidden') {
+    releaseIntro?.();
+    cancelAnimationFrame(frameRequest);
+    frameRequest = 0;
+    clearTimeout(portraitTimer);
+    releaseMeters = setTimeout(() => {
+      if (activityLevel !== 'hidden') return;
+      for (const canvas of $$('#meter, #wave canvas')) {
+        canvas.width = canvas.height = 1;
+        meterRows.delete(canvas);
+      }
+      visual.waveFrom = [];
+    }, 6000);
+  } else if (waking) {
+    clearTimeout(releaseMeters);
+    canvasDirty = waveDirty = true;
+    visual.settled = false;
+    schedulePortraits(0);
+    requestPaint();
+  }
+}
+function onVisibility(hidden = document.hidden) {
+  if (!window.otoraReady) return;
+  // Resume painting with the local clock. A pending standby reply must not
+  // put the window back to sleep after this edge.
+  activityRevision++;
+  syncActivity({hidden, foreground: document.hasFocus()});
+  clearTimeout(pollTimer);
+  if (!busy) pollTimer = setTimeout(poll, activityLevel === 'hidden' ? 1500 : 0);
+}
+document.addEventListener('visibilitychange', () => onVisibility());
+window.addEventListener('focus', () => onVisibility());
+window.chrome?.webview?.addEventListener('message', ({data}) => {
+  if (data === 'otora:hidden' || data === 'otora:visible') onVisibility(data === 'otora:hidden');
+});
 let busy = false;
 async function poll() {
+  if (busy) return;
+  const activity = activityRevision;
   try {
-    if (!busy && !pendingCommand) {
+    if (!pendingCommand) {
       busy = true;
       const serial = commandNo, revision = windowRevision;
       try {
-        const r = await api('status');
-        if (serial === commandNo) applyStatus(r, revision);
+        const r = await api('status', activityLevel === 'hidden'
+          ? {standby:true, trackId:track?.id, playing:state?.playing} : {});
+        if (serial === commandNo && activity === activityRevision && !r.standby) applyStatus(r, revision);
       } finally {
         busy = false;
       }
@@ -622,10 +766,11 @@ async function poll() {
   } catch (err) {
     console.warn('Status update', err);
   }
-  setTimeout(
+  pollTimer = setTimeout(
     poll,
-    document.hidden
-      ? 950
+    activityLevel === 'hidden'
+      ? 1500
+      : activity !== activityRevision ? 0
       : clockRunning(state) || state?.loading
         ? view === 'immersive' || view === 'home'
           ? 75
@@ -637,14 +782,14 @@ async function poll() {
 }
 let commandNo = 0;
 async function command(op, p = {}, replaceQueue = op === 'start' || op === 'playArtist' || op === 'playAlbum') {
-  const n = ++commandNo, revision = windowRevision;
+  const n = ++commandNo, revision = windowRevision, activity = activityRevision;
   pendingCommand++;
   try {
     const s = await api(op, p);
     if (s && n === commandNo) {
       // A new selection can replace the rest of the queue without changing its size or cursor.
       const sameSlot = s.index === state.index && s.count === state.count && s.track?.id === track?.id;
-      applyStatus(s, revision, replaceQueue);
+      applyStatus(s, revision, replaceQueue, activity);
       if (op === 'start' && sameSlot) renderDeskQueue();
     }
   } finally {
@@ -671,7 +816,19 @@ function play(id, opts = {}, random = false) {
   if (random) cfg.shuffle = true;
   return command('start', { id, opts, random });
 }
-function applyStatus(s, revision = windowRevision, replaceQueue = false) {
+async function loadTrackWave(id, previousWave = samples) {
+  const wave = await api('wave', { id, withTempo: true });
+  const a = Array.isArray(wave) ? wave : wave.samples;
+  if (track?.id !== id || (id < 0 && !a.length && samples.length && visual.buffered === id)) return;
+  setLyricTempo(wave.bpm);
+  visual.buffered = a.length ? id : null;
+  visual.waveFrom = canMove() ? previousWave : [];
+  samples = a;
+  canvasDirty = true;
+  visual.settled = false;
+  visual.waveStart = performance.now();
+}
+function applyStatus(s, revision = windowRevision, replaceQueue = false, activity = activityRevision) {
   if (!s) return;
   const prev = state;
   if ((revision !== windowRevision || windowPending) && prev) {
@@ -690,6 +847,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false) {
     ? playbackTime(now)
     : 0;
   state = s;
+  if (activity === activityRevision) syncActivity(s);
   if (s.mini) syncMini(s.mini);
   const heartChanged = sameTrack && track && track.favorite !== s.track.favorite;
   const albumChanged = track?.albumKey !== s.track?.albumKey;
@@ -720,20 +878,12 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false) {
     const previousWave = samples;
     if (!track || !canMove()) samples = [];
     lyrics = track ? {status: 'reading'} : {};
+    setLyricTempo(null);
     if ($('#mask:not([hidden]) :is(.cueSettings,.cueSources,.lyricEditor)')) hide('#mask');
     let localLyrics;
     abStart = null;
     if (track) {
-      let id = track.id;
-      api('wave', { id }).then((a) => {
-        if (track?.id === id) {
-          visual.waveFrom = canMove() ? previousWave : [];
-          samples = a;
-          canvasDirty = true;
-          visual.settled = false;
-          visual.waveStart = performance.now();
-        }
-      });
+      loadTrackWave(track.id, previousWave);
       localLyrics = fetchLyrics();
     }
     const ready = warmCover(track?.id);
@@ -774,15 +924,21 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false) {
     if (scanDone >= 0 || s.scan.serial > 0) {
       $('#scanFlag')?.remove();
       const r = s.scan;
-      if (r.serial)
+      if (r.serial && (!r.opened || r.failed))
         notify(
           `扫描 ${r.scanned || 0} 首  ·  新增 ${r.added || 0}  ·  更新 ${r.updated || 0}${r.failed ? '  ·  失败 ' + r.failed + ' ' + r.errors?.[0] : ''}`,
           5100,
         );
-      arts.clear();
-      Artwork.reset();
-      // The updated summary supplies atlas indices on a first-time import.
-      refresh(true).then(() => warmCover(track?.id));
+      if (!r.opened || r.added || r.updated) {
+        if (!r.opened || r.updated) {
+          artGeneration++;
+          artPixels = 0;
+          arts.clear();
+          Artwork.reset();
+        }
+        // The updated summary supplies atlas indices on a first-time import.
+        refresh(true).then(() => warmCover(track?.id));
+      }
     }
     scanDone = s.scan.serial;
   }
@@ -911,7 +1067,7 @@ function deckTrack(onHome = surface.className === 'home') {
   box.setAttribute('aria-expanded', String(view === 'immersive'));
   box.title = ['切换歌词', track.title, track.artist].filter(Boolean).join(' · ');
   box.setAttribute('aria-label', box.title);
-  box.innerHTML = img(track.id) +
+  box.innerHTML = img(track.id, '', true) +
     `<span><strong><span>${esc(track.title)}</span></strong><small>${esc(track.artist)}</small></span>`;
   deckTitleSize.observe($('strong', box));
   deckTitleSize.observe($('strong > span', box));
@@ -944,6 +1100,7 @@ async function draw(keepLyrics = false) {
   deckTrack();
   let ready;
   if (view === 'home') ready = home(seq);
+  else if (view === 'online') OnlinePage.mount();
   else if (view === 'stats') statsPage();
   else if (view === 'playlists') playlistPage();
   else ready = library(seq);
@@ -1061,6 +1218,7 @@ async function renderShelf(seq = viewSeq) {
   // Reserve the two lines under each square and fit whole covers at any aspect ratio.
   const side = clamp(grid.clientHeight - 56, 112, 320);
   const n = Math.max(2, Math.ceil((grid.clientWidth + gap) / (side + gap)));
+  const coverWidth = (grid.clientWidth + gap) / n - gap;
   const off = shelfPage * n;
   const opts = shelfTab === 'recent' ? { recent: true } : { missing: false };
   const result = await api(shelfTab === 'recent' ? 'tracks' : 'discover', {
@@ -1084,7 +1242,7 @@ async function renderShelf(seq = viewSeq) {
       .map((t, i) => {
         remember(t);
         return `<button class="pick" data-act="pick" data-id="${t.id}" style="--i:${i}" title="${esc(t.title + ' · ' + t.artist)}">
-          <span class="jacket">${img(t.id, '', true)}<time>${clock(t.duration)}</time><i class="cut">${icon('play', 17, true)}</i></span>
+          <span class="jacket">${img(t.id, '', coverWidth)}<time>${clock(t.duration)}</time><i class="cut">${icon('play', 17, true)}</i></span>
           <span><strong>${esc(t.title)}</strong><small><span>${esc(t.artist)}</span><b>${esc(t.format)}</b></small></span></button>`;
       })
       .join('') ||
@@ -1403,7 +1561,9 @@ function useAction(el, e) {
   const id = +el.closest('[data-id]')?.dataset.id;
   const t = tracks.get(id) || track;
   if (act === 'win') return windowAction(key);
-  if (['library', 'home', 'playlists', 'history', 'favorites', 'stats'].includes(act)) return go(act);
+  if (['library', 'home', 'online', 'playlists', 'history', 'favorites', 'stats'].includes(act)) return go(act);
+  if (track?.online && ['alignLyrics', 'heart', 'loadLrc'].includes(act))
+    return notify('请先在「在线」页保存到音乐库');
   if (['next', 'previous', 'toggle'].includes(act)) return control(act);
   if (act === 'song') return playRow(t);
   if (act === 'pick') return play(t.id, shelfOpts);
@@ -1528,6 +1688,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.code === 'Space' && e.target.matches('[data-act="lyricArtist"]')) return;
+  if (e.code === 'Space' && e.target.closest('.online button')) return;
   if (
     e.target.matches('input:not([type=range]),textarea,select') ||
     (e.target.matches('input[type=range]') && e.key.startsWith('Arrow'))
@@ -1615,8 +1776,8 @@ function syncProgressStyle() {
   wave.classList.toggle('lineProgress', !!target);
   waveDirty = true;
 }
-function drawProgressLine(c, progress, duration, tint, amount, thickness) {
-  const {width, height} = wc;
+function drawProgressLine(c, progress, duration, tint, amount, thickness, width) {
+  const height = wc.height;
   const top = Math.floor((height - thickness) / 2), mid = top + thickness / 2;
   const position = progress * width;
   c.save();
@@ -1673,17 +1834,23 @@ function waveHighlight(c, left, top, width, height, d) {
   c.drawImage(stamp, left - pad, top - pad);
 }
 function waveform(pos, dur) {
-  const w = wc.clientWidth,
+  const w = wave.clientWidth,
     h = wc.clientHeight;
   if (!w || !h) return;
+  // Only the paint surface extends beyond the slider. Keep the cursor,
+  // sample columns and click targets in the same physical pixels.
   const d = devicePixelRatio,
+    trackWidth = Math.round(w * d),
+    bleed = Math.round((wc.clientWidth - w) * d / 2),
+    canvasWidth = trackWidth + bleed * 2,
     c = wc.getContext('2d');
-  if (wc.width !== Math.round(w * d) || wc.height !== Math.round(h * d)) {
-    wc.width = Math.round(w * d);
+  if (wc.width !== canvasWidth || wc.height !== Math.round(h * d)) {
+    wc.width = canvasWidth;
     wc.height = Math.round(h * d);
   }
-  c.setTransform(wc.width / w, 0, 0, wc.height / h, 0, 0);
-  c.clearRect(0, 0, w, h);
+  c.resetTransform();
+  c.clearRect(0, 0, wc.width, wc.height);
+  c.setTransform(trackWidth / w, 0, 0, wc.height / h, bleed, 0);
   const glass = glassAmount(),
     line = linePhase * linePhase * (3 - 2 * linePhase),
     thickness = Math.max(2, Math.round(3 * d)),
@@ -1723,8 +1890,8 @@ function waveform(pos, dur) {
   };
   // Draw the flat bars on physical pixels, including at 125% and 150% scaling.
   const barWidth = Math.max(1, Math.round((2.2 - .2 * glass) * d));
-  const cursor = clamp((now * wc.width - glass * barWidth / 2) * n / wc.width, 0, n - 1);
-  c.resetTransform();
+  const cursor = clamp((now * trackWidth - glass * barWidth / 2) * n / trackWidth, 0, n - 1);
+  c.setTransform(1, 0, 0, 1, bleed, 0);
   for (let i = 0; line < 1 && i < n; i++) {
     let peak = peakAt(samples, i);
     if (before?.length && blend < 1) peak += (1 - smooth) * (peakAt(before, i) - peak);
@@ -1738,7 +1905,7 @@ function waveform(pos, dur) {
     c.fillStyle = distance >= 0 ? played : hoverPos != null && i / n < hoverPos
       ? '#ffffffbc' : '#ffffff55';
     const pixels = Math.round((1 - line) * height * wc.height / h + line * thickness);
-    const left = Math.round(i * wc.width / n), top = Math.floor((wc.height - pixels) / 2);
+    const left = Math.round(i * trackWidth / n), top = Math.floor((wc.height - pixels) / 2);
     c.fillRect(left, top, barWidth, pixels);
     if (light > 0) {
       c.save();
@@ -1751,15 +1918,15 @@ function waveform(pos, dur) {
   if (state.loop && dur) {
     c.fillStyle = tint + '45';
     const inset = line * Math.max(0, wc.height - 10 * d) / 2;
-    c.fillRect((state.loop[0] / dur) * wc.width, inset,
-      ((state.loop[1] - state.loop[0]) / dur) * wc.width, wc.height - 2 * inset);
+    c.fillRect((state.loop[0] / dur) * trackWidth, inset,
+      ((state.loop[1] - state.loop[0]) / dur) * trackWidth, wc.height - 2 * inset);
   }
-  if (line > 0) drawProgressLine(c, now, dur, tint, line, thickness);
+  if (line > 0) drawProgressLine(c, now, dur, tint, line, thickness, trackWidth);
   if (!dur || glass === 1 || line === 1) return;
   // Retract the classic marker as its light transfers to the waveform.
   const flat = Math.max(1, Math.round(2 * d));
   const width = flat + (2.5 * d - flat) * glass;
-  const left = clamp(Math.round(now * wc.width - width / 2), 0, wc.width - width);
+  const left = clamp(Math.round(now * trackWidth - width / 2), 0, trackWidth - width);
   const stem = wc.height - (wc.height - Math.min(21 * d, wc.height * .68)) * glass;
   const inset = (wc.height - stem * (1 - line) - thickness * line) / 2;
   const cap = width * (1 - glass) * (1 - line);
@@ -1776,8 +1943,9 @@ function waveform(pos, dur) {
   c.restore();
 }
 function frame(now) {
-  requestAnimationFrame(frame);
-  if (!state || document.hidden) return;
+  frameRequest = 0;
+  requestPaint();
+  if (!state || document.hidden || activityLevel === 'hidden') return;
   if (linePhase !== lineTarget) {
     const step = Math.max(0, now - lineTick) / 380;
     linePhase = clamp(linePhase + (lineTarget ? step : -step));
@@ -1903,6 +2071,7 @@ async function boot() {
   cfg.lyricLayout ??= 'diagonal';
   cfg.progressStyle ??= 'wave';
   cfg.autoHideLyrics ??= true;
+  cfg.lyricCountIn ??= true;
   cfg.autoBrightness ??= true;
   cfg.lyricBrightness ??= 44;
   cfg.ambientPulse ??= 125;
@@ -1927,7 +2096,7 @@ async function boot() {
     fitTitle();
     canvasDirty = true;
   });
-  requestAnimationFrame(frame);
+  requestPaint();
   poll();
   window.otoraReady = true;
 }

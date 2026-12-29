@@ -11,14 +11,17 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .bili_buffer import is_buffering
+from .bili_online import BiliOnline
 from .library import EXTENSIONS, Library
 from .lyric_credits import credit_indices
+from .lyric_prefetch import LyricPrefetch
 from .lyric_timing import LyricTiming, resolve_source
 from .lyrics import load_lyrics
 from .online_lyrics import OnlineLyrics
 from .player import Player
 from .portraits import ArtistPortraits
-from .waveform import waveform
+from .waveform import waveform, waveform_with_bpm
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ROOT / "assets" / "scenes"
@@ -51,6 +54,8 @@ class DesktopAPI:
             ]:
                 self._lib.create_playlist(name, rules)
         self._player = Player(self._lib, home, media=media)
+        self._prefetch = LyricPrefetch(self._player, self._timing, self._online, self._scenes)
+        self._bili = BiliOnline(self._home, self._lib, self._player, self._index_download)
         self._portraits = ArtistPortraits(self._home, self._player.settings.get("artistPhotos", False))
 
     def _bind(self, window):
@@ -58,6 +63,7 @@ class DesktopAPI:
 
         self._window = window
         self._placement = WindowController(window)
+        self._placement.on_open_files = self._open_files
 
         def drop(event):
             paths = [
@@ -92,11 +98,18 @@ class DesktopAPI:
                 shutil.copyfile(source, staged)
                 staged.replace(target)
 
-    def _scan(self, paths, *, cache_scenes=False):
+    def _open_files(self, paths):
+        # Only the native launcher and the verified Explorer handoff enter here.
+        return self._scan(paths, play_files=True)
+
+    def _scan(self, paths, *, cache_scenes=False, play_files=False):
         if not paths:
             return False
-        if not self._gate.acquire(False):
+        if not self._gate.acquire(blocking=play_files):
             raise ValueError("上一次扫描仍在进行")
+        if play_files and self._player.dead.is_set():
+            self._gate.release()
+            return False
         serial = self._task["serial"] + 1
         self._task = dict(busy=True, serial=serial, scanned=0)
 
@@ -107,10 +120,16 @@ class DesktopAPI:
             try:
                 if cache_scenes:
                     self._cache_scenes()
-                report = self._lib.scan(paths, progress)
+                report = self._lib.scan(paths, progress, files_only=play_files)
                 with self._mix_lock:
                     self._mixed = None
-                self._player.reconcile()
+                if play_files:
+                    ids = report.pop("ids")
+                    report["opened"] = True
+                    if ids and not self._player.dead.is_set():
+                        self._player.open_files(ids)
+                else:
+                    self._player.reconcile()
                 self._task = dict(report, serial=serial, busy=False)
             except Exception as exc:
                 logging.exception("Import")
@@ -120,6 +139,27 @@ class DesktopAPI:
 
         threading.Thread(target=work, name="Index media", daemon=True).start()
         return True
+
+    def _index_download(self, path):
+        with self._gate:
+            self._lib.scan([str(path)])
+            with self._mix_lock:
+                self._mixed = None
+            return self._lib.id_for_path(path)
+
+    def _online_audio(self, p):
+        if p.get("action") in ("folder", "catalog"):
+            from webview import FileDialog
+
+            if p["action"] == "folder":
+                return self._bili.choose(self._window.create_file_dialog(FileDialog.FOLDER, allow_multiple=False))
+            from .bili_csv import read_catalog
+
+            files = self._window.create_file_dialog(
+                FileDialog.OPEN, allow_multiple=True, file_types=("拾音清单 (*.csv)",)
+            )
+            return read_catalog(files) if files else []
+        return self._bili.command(p)
 
     def _dialog(self, folder=False, lyric=False):
         from webview import FileDialog
@@ -141,13 +181,15 @@ class DesktopAPI:
     def _playlist(self, p):
         lib = self._lib
         action, pid, ids = p["action"], p.get("id"), p.get("ids")
+        if ids and any(i < 0 for i in ids):
+            raise ValueError("请先在「在线」页保存到音乐库")
         if action == "create":
             return lib.create_playlist(p["name"], p.get("rules"), track_ids=ids)
         if action == "saveQueue":
             with self._player.lock:
                 if type(p.get("version")) is not int or self._player.queue_version != p["version"]:
                     raise ValueError("播放队列已变化，请重新保存")
-                ids = self._player.queue[:]
+                ids = [i for i in self._player.queue if i > 0]
             if not ids:
                 raise ValueError("队列为空")
             return lib.create_playlist(p["name"], track_ids=ids)
@@ -190,8 +232,8 @@ class DesktopAPI:
             scenes=lib.indexed_folder_ids(self._scenes),
         )
 
-    def _status(self):
-        state = dict(self._player.status(), scan=self._task, masterVolume=self._player.settings.get("volume"),
+    def _status(self, *, meters=True):
+        state = dict(self._player.status(meters=meters), scan=self._task, masterVolume=self._player.settings.get("volume"),
                      mini=self._mini.status() if self._mini else None, **self._window_state())
         job = self._lyric_job
         if job and job["phase"] and state["track"] and state["track"]["id"] == job["id"]:
@@ -212,6 +254,22 @@ class DesktopAPI:
     def _call(self, op, p):
         lib, player = self._lib, self._player
         id = p.get("id")
+        if op == "bili":
+            return self._online_audio(p)
+        if op == "mandarinPack":
+            pack = self._timing.pack
+            return pack.install() if p.get("action") == "install" else pack.status()
+        if op == "defaultPlayer":
+            from .file_associations import configure_default_player
+
+            configure_default_player()
+            return True
+        if type(id) is int and id < 0:
+            if op == "lyrics" and not p.get("select"):
+                return dict(lines=[], synced=False, source="", canSearch=False, canSearchOnline=False)
+            if op in ("albumAccent", "favorite", "edit", "remove", "reveal", "note",
+                      "lyrics", "onlineLyrics", "lyricTiming"):
+                raise ValueError("请先在「在线」页保存到音乐库")
         if op == "init":
             return dict(
                 summary=self._summary(),
@@ -224,6 +282,17 @@ class DesktopAPI:
         if op == "summary":
             return self._summary()
         if op == "status":
+            if p.get("standby"):
+                mode = self._window_state()
+                if mode.get("hidden") or mode.get("minimized"):
+                    # The main renderer owns lyric matching for the mini strip.
+                    # Wake it only on a track/playback change, without meters.
+                    if self._mini and self._mini.status().get("visible"):
+                        current = self._status(meters=False)
+                        track = current.get("track") or {}
+                        if track.get("id") != p.get("trackId") or current["playing"] != p.get("playing"):
+                            return current
+                    return {"standby": True}
             return self._status()
         if op == "mini":
             if not self._mini:
@@ -234,7 +303,7 @@ class DesktopAPI:
                 return options
             return self._mini.action(p)
         if op == "miniStatus":
-            state = player.status()
+            state = player.status(meters=False)
             settings = player.settings
             return dict(track=state["track"], playing=state["playing"], position=state["position"],
                         fadingOut=state.get("fadingOut", False),
@@ -285,9 +354,12 @@ class DesktopAPI:
             return self._portraits.get(lib.visible_artists(names), bool(p.get("big")),
                                        p.get("online") is True)
         if op == "covers":
+            size = p.get("size", 760 if p.get("big") else 128)
+            if type(size) is not int or size not in (128, 320, 480, 760):
+                raise ValueError("不支持的封面尺寸")
             res = {}
             for i in p["ids"][:60]:
-                path = lib.cover(i, 760 if p.get("big") else 128)
+                path = lib.cover(i, size)
                 res[i] = Path(path).as_uri() if path else None
             return res
         if op == "queue":
@@ -318,7 +390,7 @@ class DesktopAPI:
             player.start(p.get("opts", {}), id, p.get("random", False))
         elif op == "config":
             player.update(p)
-            if "autoAlignLyrics" in p or "hideLyricCredits" in p:
+            if {"autoAlignLyrics", "hideLyricCredits", "mandarinTiming"} & p.keys():
                 self._lyric_revision += 1
             if "artistPhotos" in p:
                 self._portraits.enable(player.settings["artistPhotos"])
@@ -372,7 +444,12 @@ class DesktopAPI:
             with self._wave:
                 track = lib.get(id)
                 if track and player.cur and player.cur["id"] == id:
-                    return waveform(track["path"], str(self._home / "wave"), rms=True)
+                    if track.get("online"):
+                        if is_buffering(Path(track["path"])):
+                            return []
+                        return waveform(track["path"], str(Path(track["path"]).parent / "wave"), rms=True)
+                    samples, bpm = waveform_with_bpm(track["path"], str(self._home / "wave"))
+                    return {"samples": samples, "bpm": bpm} if p.get("withTempo") else samples
                 return []
         elif op == "lyricTiming":
             track = lib.get(id) if type(id) is int else None
@@ -387,33 +464,37 @@ class DesktopAPI:
                 override, offset = note.get("file"), note.get("offset")
                 preferred = note.get("preferOnline") is True
                 revision = self._lyric_revision
-                options = {k: player.settings[k] for k in ("autoAlignLyrics", "audioWordTiming", "onlineLyrics")}
+                options = {k: player.settings[k] for k in
+                           ("autoAlignLyrics", "audioWordTiming", "mandarinTiming", "onlineLyrics")}
                 options.update(offset=offset, preferOnline=preferred)
 
             def same_source(note):
                 return note.get("file") == override and (note.get("preferOnline") is True) == preferred
 
-            if automatic:
-                def still_current():
-                    with player.lock:
-                        current = player.notes.get(str(id), {})
-                        return (player.cur and player.cur["id"] == id
-                                and same_source(current)
-                                and (not retry or (player.settings["onlineLyrics"] and not override
-                                                   and self._lyric_revision == revision
-                                                   and not current.get("offset")))
-                                and player.settings["autoAlignLyrics"] == options["autoAlignLyrics"]
-                                and player.settings["audioWordTiming"] == options["audioWordTiming"])
+            def still_current():
+                with player.lock:
+                    current = player.notes.get(str(id), {})
+                    return (not player.dead.is_set() and player.cur and player.cur["id"] == id
+                            and same_source(current)
+                            and (current.get("offset") or 0) == (offset or 0)
+                            and (not retry or (player.settings["onlineLyrics"] and not override
+                                               and self._lyric_revision == revision
+                                               and not current.get("offset")))
+                            and player.settings["mandarinTiming"] == options["mandarinTiming"]
+                            and player.settings["autoAlignLyrics"] == options["autoAlignLyrics"]
+                            and player.settings["audioWordTiming"] == options["audioWordTiming"])
 
+            if automatic:
                 if retry:
                     if track["missing"] or Path(track["path"]).parent == self._scenes or not still_current():
                         return
                     if load_lyrics(track["path"], duration=track["duration"])["lines"]:
                         return
-                    if not self._timing.rematch(track, self._online, p.get("key"), options, still_current):
-                        return
+                    with self._prefetch.foreground():
+                        if not self._timing.rematch(track, self._online, p.get("key"), options, still_current):
+                            return
                 else:
-                    with self._lyric_progress(id, p.get("key")) as progress:
+                    with self._prefetch.foreground(p.get("key")), self._lyric_progress(id, p.get("key")) as progress:
                         self._timing.analyze(track, override, self._online, p.get("key"), options, still_current,
                                              progress=progress)
                 if still_current():
@@ -426,7 +507,9 @@ class DesktopAPI:
                 return
             # Audio decoding and analysis run off the UI thread without the
             # playback lock. Estimates are previews and do not change lyrics.
-            result = self._timing.edit(track, override, self._online, dict(p, preferOnline=preferred), options)
+            with self._prefetch.foreground():
+                result = self._timing.edit(track, override, self._online, dict(p, preferOnline=preferred),
+                                           options, still_current)
             if p["action"] in ("estimate", "words"):
                 with player.lock:
                     if not player.cur or player.cur["id"] != id or not same_source(player.notes.get(str(id), {})):
@@ -468,7 +551,7 @@ class DesktopAPI:
                             and (current.get("preferOnline") is True) == preferred
                             and (refresh or choice is not None or player.settings["onlineLyrics"]))
 
-            with self._lyric_progress(id) as progress:
+            with self._prefetch.foreground(), self._lyric_progress(id) as progress:
                 result = self._online.lookup(track, refresh=refresh, choice=choice,
                                              plain=p.get("plain") is True, query=p.get("query") if refresh else None,
                                              active=active, progress=progress)
@@ -517,6 +600,8 @@ class DesktopAPI:
             source, has_local = resolve_source(track, settings.get("file"), self._online if can_search else None, preferred)
             options = dict(player.settings, offset=settings.get("offset"))
             doc = self._timing.apply(track, source, settings.get("file"), options)
+            if doc.get("analysisKey") and doc["analysisKey"] == self._prefetch.analyzing_key:
+                doc["prefetching"] = True
             return dict(doc, canSearch=can_search and not has_local, canSearchOnline=can_search,
                         creditLines=credit_indices(track, doc["lines"]),
                         hideLyricCredits=options["hideLyricCredits"], **settings)

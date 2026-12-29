@@ -66,7 +66,7 @@ BRIDGE = """data => {
   const track = {id:1, title:'纸桥', artist:'歌词演示', album:'离线测试', duration:data.duration,
                  format:'FLAC', sampleRate:48000, bitDepth:24, lossless:true, channels:2};
   const settings = {volume:0, theme:'dark', accent:'#ffe334', motion:true, coverAccent:false,
-                    translations:true, font:'auto', lyricSize:29, spectrum:false, repeat:'off'};
+                    translations:true, lyricCountIn:true, font:'auto', lyricSize:29, spectrum:false, repeat:'off'};
   let base = data.initial, since = performance.now(), playing = false, fullscreen = false;
   const status = () => ({
     track, playing, fullscreen, position:base+(playing ? (performance.now()-since)/1000 : 0),
@@ -96,12 +96,12 @@ BRIDGE = """data => {
       const readingTop = body.top + head, readingHeight = body.height;
       const padding = innerHeight < 540 ? 7 : Math.min(26, Math.max(10, body.height * .021));
       const words = line ? [...line.querySelectorAll('span.word')] : [];
-      return {index:line ? Number(line.dataset.act.split('.')[1]) : -1, active:active.length,
+      return {index:line?.dataset.act ? Number(line.dataset.act.split('.')[1]) : -1, active:active.length,
               center:b ? (b.y + b.height/2 - r.y) / r.height : null,
               scroll:el.scrollTop, height:r.height, top:b?.y, size:css && parseFloat(css.fontSize),
               screenY:b ? b.y + b.height/2 : null, baseline:readingTop + .48 * readingHeight,
               pitch:css && parseFloat(css.fontSize) * 1.44 + 2 * padding,
-              textTop:line?.querySelector('.original').getBoundingClientRect().top,
+              textTop:line?.querySelector('.original')?.getBoundingClientRect().top,
               fadeEnd:readingTop + .15 * readingHeight,
               block:line?.offsetHeight,
               progress:words.map(w => parseFloat(getComputedStyle(w).getPropertyValue('--word')) || 0)};
@@ -124,7 +124,10 @@ BRIDGE = """data => {
         test.notes.push(p);
         data.lyrics.offset = p.offset;
         return {data:p};
-      case 'wave': return {data:Array(640).fill(.5)};
+      case 'wave': {
+        const samples = Array(640).fill(.5);
+        return {data:p?.withTempo ? {samples, bpm:test.bpm ?? null} : samples};
+      }
       case 'covers': return {data:{1:null}};
       case 'discover': case 'tracks': return {data:{items:[track],total:1,duration:track.duration}};
       case 'control':
@@ -187,6 +190,262 @@ def expect_words(page, index, delta):
         raise AssertionError(
             f"Line {index} expected {expected}, got {page.evaluate('lyricTest.inspect()')}"
         ) from exc
+
+
+def verify_word_rests(page):
+    # Reuse the mixed score. The estimate ends at 4.8, the explicit sustained
+    # word at 16. Both stay highlighted through the rest, even past row.end.
+    page.evaluate("""() => {
+      const [estimate, plain, native] = lyrics.lines;
+      lyrics = {...lyrics, offset:.25, lines:[
+        {...estimate, end:12}, native, {...plain, start:24, end:30}
+      ]};
+      writeLines();
+    }""")
+    for style in ("classic", "ambient"):
+        click_tool(page, f"lyricStyle.{style}")
+        for cue, index, progress in (
+            (4.81, 0, [100] * 4),
+            (11.999, 0, [100] * 4),
+            (12, 1, [0, 0]),
+            (14.5, 1, [100, 50]),
+            (16, 1, [100, 100]),
+            (23.999, 1, [100, 100]),
+            (24, 2, []),
+            (20, 1, [100, 100]),
+            (3.55, 0, [100, 100, 100, 50]),
+        ):
+            position = cue - .25
+            page.evaluate("t => lyricTest.set(t)", position)
+            page.wait_for_function("t => prevTime === t", arg=position)
+            result = page.evaluate("lyricTest.inspect()")
+            assert (result["active"], result["index"], result["progress"]) == (1, index, progress), (
+                style, cue, result
+            )
+            assert page.locator("#verses .at .word.done").count() == progress.count(100)
+            assert page.locator("#verses .at .word.lit").count() == progress.count(50)
+    print("Estimated and native words held through rests, offsets and reverse seeks in both skins", flush=True)
+
+
+def verify_sustained_punctuation(page):
+    # An ellipsis sharing one cue can be twice as wide as the sung Han glyph.
+    # Measure the painted box as well as the numerical clock.
+    page.evaluate("""() => {
+      lyricTest.set(2.5);
+      lyrics = {synced:true,offset:0,lines:[
+        {start:0,end:8,text:'微光……',words:[],translations:[],estimatedWords:[
+          {text:'微',start:0,end:.5},{text:'光……',start:.5,end:4.5}
+        ]},
+        {start:8,end:14,text:'mist…',translations:[],words:[{text:'mist…',start:8,end:12}]}
+      ]};
+      writeLines();
+    }""")
+    for style in ("classic", "ambient"):
+        click_tool(page, f"lyricStyle.{style}")
+        colors = []
+        for t, progress in ((2.5, 50), (4.3, 95), (6, 100), (2.5, 50)):
+            page.evaluate("t => lyricTest.set(t)", t)
+            page.wait_for_function("t => prevTime === t", arg=t)
+            assert page.evaluate("lyricTest.inspect().progress") == [100, progress]
+            glyph = page.locator("#verses .at .word").last
+            assert glyph.evaluate("""el => {
+              const r = new Range();
+              r.setStart(el.firstChild, 0);
+              r.setEnd(el.firstChild, 1);
+              return el.parentElement.textContent === '光……' &&
+                Math.abs(el.getBoundingClientRect().width - r.getBoundingClientRect().width) < 1;
+            }""")
+            colors.append(page.locator("#verses .at .wordTail").evaluate("el => getComputedStyle(el).color"))
+        assert len(set(colors)) == 3 and colors[0] == colors[-1]
+        assert page.locator("#verses .word").last.text_content() == "mist…"
+    print("Held syllables filled over the full cue without counting punctuation width", flush=True)
+
+
+def verify_count_in(page):
+    # A sustained note leaves only two seconds of silence before the second
+    # cue. The next gap is exactly four seconds, measured from the final word.
+    page.evaluate("""() => {
+      lyricTest.set(3.25);
+      lyrics = {synced:true, timingKey:'beats', offset:.25, lines:[
+        [6,12,'纸桥'], [14,18,'微光'], [22,27,'弦声'], [30,33,'渐远']
+      ].map(([start, end, text]) => ({
+        start, end:start+8, text, translations:[], words:[
+          {text:text[0],start,end:start+1}, {text:text[1],start:start+1,end}
+        ]
+      }))};
+      writeLines();
+    }""")
+    cues = page.locator("#verses > button.countIn")
+    active = page.locator("#verses > button.at")
+    assert not cues.count()
+    # Even a late tempo result must not move a visible line in a single
+    # frame. A later interlude should not take any space until it nears.
+    assert page.evaluate("""async () => {
+      const row = $('#verses [data-act="line.0"]'), top = row.getBoundingClientRect().top;
+      lyricTest.bpm = 120;
+      await loadTrackWave(track.id);
+      return scrollingRows.has(row) && Math.abs(row.getBoundingClientRect().top - top) < 2 &&
+        getComputedStyle($('#verses .countIn span')).opacity === '0';
+    }""")
+    page.wait_for_function("!scrollingRows.size")
+    assert cues.count() == 1
+    assert cues.evaluate_all("""rows => rows.every(el => el.inert &&
+        !el.hasAttribute('data-act') && el.querySelectorAll('i').length === 4)""")
+    assert page.locator('#verses > button[data-act]').evaluate_all(
+        "rows => rows.map(el => el.dataset.act)"
+    ) == [f"line.{i}" for i in range(4)]
+
+    def check(cue, expected):
+        position = cue - .25
+        page.evaluate("t => lyricTest.set(t)", position)
+        page.wait_for_function("t => prevTime === t", arg=position)
+        assert active.count() == 1
+        if isinstance(expected, int):
+            assert active.evaluate("el => el.classList.contains('countIn')")
+            lit = active.locator("i").evaluate_all("dots => dots.map(el => el.classList.contains('beatLit'))")
+            assert lit == [i < expected for i in range(4)], (cue, lit)
+        else:
+            assert active.get_attribute("data-act") == expected, cue
+
+    for cue, expected in (
+        (3.95, 0), (4, 1), (4.5, 2), (5, 3), (5.5, 4), (6, "line.0"),
+        (11.5, "line.0"), (13.95, "line.0"), (14, "line.1"), (19.3, "line.1"),
+    ):
+        check(cue, expected)
+    page.wait_for_function("!scrollingRows.size")
+    assert cues.count() == 1
+    assert page.evaluate("""async () => {
+      const row = $('#verses [data-act="line.2"]'), start = row.getBoundingClientRect().top;
+      const playing = $('#verses .at'), held = playing.getBoundingClientRect().top;
+      lyricTest.set(19.15);
+      syncLines(19.15);
+      const motion = scrollingRows.get(row);
+      if (!motion || Math.abs(row.getBoundingClientRect().top - start) >= 2) return false;
+      const dots = row.previousElementSibling.firstElementChild;
+      const fade = dots.getAnimations()[0];
+      if (!fade) return false;
+      motion.currentTime = fade.currentTime = 160;
+      const mid = row.getBoundingClientRect().top, opacity = Number(getComputedStyle(dots).opacity);
+      await motion.finished;
+      return start < mid && mid < row.getBoundingClientRect().top && opacity > 0 && opacity < 1 &&
+        Math.abs(playing.getBoundingClientRect().top - held) < 2;
+    }""")
+    assert cues.count() == 2
+    for cue, expected in (
+        (19.95, "line.1"),
+        (20, 1), (21.9, 4), (22, "line.2"), (29.95, "line.2"), (30, "line.3"),
+        (20.6, 2),
+    ):
+        check(cue, expected)
+
+    # A paused countdown must survive a skin change without restarting.
+    row = active.element_handle()
+    for style in ("classic", "ambient"):
+        click_tool(page, f"lyricStyle.{style}")
+        assert row.evaluate("""el => el === $('#verses > button.at') &&
+            el.querySelectorAll('i.beatLit').length === 2 && [...el.querySelectorAll('i')].every(dot => {
+              const r = dot.getBoundingClientRect();
+              const style = getComputedStyle(dot), ink = getComputedStyle(el).color;
+              return r.width > 0 && r.height > 0 && r.top > 0 && r.bottom < innerHeight &&
+                style.color === ink && style.backgroundImage.includes('radial-gradient') &&
+                style.backgroundColor === 'rgba(0, 0, 0, 0)';
+            })""")
+        # At hand-off the previous core stays lit right through the last
+        # frame of its glow, without a shadow/scale change or a dark fill.
+        page.wait_for_function("""getComputedStyle($('#verses .at .beatPulse'), '::before').opacity === '1'""")
+        assert row.evaluate("""async el => {
+          const dot = el.querySelector('.beatPulse');
+          lyricTest.set(20.95);
+          syncLines(20.95);
+          let glow = 1;
+          const until = performance.now() + 400;
+          do {
+            await new Promise(requestAnimationFrame);
+            const core = getComputedStyle(dot);
+            const next = Number(getComputedStyle(dot, '::before').opacity);
+            if (next > glow || core.opacity !== '1' || core.boxShadow !== 'none' ||
+                core.transform !== 'none' || !dot.isConnected) return false;
+            glow = next;
+          } while (performance.now() < until);
+          return glow === 0;
+        }""")
+        check(20.6, 2)
+
+    # Recalculating a different gap mid-pulse must not replace the current
+    # dots. Removing and restoring the intro also changes the active index.
+    assert row.evaluate("""el => {
+      const dot = el.querySelector('.beatLit');
+      for (const offset of [4.01, .25]) {
+        lyrics.offset = offset;
+        lyricTest.set(20.6 - offset);
+        refreshCountIns();
+        if ($('#verses .at') !== el || el.querySelector('.beatLit') !== dot ||
+            getComputedStyle(dot).opacity !== '1') return false;
+      }
+      return true;
+    }""")
+    click_tool(page, "lyricOptions")
+    glow = page.locator("#lyricGlow")
+    pulse = active.locator("i.beatPulse")
+    glow.fill("0")
+    page.wait_for_function("getComputedStyle($('#verses .at .beatPulse'), '::before').opacity === '0'")
+    assert pulse.evaluate("dot => getComputedStyle(dot).opacity === '1'")
+    glow.fill("200")
+    page.wait_for_function("getComputedStyle($('#verses .at .beatPulse'), '::before').opacity === '1'")
+    bright = pulse.evaluate("dot => getComputedStyle(dot, '::before').backgroundImage")
+    glow.fill("100")
+    assert pulse.evaluate("dot => getComputedStyle(dot, '::before').backgroundImage") != bright
+    switch = page.locator('label:has([name="lyricCountIn"])')
+    switch.click()
+    assert not cues.count() and active.get_attribute("data-act") == "line.1"
+    switch.click()
+    assert cues.count() == 2 and active.locator("i.beatLit").count() == 2
+    page.locator('#modal [data-act="cancel"]').click()
+
+    # At 60 BPM a four-second gap is too short. A late word overlay reveals
+    # six seconds of silence and must preserve the ongoing calibration.
+    page.evaluate("setLyricTempo(60)")
+    assert cues.count() == 1 and active.get_attribute("data-act") == "line.1"
+    page.evaluate("""() => {
+      lyrics = {...lyrics, cached:false, lines:lyrics.lines.map((line, i) =>
+        i === 1 ? {...line, words:[]} : line)};
+      writeLines();
+    }""")
+    click_tool(page, "alignLyrics")
+    page.locator('[data-act="pickCue"]').click()
+    page.locator("#verses.calibrating").wait_for()
+    assert page.evaluate("""() => {
+      const original = $('#verses [data-act="line.2"]');
+      const lines = lyrics.lines.map((line, i) => i === 1 ? {...line, estimatedWords:[
+        {text:'微',start:14,end:15}, {text:'光',start:15,end:16}
+      ]} : line);
+      return applyWordOverlay({...lyrics, lines}) &&
+          original === $('#verses.calibrating [data-act="line.2"]');
+    }""")
+    assert cues.count() == 2
+    check(20.6, 3)
+
+    # The synthetic row must never be a calibration target. Clicking a real
+    # cue still uses the original timestamp, both for alignment and for seeks.
+    before = page.evaluate("[lyricTest.notes.length, lyricTest.seeks.length]")
+    dot = active.locator("i").first.bounding_box()
+    page.mouse.click(dot["x"] + dot["width"] / 2, dot["y"] + dot["height"] / 2)
+    assert page.evaluate("[lyricTest.notes.length, lyricTest.seeks.length]") == before
+    page.locator('#verses [data-act="line.2"]').click()
+    page.wait_for_function("!browsingLyrics && lyricTest.notes.at(-1)?.offset === 1.65")
+    assert active.get_attribute("data-act") == "line.2"
+    page.locator('#verses [data-act="line.1"]').click()
+    page.wait_for_function("!pendingCommand && lyricTest.seeks.at(-1) === 12.35")
+    # A correction can shorten the intro beyond the four-beat boundary
+    # without affecting any later gap or requiring a lyrics reload.
+    page.evaluate("setLyricOffset(2.01)")
+    assert not cues.count()
+    page.evaluate("setLyricOffset(2)")
+    assert cues.count() == 1
+    page.evaluate("setLyricOffset(1.65)")
+    page.evaluate("setLyricTempo(null)")
+    assert not cues.count() and active.get_attribute("data-act") == "line.1"
+    print("Four-beat intro and rest cues, holds, reverse seeks, skins, toggle and calibration passed", flush=True)
 
 
 def verify_word_underline(page, style):
@@ -512,6 +771,51 @@ def verify(page):
         assert page.locator("#sleeve p").inner_text() == "歌词演示"
         assert not page.locator("#sleeve .recordQuality").count()
         verify_sleeve_title(page)
+        # A skip into an in-progress prefetch keeps the timed rows in place.
+        # The same progress remains visible for a normal cold foreground job.
+        assert page.evaluate("""() => {
+          Object.assign(lyrics, {analysisKey: 'pending', prefetching: true});
+          showLyricProgress({id: track.id, key: 'pending', phase: 'mandarin:85'});
+          const quiet = !$('#lyricActivity') || $('#lyricActivity').hidden;
+          delete lyrics.prefetching;
+          syncLyricActivity();
+          const normal = !$('#lyricActivity').hidden && $('#lyricActivity').textContent.includes('85%');
+          delete lyrics.activity;
+          delete lyrics.analysisKey;
+          syncLyricActivity();
+          return quiet && normal && $('#lyricActivity').hidden;
+        }""")
+        page.mouse.move(700, 590)
+        page.evaluate("""style => {
+          Object.assign(lyrics, {timingKey: 'warning-' + style, canSearchOnline: true,
+            timingWarning: {checked: 20, suspect: 16}, rematching: true});
+          syncLyricActivity();
+        }""", style)
+        assert not page.locator('#lyricActivity.timingWarning:not([hidden])').count()
+        page.evaluate("delete lyrics.rematching; syncLyricActivity()")
+        notice = page.locator('#lyricActivity.timingWarning:not([hidden])')
+        notice.wait_for()
+        assert '16' in notice.get_attribute('aria-label')
+        assert notice.locator('[data-act="retryTimingLyrics"]').is_visible()
+        page.wait_for_function("""() => {
+          const btn = $('#listenTools [data-act="alignLyrics"].timingHint');
+          return btn && getComputedStyle($('#listenTools')).opacity === '1' &&
+            getComputedStyle(btn, '::after').opacity === '1';
+        }""")
+        if style == 'classic':
+            notice.locator('[data-act="dismissTiming"]').click()
+        else:
+            notice.locator('[data-act="reviewTiming"]').click()
+            page.locator('#modal.lyricEditor [data-edit="cancel"]').click()
+            page.locator('#modal.cueSettings .dialogHead [data-act="cancel"]').click()
+            page.wait_for_function("$('#mask').hidden")
+        page.evaluate("syncLyricActivity()")
+        assert not notice.count() and not page.locator('#listenTools .timingHint').count()
+        page.evaluate("""() => {
+          delete lyrics.canSearchOnline;
+          delete lyrics.timingWarning;
+          lyrics.timingKey = 'test-synced';
+        }""")
         translated = anchored(page, 12)
         expect_words(page, 12, 0.75)
         verify_word_underline(page, style)
@@ -796,6 +1100,8 @@ def verify(page):
         "Native words, optional audio timings and whole-line fallback passed",
         flush=True,
     )
+    verify_word_rests(page)
+    verify_sustained_punctuation(page)
 
     page.evaluate("""() => {
       lyrics={synced:false,offset:0,lines:Array.from({length:40},(_,i)=>({
@@ -833,6 +1139,7 @@ def verify(page):
         "Untimed text remained manually scrollable without highlighting or seeking",
         flush=True,
     )
+    verify_count_in(page)
 
     # The file picker is an action, not a timed lyric line.
     page.evaluate("() => { lyrics = {lines: [], synced: false}; writeLines(); }")

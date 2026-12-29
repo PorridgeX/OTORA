@@ -344,6 +344,43 @@ class LyricTimingTests(unittest.TestCase):
         self.assertEqual(self.lyrics(), doc)
         self.assertEqual(original, cache.read_bytes())
 
+    def test_missing_word_ends_keep_old_calibrations_and_only_compress_sung_time(self):
+        from resonance.lyric_timing import _key
+        from resonance.lyrics import load_lyrics
+
+        text = "[00:01]<00:01>红<00:01.4>砖<00:01.8>塔\n[00:08]<00:08>风<00:08.5>铃"
+        self.wav.with_suffix(".lrc").write_text(text, encoding="utf-8")
+        legacy = load_lyrics(str(self.wav), None, 12)
+        for row in legacy["lines"]:
+            row.pop("inferredWordEnd", None)
+            row["words"][-1]["end"] = row["end"]
+        key = _key(self.track, legacy, None)
+        self.assertEqual(self.lyrics()["timingKey"], key)
+        self.edit("save", key, starts=[2, 5])
+        first, second = self.lyrics()["lines"]
+        self.assertEqual([word["start"] for word in first["words"]], [2, 2.4, 2.8])
+        self.assertLess(first["words"][-1]["end"], 3.5)
+        self.assertEqual(second["start"], 5)
+
+    def test_only_missing_native_release_follows_sustained_audio_across_restart(self):
+        text = "[00:01]<00:01>甲<00:01.30>乙\n[00:08]<00:08>丙<00:08.50>丁<00:09>"
+        self.wav.with_suffix(".lrc").write_text(text, encoding="utf-8")
+        doc = self.lyrics()
+        bands = np.zeros((600, 32), dtype=np.float32)
+        bands[65:285, 4] = 1
+        bands[425:550, 4] = 1
+        with patch("resonance.lyric_alignment.audio_features", return_value=bands) as decode:
+            result = self.edit("auto", doc["analysisKey"])
+            self.reopen()
+            self.assertEqual(self.lyrics(), result)
+            decode.assert_called_once()
+        first, second = result["lines"]
+        self.assertEqual(result["timingKey"], doc["timingKey"])
+        self.assertEqual(first["words"][-1]["start"], 1.3)
+        self.assertAlmostEqual(first["words"][-1]["end"], 5.7, delta=.05)
+        self.assertEqual(second, doc["lines"][1])
+        self.assertEqual(second["words"][-1]["end"], 9)
+
     def test_native_times_move_and_compress_only_to_fit_the_next_cue(self):
         path = self.wav.with_suffix(".lrc")
         text = "[00:01]<00:01>红砖<00:03>塔<00:04>\n[00:01]Tower\n[00:05]<00:05>风<00:06>铃<00:07>"
@@ -400,9 +437,8 @@ class LyricTimingTests(unittest.TestCase):
             self.assertEqual(saved["lines"][1]["estimatedWords"], tokens)
             align.assert_called_once()
             self.reopen()
-            renewed = self.edit("auto", self.lyrics()["analysisKey"])
-            self.assertEqual(renewed, saved)
-            self.assertEqual(align.call_count, 2)
+            self.assertEqual(self.lyrics(), saved)
+            align.assert_called_once()
         self.assertFalse(self.api._player.settings["audioWordTiming"])
         self.edit("reset", key)
         self.assertNotIn("forceWords", self.lyrics())

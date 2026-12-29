@@ -142,7 +142,7 @@ function paint(state) {
     toggle.title = playing ? '暂停' : '播放';
     toggle.setAttribute('aria-label', toggle.title);
   }
-  control('favorite').disabled = !track;
+  control('favorite').disabled = !track || !!track.online;
   control('favorite').setAttribute('aria-pressed', String(!!track?.favorite));
   if (!writing && queued == null) {
     volume.value = Math.round(state.volume * 100);
@@ -340,7 +340,7 @@ $('#mini').onclick = async e => {
   try {
     const {track} = snapshot;
     if (['previous', 'toggle', 'next'].includes(cmd)) await api('control', {action:cmd});
-    else if (cmd === 'favorite' && track) await api('favorite', {id:track.id, value:!track.favorite});
+    else if (cmd === 'favorite' && track && !track.online) await api('favorite', {id:track.id, value:!track.favorite});
     else if (cmd === 'hide' || cmd === 'preferences') await api('mini', {action:cmd});
     poll();
   } catch (error) { warn(error); }

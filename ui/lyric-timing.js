@@ -45,6 +45,7 @@ function syncCueSettings() {
   else if (!lyrics.timingKey && !lyrics.analysisKey)
     message = trackDuration() ? '未读取到歌词版本信息，请从托盘退出 OTORA 后重新启动' : '未读取到时长，请刷新曲库';
   else if (lyrics.analysisKey) message = lyrics.synced ? '正在匹配逐字时间…' : '正在匹配句首…';
+  else if (timingAdvice()) message = '歌词自动对齐未成功';
   else if (lyrics.synced && !lyrics.timedLocally && lyrics.lines.some(row => row.estimatedWords?.length))
     message = '已匹配逐字时间';
   if (panel.classList.contains('cueSources')) {
@@ -73,7 +74,62 @@ function cueSongHeading() {
 function cueSwitch(name, label, note) {
   return toggle(name, `<span><strong>${label}</strong><small>${note}</small></span>`);
 }
+// The download belongs to the player, not a particular track or dialog.
+const mandarinPack = (() => {
+  let pack, pending = false;
+  const name = '普通话歌声识别';
+  const supported = () => typeof cfg.mandarinTiming === 'boolean';
+  const percent = () => Math.floor(clamp(pack?.progress || 0) * 100);
+  function setting() {
+    const detail = '适用于普通话歌曲。没有时间轴的纯文本歌词也能自动逐行、逐字对齐。已有时间轴明显错位时，会尝试重新匹配。';
+    const privacy = '对齐全程在本机离线完成，不上传音频或歌词。';
+    if (pack?.installed)
+      return cueSwitch('mandarinTiming', name, detail + '保留手动校正。' + privacy);
+    const hint = detail + '首次需下载约 60 MiB 的识别包。' + privacy + (pack?.error || '');
+    const disabled = pack?.busy || !pack;
+    return `<div class="switch cuePack">
+      <span><strong>${name}</strong><small id="cuePackInfo">${esc(hint)}</small></span>
+      <button type="button" class="action line" data-act="downloadMandarin" aria-describedby="cuePackInfo"
+        ${disabled ? 'disabled' : ''} ${pack?.busy ? `aria-busy="true" style="--progress:${percent()}%"` : ''}>
+        ${pack?.busy ? `下载中 ${percent()}%` : icon('download', 15) + (pack?.error ? '重试' : '下载')}
+      </button></div>`;
+  }
+  async function read(action = 'status') {
+    if (!supported() || pending) return;
+    pending = true;
+    clearTimeout(timers.mandarinPack);
+    const downloading = action === 'install' || pack?.busy;
+    try {
+      pack = await api('mandarinPack', {action});
+    } catch {
+      pack = {error: '暂时无法读取识别包，仍可使用基础对齐'};
+    } finally {
+      pending = false;
+    }
+    const row = $('#mask:not([hidden]) #cueMandarin');
+    const meter = row?.querySelector('[aria-busy=true]');
+    if (meter && pack?.busy) {
+      const value = percent() + '%';
+      if (meter.style.getPropertyValue('--progress') !== value) {
+        meter.style.setProperty('--progress', value);
+        meter.textContent = '下载中 ' + value;
+      }
+    } else if (row && !(pack?.installed && row.querySelector('input'))) row.innerHTML = setting();
+    if (pack?.busy) later('mandarinPack', () => read(), 650);
+    else if (downloading && pack?.installed && cfg.mandarinTiming && !lyricPickerOpen() &&
+        !$('#mask:not([hidden]) .lyricEditor')) await refreshAutomaticLyrics();
+  }
+  return {
+    row: () => supported() ? `<div id="cueMandarin" aria-live="polite">${setting()}</div>` : '',
+    read,
+  };
+})();
+actions.downloadMandarin = button => {
+  button.disabled = true;
+  return mandarinPack.read('install');
+};
 actions.alignLyrics = opener => {
+  dismissTimingPrompt();
   const prefs = opener?.closest?.('#pref-lyrics');
   if (prefs) opener = {scrollTop:prefs.scrollTop, fromLyrics:!!prefs.closest('.fromLyrics')};
   const song = track ? `
@@ -98,14 +154,16 @@ actions.alignLyrics = opener => {
     ${song}
     <section aria-label="全部歌曲">
       <h3>全部歌曲</h3>
-      ${cueSwitch('onlineLyrics', '缺少歌词时自动联网匹配', '用曲名和艺术家查询网易云音乐、LRCLIB')}
-      ${cueSwitch('autoAlignLyrics', '自动逐行对齐', '为没有时间轴的歌词估算每句起点')}
-      ${cueSwitch('audioWordTiming', '自动逐字对齐', '保留自带的逐字时间，按音频补齐缺失部分')}
+      ${cueSwitch('onlineLyrics', '缺少歌词时自动联网匹配', '用曲名和艺术家查询网易云音乐、LRCLIB，含接下来 3 首')}
+      ${cueSwitch('autoAlignLyrics', '自动逐行对齐', '让没有时间轴的纯文本歌词随歌滚动。启用普通话识别后，也会检查已有时间轴。')}
+      ${cueSwitch('audioWordTiming', '自动逐字对齐', '保留自带的逐字时间，按发音补齐缺失部分。提前为接下来 3 首歌对齐并缓存结果。')}
+      ${mandarinPack.row()}
       ${cueSwitch('hideLyricCredits', '自动隐藏非演唱信息', '跟唱时略过署名、制作名单等内容')}
     </section>`, 'cueSettings');
   const form = $('#form');
   form.opener = opener;
   form.onchange = event => changeLyricPreference(event.target);
+  mandarinPack.read();
   syncCueSettings();
   if (opener?.fromLyrics !== undefined) {
     cuePageBack('歌词设置', () => {
@@ -149,10 +207,10 @@ actions.earlier = () => nudgeLyrics(-.1);
 actions.later = () => nudgeLyrics(.1);
 actions.resetOffset = () => nudgeLyrics(0);
 
-actions.editCues = () => {
+actions.editCues = origin => {
   if (!track || !canEditLyrics()) return;
   const {id, title} = track;
-  const opener = $('#form').opener;
+  const opener = origin?.closest('#listenTools') ? origin : $('#form')?.opener;
   const {timingKey: key, synced, sourceSynced, timedLocally: saved, offset = 0} = lyrics;
   const lines = lyrics.allLines || lyrics.lines, credits = new Set(lyrics.creditLines);
   const duration = trackDuration();
@@ -226,7 +284,9 @@ actions.editCues = () => {
   let observed = lines;
   let selected = 0, playing = -1, dragging = false, busy = false;
   let follow = true;
+  const advice = timingAdvice();
   let hint = synced && (times[0] < 0 || times.at(-1) >= duration) ? '音频范围外的原有时间会保留，可正常校正其他句子' :
+    advice ? advice :
     lyrics.autoAligned ? '自动对齐已生效，可试听并校正每句起点' :
     saved ? '使用本机校正时间，可继续逐行微调' :
     lines.every(row => row.words?.length) ? '歌词已自带逐字时间，调整句首时会同步移动' :
@@ -354,6 +414,7 @@ actions.editCues = () => {
       }
       const message = result.method === 'reference'
         ? '已匹配本机同步歌词' + (result.matched.includes(false) ? ' · 虚线处为推算时间' : '')
+        : result.method === 'mandarin' ? '已按普通话歌声对齐 · 可试听并校正每句起点'
         : '根据音频估算 · 请试听并校正每句起点';
       if (times.some(t => t != null)) {
         hint = previousHint;
@@ -540,7 +601,7 @@ actions.editCues = () => {
       const text = $('.cueText > span', rows[index]);
       visibleWords = items;
       text.innerHTML = items?.length ?
-        items.map(w => '<span class="cueWord">' + esc(w.text) + '</span>').join('') : esc(lines[index].text);
+        items.map((w, k) => lyricWordMarkup(w, k === items.length - 1, true)).join('') : esc(lines[index].text);
       cells = [...text.children];
     }
     cells.forEach((cell, i) => {
@@ -551,7 +612,7 @@ actions.editCues = () => {
     });
     setTimeout(tick, 50);
   }
-  if (synced) {
+  if (synced || lyrics.timingWarning) {
     select(Math.max(0, at(currentTime())));
     render();
   } else estimate();

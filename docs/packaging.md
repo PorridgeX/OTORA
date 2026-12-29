@@ -26,7 +26,11 @@ py -3.11-64 -m venv .venv
 (Start-Process -FilePath .\dist\OTORA.exe -ArgumentList '--check-release' -WindowStyle Hidden -Wait -PassThru).ExitCode
 ```
 
-单文件成品为 `dist\OTORA.exe`。构建时自动校验归档，第二条命令可单独复查。第三条命令用临时空曲库在隐藏窗口检查 WebView2 和本地接口，返回 0 表示通过。正常启动前请从托盘退出已运行的开发版。两种版本共用用户曲库和设置。
+单文件成品为 `dist\OTORA.exe`。构建时自动校验归档，第二条命令可单独复查。正常启动前请从托盘退出已运行的开发版。两种版本共用用户曲库和设置。
+
+第三条命令运行 `--check-release`，返回 0 表示通过。它检查 ONNX Runtime 的 CPU 执行提供程序，并验证 NumPy 数组转为张量再读回后数值一致，随后用临时空曲库在隐藏窗口检查 WebView2 和本地接口。自检不会下载模型或执行歌声识别。
+
+v0.3.0 随程序分发 ONNX Runtime，约 60 MiB 的[普通话识别包](lyrics.md#普通话歌声识别)由用户在「歌词调整」中按需下载。下载后模型在本机离线运行。
 
 运行时会在系统临时目录展开依赖，正常退出时自动清理。内置测试音仅在主动添加时复制到个人数据目录，以便下次启动仍可使用。
 

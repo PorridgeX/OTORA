@@ -6,6 +6,9 @@
 | --- | --- |
 | CPython 3.11.0 | Python 运行时，见 `Python-3.11.0-LICENSE.txt`。内置 SQLite 采用[公有领域声明](https://sqlite.org/copyright.html)。 |
 | NumPy | 数值运算和频谱分析。BSD 等多种许可，OpenBLAS 及相关运行库声明见 `numpy/LICENSE.txt`。 |
+| ONNX Runtime 1.32.0 | 本机 CPU 推理，MIT。原始许可、第三方声明及隐私说明见 `onnxruntime/`。 |
+| FlatBuffers 26.12.11、Protobuf 7.37.1 | ONNX Runtime 的 Python 环境依赖。许可分别见 `flatbuffers/LICENSE`（Apache-2.0）和 `protobuf/LICENSE`（BSD-3-Clause）。 |
+| [URKTV 普通话演唱对齐模型](https://huggingface.co/urktv/urktv-align-cmn/tree/ee05aaa53f0c1991adf97294d6ca0dd535539dd4) | 按需下载的小型 int8 模型及词表，用于普通话歌词对齐。Apache-2.0 许可和上游改动说明见 `urktv-align-cmn/LICENSE`、`urktv-align-cmn/NOTICE`。 |
 | PyAV 18.1.1 | Python 音视频接口，BSD-3-Clause。原生 FFmpeg 等库单独授权。 |
 | FFmpeg 8.1.3 | 解码、重采样和滤镜。动态库自行报告 LGPL v3 或更新版，同时包含 x264、x265 的配置与 DLL，详见下文。 |
 | sounddevice、PortAudio | Windows 音频输出，MIT。此构建只保留 x64 的非 ASIO 版 PortAudio。 |

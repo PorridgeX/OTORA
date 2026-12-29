@@ -37,6 +37,7 @@ DEFAULTS = dict(
     lyricStyle="ambient",
     lyricLayout="diagonal",
     autoHideLyrics=True,
+    lyricCountIn=True,
     autoBrightness=True,
     lyricBrightness=44,
     ambientPulse=125,
@@ -47,6 +48,7 @@ DEFAULTS = dict(
     onlineLyrics=True,
     autoAlignLyrics=True,
     audioWordTiming=True,
+    mandarinTiming=True,
     hideLyricCredits=True,
     translations=True,
     tray=False,
@@ -94,6 +96,13 @@ class _Entry:
     run: tuple[str, str] | None = None  # (scope, name) for an immediate selection
 
 
+@dataclass(slots=True)
+class _PreviewOrigin:
+    entry: _Entry
+    position: float
+    paused: bool
+
+
 class Player:
     def __init__(self, lib, data, *, engine=None, media=True):
         self.lib, self.data = lib, Path(data)
@@ -113,8 +122,8 @@ class Player:
         self.settings["browseLayouts"] = _layouts(self.settings["browseLayouts"])
         if not isinstance(self.settings["coverAccent"], bool):
             self.settings["coverAccent"] = False
-        for key in ("audioWordTiming", "autoHideLyrics", "onlineLyrics", "autoAlignLyrics",
-                    "autoBrightness", "artistPhotos", "hideLyricCredits"):
+        for key in ("audioWordTiming", "mandarinTiming", "autoHideLyrics", "onlineLyrics", "autoAlignLyrics",
+                    "autoBrightness", "artistPhotos", "hideLyricCredits", "lyricCountIn"):
             if not isinstance(self.settings[key], bool):
                 self.settings[key] = DEFAULTS[key]
         for key in _LYRIC_RANGES:
@@ -141,6 +150,7 @@ class Player:
             self.settings = deepcopy(DEFAULTS)
             self.engine.configure(self.settings)
         self.queue_version = 0
+        self._preview_origin = None
         self._restore_queue(saved)
         self.cur = self.prepared = self.loop = None
         self.revision = self.transitions = 0
@@ -217,28 +227,40 @@ class Player:
 
     def _save(self):
         s = self._sync()
+        entries, natural = self._entries, self._natural
+        index, position = self.index, 0 if s["ended"] else s["position"]
+        if self.cur and self.cur["id"] < 0:
+            # A preview lives for one session. Restore the interrupted occurrence
+            # even if the queue contains duplicates or has since been reordered.
+            entries = [entry for entry in entries if entry.id > 0]
+            natural = [entry for entry in natural if entry.id > 0]
+            origin = self._preview_origin
+            if origin and origin.entry in entries:
+                index, position = entries.index(origin.entry), origin.position
+            else:
+                index, position = min(index, len(entries) - 1), 0.0
         # Keep older artistRuns sessions readable, even for self-titled albums.
         temporary, runs = [], {"artist": defaultdict(list), "album": defaultdict(list)}
-        for i, entry in enumerate(self._entries):
+        for i, entry in enumerate(entries):
             if entry.interlude:
                 temporary.append(i)
             if entry.run:
                 kind, name = entry.run
                 runs[kind][name].append(i)
         state = dict(
-            queue=self.queue,
+            queue=[entry.id for entry in entries],
             interlude=temporary,
-            index=self.index,
-            position=0 if s["ended"] else s["position"],
+            index=index,
+            position=position,
             settings=self.settings,
-            notes=self.notes,
+            notes={k: v for k, v in self.notes.items() if not str(k).startswith("-")},
         )
         for kind, groups in runs.items():
             if groups:
                 state[kind + "Runs"] = groups
-        if self.settings["shuffle"] and self._natural != self._entries:
-            slots = {entry: i for i, entry in enumerate(self._entries)}
-            state["naturalOrder"] = [slots[entry] for entry in self._natural]
+        if self.settings["shuffle"] and natural != entries:
+            slots = {entry: i for i, entry in enumerate(entries)}
+            state["naturalOrder"] = [slots[entry] for entry in natural]
         tmp = self.config.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, self.config)
@@ -267,6 +289,8 @@ class Player:
     def _credit(self, position):
         # Charge advances of the audible media clock, never elapsed UI time.
         # A new seek or load explicitly resets the anchor. Ignore DAC jitter.
+        if self.cur["id"] < 0:
+            return
         delta = max(0.0, position - self._anchor)
         self._anchor += delta
         self.played += delta
@@ -297,22 +321,58 @@ class Player:
     def _step(self, delta=1, automatic=False):
         if not self.queue:
             return -1
-        if automatic and self.settings["repeat"] == "one":
-            if self.is_interlude(self.index + 1):
-                return self.index + 1
-            current = self._entries[self.index]
-            if current.run and (current.interlude or self.index + 1 < len(self.queue)):
+        if not automatic:
+            return (self.index + delta) % len(self.queue)
+        return self._automatic_index(self.index, self.index + 1)
+
+    def _automatic_index(self, index, following):
+        if self.settings["repeat"] == "one":
+            if self.is_interlude(following):
+                return following
+            current = self._entries[index]
+            if current.id < 0 and self._preview_origin:
+                current = self._preview_origin.entry
+            if current.run and (current.interlude or following < len(self.queue)):
                 # This selection started immediately, so continue at the next
                 # original slot. Explicit album inserts still repeat their anchor.
-                return (self.index + 1) % len(self.queue)
-            i = self.index
-            while self.is_interlude(i):
-                i -= 1
-            return i if i >= 0 else (self.index + 1) % len(self.queue)
-        i = self.index + delta
-        if automatic and i >= len(self.queue) and self.settings["repeat"] == "off":
+                return following % len(self.queue)
+            while self.is_interlude(index):
+                index -= 1
+            return index if index >= 0 else following % len(self.queue)
+        if following >= len(self.queue) and self.settings["repeat"] == "off":
             return -1
-        return i % len(self.queue)
+        return following % len(self.queue)
+
+    def upcoming_ids(self, limit=3):
+        """Predict distinct local tracks without changing the queue or touching the decoder."""
+        with self.lock:
+            if not self.cur or self.loop or limit <= 0:
+                return ()
+            ids = []
+            index, following = self.index, self.index + 1
+            end = len(self.queue)
+            # Shuffle is already reflected in the queue. Visit at most one cycle.
+            for _ in range(len(self.queue)):
+                target = self._automatic_index(index, following)
+                if target < 0 or target == index:
+                    break
+                if target == 0 and following == len(self.queue):
+                    # Wrapping must skip the played prefix of a temporary album
+                    # that will have been removed by the time we get back to it.
+                    end = self.index
+                    while self.is_interlude(end) and self.is_interlude(end - 1):
+                        end -= 1
+                    following = 0
+                if target >= end:
+                    break
+                track_id = self.queue[target]
+                if track_id > 0 and track_id != self.cur["id"] and track_id not in ids:
+                    ids.append(track_id)
+                    if len(ids) == limit:
+                        break
+                # A repeat-one return to the anchor retires the inserted block.
+                index, following = target, max(following, target + 1)
+            return tuple(ids)
 
     def _prepare(self):
         i = self._step(automatic=True) if self.cur and not self.loop else -1
@@ -326,6 +386,16 @@ class Player:
 
     def _select(self, i, paused=False, at=0, automatic=False):
         self._store_time()
+        if self.cur and self.cur["id"] < 0:
+            target = self.queue[i] if 0 <= i < len(self.queue) else 0
+            if target != self.cur["id"]:
+                self.notes.pop(str(self.cur["id"]), None)
+            if target >= 0:
+                if self.index >= 0 and self.queue[self.index] < 0:
+                    # Resume regular interlude handling from the interrupted slot.
+                    i -= int(i > self.index)
+                    self._detach_preview()
+                self._preview_origin = None
         if self.is_interlude(self.index) and not self.is_interlude(i):
             i = self._finish_interlude(i)
         elif self.is_interlude(self.index) and i == self.index + 1:
@@ -371,6 +441,50 @@ class Player:
             self._replace_queue(entries, natural)
             self._select(self.queue.index(track_id) if track_id in self.queue else 0)
 
+    def play_preview(self, track_id):
+        """Audition one in-memory track in the ordinary transport and queue."""
+        with self.lock:
+            if type(track_id) is not int or track_id >= 0 or not self.lib.get(track_id):
+                raise ValueError("试听已失效，请重新加载")
+            state = self._sync()
+            if self.cur and self.cur["id"] < 0:
+                # Reuse this slot in both orders without losing the original clock.
+                self._entries[self.index].id = self.queue[self.index] = track_id
+                self.queue_version += 1
+                self._select(self.index)
+                return
+            origin = self._entries[self.index] if self.cur else None
+            if origin:
+                self._preview_origin = _PreviewOrigin(
+                    origin, 0.0 if state["ended"] else state["position"], not self._play_requested(state)
+                )
+            entry = _Entry(track_id, interlude=origin is not None)
+            at = self.index + 1
+            entries = self._entries[:at] + [entry] + self._entries[at:]
+            natural = None
+            if self.settings["shuffle"] and origin:
+                slot = self._natural.index(origin) + 1
+                natural = self._natural[:slot] + [entry] + self._natural[slot:]
+            self._replace_queue(entries, natural)
+            self._select(at)
+
+    def cancel_preview(self, track_id):
+        """Roll back a failed buffer only if its exact audition is still active."""
+        with self.lock:
+            if self.dead.is_set() or type(track_id) is not int or track_id >= 0:
+                return
+            state = self._sync()
+            if self.cur and self.cur["id"] == track_id:
+                self._edit_positions([self.index], state)
+
+    def _detach_preview(self):
+        """Remove just the audition, preserving any surrounding album/artist run."""
+        origin = self._preview_origin
+        self._replace_queue(self._entries[:self.index] + self._entries[self.index + 1:],
+                            [item for item in self._natural if item.id > 0])
+        if origin and origin.entry in self._entries:
+            self.index = self._entries.index(origin.entry)
+
     def play_artist(self, opts, track_id=None, randomize=False):
         self._play_collection("artist", opts, track_id, randomize)
 
@@ -404,6 +518,8 @@ class Player:
 
         with self.lock:
             self._sync()
+            if self.cur and self.cur["id"] < 0:
+                self._detach_preview()
             # Starting from empty makes this selection the regular queue. Rotate
             # it in place only while it still contains exactly this selection.
             if not self._entries or (
@@ -414,7 +530,7 @@ class Player:
                 self._replace_queue([_Entry(i, run=key) for i in ids])
                 self._select(0)
                 return
-            current = self._entries[self.index] if self.cur else None
+            current = self._entries[self.index] if self.index >= 0 else None
             run = [_Entry(i, True, key) for i in ids]
 
             def splice(order):
@@ -455,7 +571,11 @@ class Player:
     def insert_album(self, ids, version=None):
         self._add_tracks(ids, True, version, album=True)
 
-    def _add_tracks(self, ids, after_current, version, album=False):
+    def open_files(self, ids):
+        """Play Explorer's selection immediately and keep the original queue."""
+        self._add_tracks(ids, True, None, album=True, play_now=True)
+
+    def _add_tracks(self, ids, after_current, version, album=False, *, play_now=False):
         if not _ids(ids) or not ids:
             raise ValueError("请选择要加入的曲目")
         if any(not track or track["missing"] for track in self.lib.get_many(ids)):
@@ -463,7 +583,11 @@ class Player:
         with self.lock:
             self._sync()
             self._check_version(version)
-            extra = [_Entry(i, album and self.cur is not None) for i in ids]
+            if play_now and self.cur and ids == [self.cur["id"]]:
+                self._select(self.index)
+                return
+            temporary = album and any(item.id > 0 for item in self._entries)
+            extra = [_Entry(i, temporary) for i in ids]
             if not self.cur:
                 self._replace_queue(extra)
                 self._select(0, paused=not album)
@@ -477,6 +601,9 @@ class Player:
                 natural = self._natural[:slot] + extra + self._natural[slot:]
             self._replace_queue(entries, natural)
             self.index = current
+            if play_now:
+                self._select(at)
+                return
             self._prepare()
             self._schedule()
 
@@ -504,7 +631,7 @@ class Player:
             if retained and all(e.interlude for e in retained):
                 for e in retained:
                     e.interlude = False
-            elif removing_current and current.interlude and (
+            elif removing_current and current.id > 0 and current.interlude and (
                 next_index == len(retained) or not retained[next_index].interlude
             ):
                 # Deleting the last remaining song of the interlude is also
@@ -517,7 +644,11 @@ class Player:
             natural = [e for e in self._natural if e not in removed]
         self._replace_queue(retained, natural)
         if removing_current:
-            self._select(min(next_index, len(retained) - 1), not self._wanted or bool(state["error"]))
+            origin = self._preview_origin
+            if origin and origin.entry in retained:
+                self._select(retained.index(origin.entry), paused=origin.paused, at=origin.position)
+            else:
+                self._select(min(next_index, len(retained) - 1), not self._wanted or bool(state["error"]))
             return
         self.index = retained.index(current)
         self._prepare()
@@ -552,7 +683,9 @@ class Player:
         valid = set(self.lib.present_ids())
         with self.lock:
             state = self._sync()
-            missing = [i for i, track in enumerate(self.queue) if track not in valid]
+            # A preview may have registered while the database read was in flight.
+            missing = [i for i, track in enumerate(self.queue)
+                       if track not in valid and not (track < 0 and self.lib.get(track))]
             if not self.cur or len(missing) == len(self.queue):
                 self.reset()
                 return
@@ -578,10 +711,14 @@ class Player:
                 raise ValueError("联网获取艺术家图片应为开关值")
             if "audioWordTiming" in values and not isinstance(values["audioWordTiming"], bool):
                 raise ValueError("音频逐字对齐应为开关值")
+            if "mandarinTiming" in values and not isinstance(values["mandarinTiming"], bool):
+                raise ValueError("普通话歌声识别应为开关值")
             if "hideLyricCredits" in values and not isinstance(values["hideLyricCredits"], bool):
                 raise ValueError("自动隐藏非演唱信息应为开关值")
             if "autoHideLyrics" in values and not isinstance(values["autoHideLyrics"], bool):
                 raise ValueError("自动隐藏控件应为开关值")
+            if "lyricCountIn" in values and not isinstance(values["lyricCountIn"], bool):
+                raise ValueError("开唱倒数应为开关值")
             if "onlineLyrics" in values and not isinstance(values["onlineLyrics"], bool):
                 raise ValueError("自动联网匹配歌词应为开关值")
             if "autoAlignLyrics" in values and not isinstance(values["autoAlignLyrics"], bool):
@@ -642,7 +779,10 @@ class Player:
                 return
             s = self._sync()
             if action in ("next", "previous"):
-                self._select(self._step(1 if action == "next" else -1))
+                i = self._step(1 if action == "next" else -1)
+                origin = self._preview_origin
+                resume = action == "previous" and origin and self._entries[i] is origin.entry
+                self._select(i, at=origin.position if resume else 0)
             if action in ("play", "pause", "toggle", "stop"):
                 pause = action in ("pause", "stop") or action == "toggle" and self._play_requested(s)
                 self._wanted = not pause
@@ -700,6 +840,9 @@ class Player:
                 i = self._step(automatic=True)
                 if i >= 0:
                     self._select(i)
+                elif self._preview_origin and self._preview_origin.entry in self._entries:
+                    origin = self._preview_origin
+                    self._select(self._entries.index(origin.entry), paused=True, at=origin.position)
                 elif self.is_interlude(self.index):
                     # Repeat is off and the album followed the final ordinary track.
                     i = self.index
@@ -728,9 +871,10 @@ class Player:
         elif s["playing"] and t - self._checkpoint > 25:
             self._save()
 
-    def status(self):
+    def status(self, *, meters=True):
         with self.lock:
-            state = self._sync()
+            read = self.engine.status if meters else getattr(self.engine, "transport_status", self.engine.status)
+            state = self._sync(read())
             state.update(
                 track=self.cur,
                 playRequested=self._play_requested(state),

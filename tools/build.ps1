@@ -8,6 +8,12 @@ $spec = Join-Path $root 'OTORA.spec'
 
 foreach ($file in @($python, $spec, (Join-Path $root 'otoraw.py'), (Join-Path $root 'ui\app.ico'),
                     (Join-Path $root 'ui\tray-dark.png'), (Join-Path $root 'ui\tray-light.png'),
+                    (Join-Path $root 'licenses\urktv-align-cmn\NOTICE'),
+                    (Join-Path $root 'licenses\urktv-align-cmn\LICENSE'),
+                    (Join-Path $root 'licenses\onnxruntime\LICENSE'),
+                    (Join-Path $root 'licenses\onnxruntime\ThirdPartyNotices.txt'),
+                    (Join-Path $root 'licenses\flatbuffers\LICENSE'),
+                    (Join-Path $root 'licenses\protobuf\LICENSE'),
                     (Join-Path $root 'licenses\NOTICE.md'))) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing file: $file" }
 }
@@ -16,6 +22,8 @@ foreach ($file in @($python, $spec, (Join-Path $root 'otoraw.py'), (Join-Path $r
 if ($LASTEXITCODE -ne 0) { throw 'Wrong Python environment.' }
 & $python -m pip --disable-pip-version-check check
 if ($LASTEXITCODE -ne 0) { throw 'The local Python environment has broken dependencies.' }
+& $python -c "import onnxruntime as ort; assert ort.__version__ == '1.32.0' and 'CPUExecutionProvider' in ort.get_available_providers()"
+if ($LASTEXITCODE -ne 0) { throw 'Install the pinned CPU runtime from requirements.txt before building.' }
 
 function Assert-OTORAOutputPath([string]$Path) {
     $full = [System.IO.Path]::GetFullPath($Path)
@@ -76,6 +84,8 @@ foreach ($relative in @('OTORA.exe', '_internal\ui\app.ico', '_internal\licenses
         '_internal\webview\lib\Microsoft.Web.WebView2.Core.dll',
         '_internal\webview\lib\runtimes\win-x64\native\WebView2Loader.dll',
         '_internal\pythonnet\runtime\Python.Runtime.dll',
+        '_internal\onnxruntime\capi\onnxruntime_pybind11_state.pyd',
+        '_internal\onnxruntime\capi\onnxruntime_providers_shared.dll',
         '_internal\_sounddevice_data\portaudio-binaries\libportaudio64bit.dll',
         '_internal\winrt\windows\media\playback\_table.pywinrt')) {
     if (-not (Test-Path -LiteralPath (Join-Path $candidate $relative) -PathType Leaf)) {

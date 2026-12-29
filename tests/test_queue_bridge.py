@@ -32,6 +32,7 @@ class QueueBridgeTests(unittest.TestCase):
         self.engine = self.enterContext(patch("resonance.player.Engine")).return_value
         self.clock = {"playing": False, "position": 0, "ended": False, "transitions": 0, "error": ""}
         self.engine.status.side_effect = self.clock.copy
+        self.engine.transport_status.side_effect = self.clock.copy
         self.api = DesktopAPI(home, media=False)
         self.addCleanup(self.api._player.close)
         self.initial = self.call("start", opts={"album": "主队列"})
@@ -45,6 +46,14 @@ class QueueBridgeTests(unittest.TestCase):
     @staticmethod
     def ids(page):
         return [row["id"] for row in page["items"]]
+
+    def test_wave_can_include_tempo_for_current_song_without_changing_legacy_response(self):
+        samples = [.5] * 640
+        with patch("resonance.api.waveform_with_bpm", return_value=(samples, 118.5)) as decode:
+            self.assertEqual(self.call("wave", id=self.a, withTempo=True), {"samples": samples, "bpm": 118.5})
+            self.assertEqual(self.call("wave", id=self.a), samples)
+            self.assertEqual(self.call("wave", id=self.b, withTempo=True), [])
+            self.assertEqual(decode.call_count, 2)
 
     def test_batch_uses_filtered_order_across_virtual_pages(self):
         opts = {"album": "双碟样本", "sort": "album", "offset": 1, "limit": 1}

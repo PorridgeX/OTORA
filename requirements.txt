@@ -8,6 +8,11 @@ mutagen==1.48.1
 pillow==13.0.0
 charset-normalizer==3.5.3
 
+# CPU inference for Mandarin lyric timing. The model is installed separately.
+onnxruntime==1.32.0
+flatbuffers==26.12.11
+protobuf==7.37.1
+
 # Desktop shell, WebView2 and taskbar
 pywebview==6.2.1
 pythonnet==3.2.1

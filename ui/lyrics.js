@@ -3,6 +3,7 @@
 // Native and audio-aligned words share the source timebase. Neither changes
 // the line cues used for seeking or calibration.
 let lineIndex = -1, rowTimings = [], activeWords = [], renderedLyrics;
+let scoreRows = [], lyricBpm = null, beatPlan;
 let browsingLyrics = false;
 const scrollingRows = new Map();
 
@@ -17,9 +18,7 @@ function releaseLyrics() {
 function followLine() {
   releaseLyrics();
   if (view !== 'immersive') return;
-  const old = lineIndex;
-  syncLines(currentTime());
-  if (old === lineIndex) scrollLine();
+  syncLines(currentTime(), false, true);
 }
 function pauseLyricFollow() {
   if (!lyrics.synced || !lyrics.lines?.length || lyrics !== renderedLyrics || scrub) return;
@@ -84,7 +83,10 @@ function bindLyricScroll(el) {
 function disposeLines() {
   releaseLyrics();
   stopRoll();
+  scheduleLyricRetirement();
   lineIndex = -1;
+  scoreRows = [];
+  beatPlan = null;
   activeWords = [];
   rowTimings = [];
   renderedLyrics = null;
@@ -112,6 +114,11 @@ function rememberReadingPosition() {
   };
 }
 function fadeLyricsOut() {
+  // The previous score can still be painted during the cover transition.
+  if (timingPrompt) {
+    clearTimingPrompt();
+    $('#lyricActivity')?.setAttribute('hidden', '');
+  }
   const el = $('#verses');
   if (!el || !el.childElementCount) return;
   releaseLyrics();
@@ -150,6 +157,107 @@ function toggleCredits(checked) {
   }
   return change;
 }
+// Count-ins belong to the reading column only. Source indices in the
+// editor, click-to-sync actions and the mini window never include them.
+function countIns(timings) {
+  const cues = [];
+  if (!lyricBpm || cfg.lyricCountIn === false || !lyrics.synced) return cues;
+  const beat = 60 / lyricBpm;
+  const credits = new Set(cfg.hideLyricCredits ? [] : lyrics.creditLines);
+  let lastEnd = null;
+  lyrics.lines.forEach((line, index, rows) => {
+    if (credits.has(index) || !/[\p{L}\p{N}]/u.test(line.text)) return;
+    const start = line.start - 4 * beat;
+    const enoughRest = lastEnd == null || line.start - lastEnd >= Math.max(4, 6 * beat);
+    if (enoughRest && start >= (lyrics.offset || 0) && (!index || start > rows[index - 1].start)) {
+      cues.push({index, start, end:line.start, beat});
+    }
+    // LRC line ends often mean "until the next line". Prefer a sung
+    // release and leave room for the words when only starts are available.
+    const next = rows[index + 1]?.start;
+    const release = timings[index].at(-1)?.end;
+    const units = line.text.match(/[a-zA-Z0-9]+|[\p{L}\p{N}]/gu);
+    const end = release ?? (line.end < next - .05 ? line.end :
+      line.start + Math.max(2.5, (units?.length || 1) * .38));
+    lastEnd = Math.max(lastEnd ?? 0, end);
+  });
+  return cues;
+}
+function setLyricTempo(value) {
+  const bpm = Number.isFinite(value) && value >= 30 && value <= 260 ? value : null;
+  if (bpm === lyricBpm) return;
+  lyricBpm = bpm;
+  refreshCountIns();
+}
+function refreshCountIns() {
+  if (lyrics !== renderedLyrics || !lyrics?.synced || !lyrics.lines?.length) return;
+  planCountIns(prepareLyricRows(lyrics).timings);
+  syncLines(currentTime());
+}
+function planCountIns(timings) {
+  beatPlan = {timings, cues:countIns(timings), shown:-1};
+}
+// Make room just before the first beat, even if the tempo was cached.
+// The audio clock also handles pausing and seeking back across a rest.
+function arrangeScore(el, time) {
+  const {timings, cues, shown} = beatPlan;
+  const ahead = time + .65;
+  let count = Math.max(0, shown);
+  while (count < cues.length && cues[count].start <= ahead) count++;
+  while (count > 0 && cues[count - 1].start > ahead) count--;
+  if (count === shown) return;
+  beatPlan.shown = count;
+  const old = el.querySelectorAll(':scope > .countIn');
+  rowTimings = timings;
+  scoreRows = lyrics.lines;
+  if (!count && !old.length) return;
+  const visible = cues.slice(0, count);
+  const existing = new Map(Array.from(old, row => [row.nextElementSibling.dataset.act, row]));
+  scoreRows = [...lyrics.lines];
+  rowTimings = [...timings];
+  for (const cue of visible.reverse()) {
+    scoreRows.splice(cue.index, 0, cue);
+    rowTimings.splice(cue.index, 0, []);
+  }
+  if (count === old.length && visible.every(cue => existing.has('line.' + cue.index))) return;
+  // The waveform or word boundaries can arrive while someone is reading
+  // or calibrating. Keep the real buttons and their focus in place.
+  const buttons = el.querySelectorAll(':scope > [data-act^="line."]');
+  const anchor = browsingLyrics && Array.from(buttons).find(row => row.offsetTop >= el.scrollTop);
+  const top = anchor && anchor.offsetTop;
+  const current = el.children[lineIndex];
+  const before = current && !browsingLyrics && !scrub && !listening.inert &&
+    view === 'immersive' && canMove() ? visibleRowPositions(el) : null;
+  if (current) stopRoll();
+  for (const cue of visible) {
+    if (existing.delete('line.' + cue.index)) continue;
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.inert = true;
+    row.tabIndex = -1;
+    row.setAttribute('aria-hidden', 'true');
+    row.className = 'countIn';
+    row.innerHTML = '<span><i></i><i></i><i></i><i></i></span>';
+    buttons[cue.index].before(row);
+    if (before) before.set(row, null);
+  }
+  for (const row of existing.values()) row.remove();
+  // A cue elsewhere may have shifted the index of the current line.
+  // Keep its focus, word nodes and lit discs intact if it still exists.
+  if (current) lineIndex = Array.prototype.indexOf.call(el.children, current);
+  if (anchor) el.scrollTop += anchor.offsetTop - top;
+  return {before};
+}
+function lightBeats(row, cue, time) {
+  const lit = clamp(1 + Math.floor((time + .0005 - cue.start) / cue.beat), 0, 4);
+  if (row.lit === lit) return;
+  row.lit = lit;
+  const dots = row.firstElementChild.children;
+  for (let i = 0; i < 4; i++) {
+    dots[i].classList.toggle('beatLit', i < lit);
+    dots[i].classList.toggle('beatPulse', i === lit - 1);
+  }
+}
 function prepareLyricRows({lines: rows, synced, forceWords}) {
   if (!rows?.length) return {timings: [], mode: '', hasTranslations: false, html: ''};
   const {translations} = cfg;
@@ -185,6 +293,47 @@ function prepareLyricRows({lines: rows, synced, forceWords}) {
   preparedScores.set(rows, result);
   return result;
 }
+// The first score is sometimes rendered off screen. Start the notice only
+// once the listener can see it, and never restart it on a skin or font change.
+const timingNoticesSeen = new Set();
+let timingPrompt;
+function timingAdvice() {
+  if (!lyrics.timingWarning || lyrics.analysisKey || lyrics.rematching || lyrics.rematchKey || !canEditLyrics()) return '';
+  const {checked, suspect} = lyrics.timingWarning;
+  const detail = checked > 0 && suspect > 0 ? `已检查 ${checked} 句，${suspect} 句可能错位。` : '';
+  return detail + '请尝试手动逐句校正' + (lyrics.canSearchOnline ? '，或重新选择在线歌词' : '');
+}
+function clearTimingPrompt() {
+  clearTimeout(timers.timingPrompt);
+  timingPrompt = null;
+  $('#listenTools .timingHint')?.classList.remove('timingHint');
+}
+function dismissTimingPrompt() {
+  if (!timingPrompt) return;
+  clearTimingPrompt();
+  syncLyricActivity();
+}
+function syncTimingPrompt(available) {
+  const advice = available && lyrics.timingWarning && view === 'immersive' && !listening.inert &&
+    lyricActivityLevel !== 'hidden' && !lyrics.offerVersions &&
+    !lyrics.status && $('#mask').hidden && timingAdvice();
+  const key = advice && track.id + ':' + lyrics.timingKey;
+  if (timingPrompt && timingPrompt !== key) clearTimingPrompt();
+  if (!key) return '';
+  if (!timingPrompt) {
+    if (timingNoticesSeen.has(key)) return '';
+    timingNoticesSeen.add(key);
+    timingPrompt = key;
+    const expire = () => {
+      if (timingPrompt !== key) return;
+      if ($('#lyricActivity:is(:hover,:focus-within)')) return later('timingPrompt', expire, 500);
+      dismissTimingPrompt();
+    };
+    later('timingPrompt', expire, 8000);
+  }
+  $('#listenTools [data-act="alignLyrics"]')?.classList.add('timingHint');
+  return advice;
+}
 function syncLyricActivity() {
   const el = $('#verses');
   if (!el || el.inert || listening.dataset.track !== String(track?.id)) return;
@@ -194,7 +343,7 @@ function syncLyricActivity() {
   // In-progress messages use an ellipsis. A short outcome notice stays still.
   const busy = lyrics.activity ? lyrics.activity.endsWith('…')
     : !!(reading || lyrics.analysisKey || (pending && state.playing));
-  let message = lyrics.activity;
+  let message = track?.online ? '在线试听 · 保存到音乐库后可匹配歌词' : lyrics.activity;
   if (!message && reading) message = onlineHints[lyricSearchState().status];
   if (!message && lyrics.analysisKey) message = lyrics.synced ? '正在匹配逐字时间…' : '正在对齐歌词…';
   if (!message && !compact) message = pending
@@ -204,14 +353,19 @@ function syncLyricActivity() {
   // The scroller is indexed by cue number. Keep even temporary status text
   // outside it so that a refresh never displaces a line or steals a click.
   let hint = $('#lyricActivity');
+  // A skip caught up with the background worker. Keep the already usable
+  // timeline visible while its remaining syllables arrive without a badge.
+  if (compact && lyrics.synced && lyrics.prefetching && lyrics.analysisKey && !reading)
+    message = '';
+  const advice = syncTimingPrompt(compact && !busy && !message);
+  if (advice) message = '逐行、逐字对齐未成功';
   if (!message) {
     if (hint) hint.hidden = true;
     return;
   }
   if (!hint) {
     el.insertAdjacentHTML('afterend', '<div id="lyricActivity" role="status" aria-atomic="true">' +
-      '<span aria-hidden="true"><i></i><i></i><i></i><i></i></span><span></span>' +
-      '<button type="button" data-act="changeLyricVersion" hidden>换版本</button></div>');
+      '<span aria-hidden="true"><i></i><i></i><i></i><i></i></span><span></span></div>');
     hint = $('#lyricActivity');
   }
   hint.classList.toggle('compact', compact);
@@ -219,7 +373,25 @@ function syncLyricActivity() {
   hint.hidden = false;
   const text = hint.children[1];
   if (text.textContent !== message) text.textContent = message;
-  hint.lastElementChild.hidden = !lyrics.offerVersions;
+  if (text.title !== advice) {
+    text.title = advice;
+    if (advice) hint.setAttribute('aria-label', message + '。' + advice);
+    else hint.removeAttribute('aria-label');
+  }
+  // Keep keyboard focus and hover stable while the same message is visible.
+  const kind = advice ? 'timing' : lyrics.offerVersions ? 'version' : '';
+  if (hint.dataset.kind !== kind) {
+    hint.dataset.kind = kind;
+    while (hint.childElementCount > 2) hint.lastElementChild.remove();
+    if (advice) hint.insertAdjacentHTML('beforeend',
+      '<button type="button" data-act="reviewTiming">' + icon('wand-sparkles', 14) + '逐句校正</button>' +
+      '<button type="button" data-act="retryTimingLyrics">换在线歌词</button>' +
+      '<button type="button" data-act="dismissTiming" aria-label="关闭提示">' + icon('x', 15) + '</button>');
+    else if (lyrics.offerVersions) hint.insertAdjacentHTML('beforeend',
+      '<button type="button" data-act="changeLyricVersion">换版本</button>');
+  }
+  if (advice) $('[data-act="retryTimingLyrics"]', hint).hidden = !lyrics.canSearchOnline;
+  hint.classList.toggle('timingWarning', !!advice);
   hint.classList.toggle('matched', !!lyrics.offerVersions);
 }
 function writeLines(changingTrack = false) {
@@ -241,6 +413,11 @@ function writeLines(changingTrack = false) {
   // layout once with an empty column and again with the finished score.
   if (el.childElementCount) el.scrollTop = 0;
   if (!rowTimings.length) {
+    if (track?.online) {
+      el.className = 'emptyLyrics';
+      el.innerHTML = '<div class="blankLrc inline">' + label('online', 'radio', '返回在线', '') + '</div>';
+      return;
+    }
     // Never flash the empty-state buttons between a disk read and a lookup.
     if (lyrics.activity || lyrics.status === 'reading' || lyrics.status === 'loading' ||
         (cfg.onlineLyrics && lyrics.canSearch && !lyrics.status)) {
@@ -256,6 +433,7 @@ function writeLines(changingTrack = false) {
   }
   el.className = lyrics.synced ? 'timed' : 'plain';
   el.innerHTML = prepared.html;
+  if (lyrics.synced) planCountIns(prepared.timings);
   bindLyricScroll(el);
   el.onkeydown = (e) => {
     if (el.classList.contains('plain') && (e.key === 'PageDown' || e.key === 'PageUp')) {
@@ -286,7 +464,30 @@ function rowOffset(row) {
   if (!scrollingRows.has(row)) return 0;
   return parseFloat(getComputedStyle(row).translate.split(' ')[1]) || 0;
 }
-function scrollLine(force = false) {
+// Capture only the neighbourhood that can move into or out of view.
+// Account for an unfinished lyric roll before interrupting it.
+function visibleRowPositions(el) {
+  const rows = el.children, top = el.scrollTop, height = el.clientHeight;
+  const positions = new Map();
+  let first = lineIndex;
+  while (first > 0 && rows[first].offsetTop > top - height * .5) first--;
+  for (let i = first; i < rows.length && rows[i].offsetTop < top + height * 1.5; i++) {
+    const row = rows[i];
+    positions.set(row, row.offsetTop - top + rowOffset(row));
+  }
+  return positions;
+}
+function rollRow(row, shift, duration, delay) {
+  if (Math.abs(shift) < .5) return;
+  const anim = row.animate([{translate: '0 ' + shift + 'px'}, {translate: '0 0'}], {
+    duration, delay, fill:'backwards', easing:'cubic-bezier(.21,.76,.19,1)',
+  });
+  scrollingRows.set(row, anim);
+  anim.onfinish = () => {
+    if (scrollingRows.get(row) === anim) scrollingRows.delete(row);
+  };
+}
+function scrollLine(force = false, before = null) {
   const el = $('#verses');
   const active = el?.children[lineIndex];
   if (!active || !lyrics.synced || el.classList.contains('calibrating') || (!force && browsingLyrics)) return;
@@ -314,11 +515,33 @@ function scrollLine(force = false) {
   el.scrollTop = target;
   const landed = el.scrollTop;
   const delta = landed - from;
-  if (immediate || !height || (!delta && !offsets.size)) return;
+  if (immediate || !height) return;
+  if (before) {
+    // The new anchor and the extra row both change the final layout. Move
+    // the lyrics from their last painted positions, then reveal the dots
+    // inside the opening gap. Never animate height or reflow on each frame.
+    let delay = 0;
+    for (const [row, y] of before) {
+      if (row.parentElement !== el) continue;
+      const top = row.offsetTop - landed;
+      if (y === null) {
+        if (top < height && top + row.offsetHeight > 0) {
+          row.firstElementChild.animate([{opacity:0}, {opacity:1}], {
+            duration:350, delay:70, fill:'backwards', easing:'cubic-bezier(.2,.65,.3,1)',
+          });
+        }
+      } else if (Math.abs(y - top) < height) {
+        rollRow(row, y - top, 530, delay);
+        if (Math.abs(y - top) >= .5) delay = Math.min(76, delay + 19);
+      }
+    }
+    return;
+  }
+  if (!delta && !offsets.size) return;
   const jump = Math.abs(delta) > height * 0.82;
   const stride = jump ? Math.sign(delta) * 25 : delta;
   const order = Math.sign(stride) || 1;
-  const seconds = lyrics.lines[lineIndex].end - lyrics.lines[lineIndex].start;
+  const seconds = scoreRows[lineIndex].end - scoreRows[lineIndex].start;
   const duration = jump ? 320 : clamp(seconds * 710, 315, 590);
   // Measure the union of both viewports before starting any animations.
   // Include interrupted translations and a spare row for the blur at each edge.
@@ -337,15 +560,22 @@ function scrollLine(force = false) {
     const shift = stride + (jump ? 0 : offsets.get(row) || 0);
     if (Math.abs(shift) < 0.5) continue;
     const delay = clamp(1 + order * (i - lineIndex), 0, 5) * (jump ? 9 : 19);
-    const anim = row.animate([{translate: '0 ' + shift + 'px'}, {translate: '0 0'}], {
-      duration, delay, fill:'backwards', easing:'cubic-bezier(.21,.76,.19,1)',
-    });
-    scrollingRows.set(row, anim);
-    anim.onfinish = () => {
-      if (scrollingRows.get(row) === anim) scrollingRows.delete(row);
-    };
+    rollRow(row, shift, duration, delay);
   }
 }
+// A final Han syllable can include a full-width stop or ellipsis. Leaving
+// it in the gradient box would finish the sung glyph well before its end.
+function lyricWordMarkup({text}, last, preview = false) {
+  const parts = last ? /^(\p{Script=Han}+)([\s\p{P}~～]+)$/u.exec(text) : null;
+  const ink = esc(parts?.[1] ?? text);
+  const glyph = '<span class="' + (preview ? 'cueWord' : 'word') + '">' + ink + '</span>';
+  if (!parts) return preview ? glyph : '<span class="wordSlot">' + glyph + '</span>';
+  const mark = esc(parts[2]);
+  if (preview) return '<span class="cueEnding">' + glyph + '<span class="cuePunctuation">' + mark + '</span></span>';
+  return '<span class="wordSlot wordEnding">' + glyph +
+    '<span class="wordSlot wordTail">' + mark + '</span></span>';
+}
+
 // Only expand word spans near the playing line. Prepare neighbouring cues
 // before they enter the reading area, and keep the DOM bounded after seeks.
 function mountWordWindow(rows, index, added = false) {
@@ -358,15 +588,16 @@ function mountWordWindow(rows, index, added = false) {
     }
   }
   for (let i = Math.max(0, index - radius); i <= Math.min(rowTimings.length - 1, index + radius); i++) {
+    if (scoreRows[i].beat) continue;
     if (!rowTimings[i].length) {
       const text = rows[i].firstElementChild;
       if (added && text.childElementCount) text.replaceChildren(text.textContent);
       continue;
     }
-    if (lineIndex >= 0 && Math.abs(i - lineIndex) <= radius && !(added && lyrics.lines[i].estimatedWords))
+    if (rows[i].firstElementChild.childElementCount && !(added && scoreRows[i].estimatedWords))
       continue;
-    rows[i].firstElementChild.innerHTML = rowTimings[i]
-      .map(word => '<span class="wordSlot"><span class="word">' + esc(word.text) + '</span></span>').join('');
+    const words = rowTimings[i];
+    rows[i].firstElementChild.innerHTML = words.map((word, k) => lyricWordMarkup(word, k === words.length - 1)).join('');
   }
 }
 // Word analysis can finish while the user is scrolling, calibrating or seeking.
@@ -377,7 +608,7 @@ function applyWordOverlay(next) {
       lyrics.timingKey !== next.timingKey || lyrics.forceWords !== next.forceWords ||
       lyrics.lines.length !== next.lines.length) return false;
   const el = $('#verses');
-  if (!el || el.inert || lineIndex < 0 || el.children.length !== next.lines.length) return false;
+  if (!el || el.inert || lineIndex < 0 || el.children.length !== scoreRows.length) return false;
   const unchanged = next.lines.every((row, i) => {
     const old = lyrics.lines[i];
     return row.start === old.start && row.end === old.end && row.text === old.text &&
@@ -387,27 +618,27 @@ function applyWordOverlay(next) {
   if (!unchanged) return false;
   lyrics.lines = next.lines;
   lyrics.allLines = next.allLines;
+  lyrics.timingWarning = next.timingWarning;
   const prepared = prepareLyricRows(lyrics);
-  rowTimings = prepared.timings;
+  planCountIns(prepared.timings);
   el.setAttribute('aria-description', prepared.mode);
-  mountWordWindow(el.children, lineIndex, true);
-  activeWords = wordCells(el.children[lineIndex], lineIndex);
-  syncLines(currentTime());
+  syncLines(currentTime(), true);
   return true;
 }
 function wordCells(line, index) {
   return $$('.word', line).map((span, k) => ({span, word:rowTimings[index][k], last:-1}));
 }
-function syncLines(position) {
-  if (!lyrics?.synced || !lyrics.lines?.length || !rowTimings.length) return;
+function syncLines(position, refreshWords = false, resume = false) {
+  if (!lyrics?.synced || !lyrics.lines?.length || !rowTimings.length || !beatPlan) return;
   const el = $('#verses');
   if (!el || listening.dataset.track !== String(track?.id)) return;
   const time = position + (lyrics.offset || 0);
-  let lo = 0, hi = lyrics.lines.length;
+  const layout = arrangeScore(el, time);
+  let lo = 0, hi = scoreRows.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     // A saved correction rounds to the nearest millisecond, even on pause.
-    if (lyrics.lines[mid].start <= time + .0005) lo = mid + 1;
+    if (scoreRows[mid].start <= time + .0005) lo = mid + 1;
     else hi = mid;
   }
   const i = Math.max(0, lo - 1);
@@ -417,19 +648,24 @@ function syncLines(position) {
     scrollLine(true);
   }
   if (scrub && scrollingRows.size) scrollLine(true);
-  if (lineIndex !== i) {
-    const first = lineIndex < 0;
+  const changed = lineIndex !== i, first = lineIndex < 0;
+  if (changed) {
     const previous = el.children[lineIndex];
     previous?.classList.remove('at');
     previous?.removeAttribute('aria-current');
-    mountWordWindow(el.children, i);
+    mountWordWindow(el.children, i, refreshWords);
     lineIndex = i;
     const line = el.children[i];
     line.classList.add('at');
     line.setAttribute('aria-current', 'true');
     activeWords = wordCells(line, i);
-    scrollLine(first || listening.inert);
+  } else if (refreshWords || layout) {
+    mountWordWindow(el.children, i, refreshWords);
+    activeWords = wordCells(el.children[i], i);
   }
+  if (!browsingLyrics && (changed || layout || resume))
+    scrollLine((first && !layout?.before) || listening.inert, layout?.before);
+  if (scoreRows[i].beat) lightBeats(el.children[i], scoreRows[i], time);
   // Fill follows the audio clock, including reverse seeks and pauses. Only
   // tokens whose progress changed since the previous frame incur a style write.
   for (const cell of activeWords) {

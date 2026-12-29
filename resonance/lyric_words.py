@@ -10,6 +10,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
 from .lyric_alignment import _FPS, _MAX_SECONDS, _intro
+from .mandarin import is_mandarin, readings
 
 
 def _tokens(text: str) -> list[str]:
@@ -139,6 +140,108 @@ def _guided_starts(guide, peaks, strengths, pre_roll, length):
     return starts
 
 
+def vowel_end(bands, onset, limit):
+    """Follow a vowel in centre-channel audio, returning None for an uncertain release."""
+    if bands is None or onset < 0:
+        return None
+    first = round(onset * _FPS)
+    before = max(0, first - 12)
+    # Bound work even when the last lyric precedes a very long outro.
+    window = bands[before:round(min(limit, onset + 24) * _FPS)]
+    frames = window[first - before:]
+    if len(frames) < 12:
+        return None
+    # A held note may fill the entire interval up to the next cue. In that
+    # case only the short pre-roll shows what the backing sounded like.
+    rank = len(window) // 12
+    floor = np.partition(window, rank, axis=0)[rank]
+    if first > before:
+        floor = np.minimum(floor, window[:first - before].mean(axis=0))
+    frames = np.maximum(frames - floor, 0)
+    head = frames[:7].sum(axis=0)
+    if len(frames) >= 20 and np.linalg.norm(head[16:]) > np.linalg.norm(head[:16]):
+        frames = frames[7:]  # initial sibilant
+        first += 7
+    vowel = frames[2:10].mean(axis=0)
+    strength = np.linalg.norm(vowel)
+    if strength < 1e-5:
+        return None
+
+    # Compare adjacent 120 ms windows as well as the initial vowel. Vibrato
+    # and a changing mouth shape can shift harmonics during the same note.
+    # Retain an anchor to the original sound so a new instrument cannot
+    # perpetually replace the reference during an interlude.
+    energy = np.linalg.norm(frames, axis=1)
+    shape = frames / np.maximum(energy[:, None], 1e-6)
+    similarity = shape @ (vowel / strength)
+    smooth = sliding_window_view(np.pad(frames, ((3, 2), (0, 0)), mode="edge"), 6, axis=0).mean(axis=-1)
+    smooth /= np.maximum(np.linalg.norm(smooth, axis=1, keepdims=True), 1e-6)
+    follows = np.zeros(len(frames), dtype=bool)
+    follows[6:] = (smooth[6:] * smooth[:-6]).sum(axis=1) >= .72
+    voiced = (energy > strength * .20) & ((similarity >= .62) | (follows & (similarity >= .34)))
+    # Stop at the first persistent break. A later beat or echo must not
+    # restart the sweep, while a short dip inside the note is harmless.
+    gaps = np.flatnonzero(sliding_window_view(voiced, 10).sum(axis=1) <= 2)
+    if not len(gaps):
+        return min(limit, (first + len(frames)) / _FPS)
+    until = int(gaps[0])
+    if until < 4 or (until < 10 and np.median(energy[until:until + 10]) > strength * .3):
+        return None
+    return min(limit, (first + until + 2) / _FPS)
+
+
+def _phrase_end(level, peaks, count):
+    """Exclude a quieter backing track before assigning syllable boundaries."""
+    if len(peaks) < 2 or len(level) < count * 5 + _FPS:
+        return len(level)
+    # A long instrumental tail can dominate a whole-line percentile. Use
+    # several frames per syllable so a single drum hit can't set the scale.
+    rank = 4 * count
+    reference = np.partition(level, -rank)[-rank]
+    if len(peaks) >= count:
+        last = peaks[count - 1]
+        # Preserve a soft last note with a real rise in volume. A spectral
+        # shift exactly on a volume drop can be the backing taking over.
+        onset = level[last:last + 8].max()
+        if level[last - 1] < onset:
+            reference = min(reference, onset)
+    if reference <= 0:
+        return len(level)
+    # Require 80 ms of strong sound. Isolated clicks in the rest shouldn't
+    # make a backing track look like a continuation of the sung phrase.
+    prominent = np.flatnonzero(sliding_window_view(level, 4).min(axis=1) >= reference * 0.58) + 3
+    if not len(prominent):
+        return len(level)
+    # A sustained drop after enough attacks marks the return to backing,
+    # even when that backing contains fresh attacks. Keep internal breaths.
+    stops = prominent[np.diff(np.r_[prominent, len(level)]) > _FPS] + 1
+    for stop in stops:
+        if level[stop:stop + 5].mean() > 0.7 * level[stop - 4:stop].mean():
+            continue  # A gradually fading vowel is still part of the note.
+        before = peaks.searchsorted(stop)
+        if before >= count:
+            return int(stop)
+        # A legato phrase can have fewer attacks than syllables. Only trim
+        # a trailing bed in that case, never a gap before another sung note.
+        if before >= 2 and peaks[-1] <= stop and stop == prominent[-1] + 1 and stop >= count * 6:
+            return int(stop)
+    return len(level)
+
+
+def _steady_backing(level, peaks, strengths, count):
+    """A complete regular phrase followed by one extra, sustained attack."""
+    if count < 3 or len(peaks) != count + 1 or strengths[:-1].min() < 0.6:
+        return False
+    steps = np.diff(peaks[:-1])
+    pace = np.median(steps)
+    tail = level[peaks[-1]:]
+    if (len(tail) < max(1.6 * _FPS, 4 * pace) or peaks[-1] - peaks[-2] < 0.55 * pace
+            or steps.min() < 0.6 * pace or steps.max() > 1.6 * pace):
+        return False
+    quiet, loud = np.percentile(tail, [10, 90])
+    return quiet > 0.65 * loud
+
+
 def _line(tokens: list[str], frames: np.ndarray, offset: int, start: float, end: float, guide=None) -> list[dict]:
     count = len(tokens)
     level = np.linalg.norm(frames, axis=1)
@@ -157,6 +260,14 @@ def _line(tokens: list[str], frames: np.ndarray, offset: int, start: float, end:
     pre_roll = round(start * _FPS) - offset
     first = peaks.searchsorted(pre_roll - 3)
     peaks, strengths = peaks[first:], strengths[first:]
+    stop = _phrase_end(level, peaks, count)
+    # An equally loud backing note has no level drop. Require a distinct
+    # extra attack, so a singer simply holding the last word keeps its time.
+    if guide is None and stop == len(level) and _steady_backing(level, peaks, strengths, count):
+        stop = peaks[-1]
+    level = level[:stop]
+    keep = peaks.searchsorted(stop)
+    peaks, strengths = peaks[:keep], strengths[:keep]
     weights = np.minimum(3, np.sqrt([sum(ch.isalnum() for ch in token) for token in tokens]))
     starts = (_select(peaks, strengths, level, weights, pre_roll) if guide is None
               else _guided_starts(guide, peaks, strengths, pre_roll, len(level)))
@@ -168,10 +279,18 @@ def _line(tokens: list[str], frames: np.ndarray, offset: int, start: float, end:
         # note. Reject implausible timing rather than slicing a note in two.
         activity = level[left:right]
         voiced = np.flatnonzero(activity > np.clip(0.33 * activity.max(), 0.14, 0.33))
-        if len(voiced) < 4 or voiced[-1] > _FPS * (2.6 + weight):
+        if len(voiced) < 4:
             return []
         begin = max(start, (offset + int(left)) / _FPS)
         finish = min(end, (offset + int(left + voiced[-1]) + 1) / _FPS)
+        if voiced[-1] > _FPS * (2.6 + weight):
+            if len(result) != count - 1:
+                return []
+            # A well-supported long final note needn't invalidate every word.
+            release = vowel_end(frames, begin - offset / _FPS, finish - offset / _FPS)
+            if release is None:
+                return []
+            finish = min(finish, release + offset / _FPS)
         if finish - begin < 0.07:
             return []
         result.append({"text": token, "start": begin, "end": finish})
@@ -184,22 +303,26 @@ def _soft_line(tokens, frames, start, end, seconds_per_unit):
     weights[-1] *= 1.25
     # The next cue can be far away, particularly at a chorus or the very end.
     limit = min(22, max(2, weights.sum() * seconds_per_unit * 1.6))
-    frames = frames[:round(_FPS * limit)]
+    budget = round(_FPS * limit)
+    # Look past the interpolation budget to detect a rest that starts just
+    # inside it. Otherwise short phrases still spread out to the whole budget.
+    frames = frames[:budget + _FPS]
     level = np.linalg.norm(frames, axis=1)
-    reference = np.percentile(level, 90)
+    reference = np.percentile(level[:budget], 90)
     if reference < 1e-5 or len(level) < 4 * len(tokens):
         return []
     active = level > reference * 0.15
+    strength = np.minimum(level / reference, 1)
+    peaks, attacks = _attacks(frames / reference, strength)
+    if len(peaks) < 2:
+        return []
+    active[min(budget, _phrase_end(level, peaks, len(tokens))):] = False
     if active.sum() < 2.5 * len(tokens):
         return []
     if np.median(frames[active].sum(axis=1) / level[active]) > 4.2:
         return []
     # A sliding window gives more time to changing sounds than to quiet
     # accompaniment. Held vowels keep filling, breaths get almost no weight.
-    strength = np.minimum(level / reference, 1)
-    peaks, attacks = _attacks(frames / reference, strength)
-    if len(peaks) < 2:
-        return []
     sounding = np.flatnonzero(active)
     left, right = sounding[0], sounding[-1] + 1
     if left > _FPS * 1.3:
@@ -236,24 +359,77 @@ def _soft_line(tokens, frames, start, end, seconds_per_unit):
     return result
 
 
+def _consonants(words, bands, start):
+    """Recover unvoiced initials that precede a much louder vowel.
+
+    Look for a short noisy high band leading into the vowel. Do not drag
+    the cursor backwards through a voiced note or into a preceding phrase.
+    """
+    sounds = readings([w["text"] for w in words])
+    for i, (word, sound) in enumerate(zip(words, sounds)):
+        if not sound.startswith(("s", "sh", "z", "c", "x", "j", "q", "f", "h")):
+            continue
+        # Sibilants may have a longer lead than a short stop release.
+        right = round(word["start"] * _FPS)
+        lower = max(start, words[i - 1]["start"] + 0.09 if i else start)
+        left = max(math.ceil(lower * _FPS), right - (7 if sound[0] in "sxf" else 5))
+        if right - left < 2 or right + 3 > len(bands):
+            continue
+        head = bands[left:right]
+        vowel = np.linalg.norm(bands[right:right + 3, :16], axis=1).max()
+        high = np.linalg.norm(head[:, 16:], axis=1)
+        low = np.linalg.norm(head[:, :16], axis=1)
+        # A tonal instrument in one high bin is not a consonant.
+        hiss = ((high > 0.045 * vowel) & (high > 1.45 * low) &
+                (high < 0.95 * vowel) & (head[:, 16:].sum(axis=1) > high * 1.75))
+        if not hiss[-1]:
+            continue
+        length = len(hiss) - (np.flatnonzero(~hiss)[-1] + 1 if not hiss.all() else 0)
+        if length >= 2:
+            word["start"] = float(right - length) / _FPS
+            if i:
+                words[i - 1]["end"] = min(words[i - 1]["end"], word["start"])
+
+
 def align_words(lines: list[dict], bands: np.ndarray, duration: float, *, offset=0) -> list[list[dict]]:
     """Return one overlay per cue. An empty overlay leaves the source cue intact."""
-    result = [[] for _ in lines]
     if (not 0 < duration <= _MAX_SECONDS or len(lines) > 2000 or bands.ndim != 2
             or not 0 < len(bands) <= _MAX_SECONDS * _FPS or bands.shape[1] != 32
             or not np.isfinite(bands).all()):
-        return result
+        return [[] for _ in lines]
+    adjusted = lines
     if offset:
         # The playback clock adds the user's offset. Sample the corresponding
         # real audio interval, then return timestamps in the original timebase.
         adjusted = [dict(row, start=max(0, row["start"] - offset), end=row["end"] - offset)
                     for row in lines]
-        result = align_words(adjusted, bands, duration)
+    result = _estimate_words(adjusted, bands, duration)
+    if offset:
         for row, words in zip(lines, result):
             for word in words:
                 word["start"] = max(row["start"], word["start"] + offset)
                 word["end"] = min(row["end"], word["end"] + offset)
-        return result
+    # Repeated-phrase guides and soft interpolation have a time budget.
+    # Extend only the last token when the recording supports a longer note.
+    # Enhanced LRC can also supply a last onset without an explicit end.
+    for i, row in enumerate(lines):
+        words = row.get("words") if row.get("inferredWordEnd") else result[i]
+        if not words:
+            continue
+        last = words[-1]
+        limit = min(row["end"], duration + offset)
+        if i + 1 < len(lines):
+            limit = min(limit, lines[i + 1]["start"])
+        if limit - last["end"] < .12 or limit - last["start"] < .5:
+            continue
+        release = vowel_end(bands, last["start"] - offset, limit - offset)
+        if release is not None and release + offset > last["end"] + .1:
+            result[i] = [*words[:-1], dict(last, end=min(limit, release + offset))]
+    return result
+
+
+def _estimate_words(lines, bands, duration):
+    result = [[] for _ in lines]
     # A title followed by a credit block is not a sung phrase.
     prefix = _intro([line["text"] for line in lines])
     if all(line.get("words") for line in lines[prefix:]):
@@ -310,4 +486,8 @@ def align_words(lines: list[dict], bands: np.ndarray, duration: float, *, offset
         if not result[index] and len(lines) >= 3:
             frames = np.maximum(bands[round(start * _FPS):round(end * _FPS)] - floor, 0)
             result[index] = _soft_line(tokens, frames, start, end, pace)
+    if is_mandarin([line["text"] for line in lines]):
+        for line, words in zip(lines, result):
+            if words:
+                _consonants(words, bands, line["start"])
     return result

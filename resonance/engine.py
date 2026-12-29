@@ -246,7 +246,7 @@ def _decode(track, session):
     """Yield metadata readiness, then chunks of interleaved float PCM."""
     # Pass local file handles, never user text as an FFmpeg protocol/URL.
     with (
-        open_audio(track.path) as source,
+        open_audio(track.path, cancelled=lambda: session.cancelled) as source,
         av.open(
             source, options={"protocol_whitelist": "pipe,fd"}, metadata_errors="replace"
         ) as container,
@@ -256,7 +256,11 @@ def _decode(track, session):
         stream = container.streams.audio[0]
         stream.codec_context.thread_count = 1
         track.source_rate = stream.codec_context.sample_rate
-        if stream.duration is not None:
+        progressive = getattr(source, "progressive", False)
+        if progressive:
+            # FFmpeg may report only the first fragment of a growing DASH file.
+            track.duration = source.duration
+        elif stream.duration is not None:
             track.duration = max(0.0, float(stream.duration * stream.time_base))
         elif container.duration:
             track.duration = max(0.0, container.duration / av.time_base)
@@ -269,7 +273,7 @@ def _decode(track, session):
         origin = stream.start_time or 0
         # Preroll gives compressed formats enough history to reconstruct a
         # frame even when the nearest indexed packet lands before the target.
-        if track.start > 0.5:
+        if track.start > 0.5 and not progressive:
             timestamp = origin + int((track.start - 0.5) / stream.time_base)
             try:
                 container.seek(timestamp, stream=stream)

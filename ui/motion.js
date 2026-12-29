@@ -4,7 +4,7 @@
 // click can retarget both the indicator and the page in the same event.
 // WebView2 also reports "reduce" when Windows window animations are off.
 // The explicit player switch controls motion independently of the shell.
-const canMove = () => !!cfg.motion && !document.hidden;
+const canMove = () => !!cfg.motion && !document.hidden && window.getActivityLevel?.() !== 'hidden';
 const portraitWindow = matchMedia('(aspect-ratio < 1/1)');
 const coverTiming = { duration: 595, easing: 'cubic-bezier(.24,.73,.19,1)' };
 document.body.style.setProperty('--chrome-time', coverTiming.duration + 'ms ' + coverTiming.easing);

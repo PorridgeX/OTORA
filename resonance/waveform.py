@@ -1,4 +1,4 @@
-"""Local peak and RMS overviews. Run in a worker, never the playback callback."""
+"""Local peak, RMS and tempo analysis. Run in a worker, never the playback callback."""
 
 from __future__ import annotations
 
@@ -25,9 +25,28 @@ _MAX_VALUES = 180_000_000  # Includes channels, to bound work for high-rate sour
 _DEADLINE = 8.0
 _HEADER = struct.Struct("<4sqqI")
 _VERSION = b"WFP1"
+_RMS_VERSION = b"RMS2"
+_BPM = struct.Struct("<d")  # Trailing RMS payload, zero means no reliable tempo.
+_MIN_BPM, _MAX_BPM = 30, 260
 
 
-def _overview(path: Path, *, rms=False) -> list[float]:
+def _tempo(energy: np.ndarray, counts: np.ndarray, fps: float) -> float | None:
+    try:
+        from .lyric_beats import estimate_bpm
+
+        # The display bins already own their values. Reuse the full-resolution
+        # envelope for per-frame RMS without another decode or a second buffer.
+        np.divide(energy, counts, out=energy)
+        np.sqrt(energy, out=energy)
+        bpm = estimate_bpm(energy, fps)
+        if bpm is not None and _MIN_BPM <= bpm <= _MAX_BPM:
+            return float(bpm)
+    except Exception:
+        pass  # Tempo is optional. Never discard a valid waveform for it.
+    return None
+
+
+def _overview(path: Path, *, rms=False) -> tuple[list[float], float | None]:
     deadline = time.monotonic() + _DEADLINE
     with (
         open_audio(path) as source,
@@ -36,16 +55,17 @@ def _overview(path: Path, *, rms=False) -> list[float]:
         ) as container,
     ):
         if not container.streams.audio:
-            return []
+            return [], None
         stream = container.streams.audio[0]
         stream.codec_context.thread_count = 1
         if stream.duration is not None and stream.time_base:
             seconds = float(stream.duration * stream.time_base)
         else:
             seconds = (container.duration or 0) / av.time_base
-        expected = seconds * stream.codec_context.sample_rate * stream.codec_context.channels
+        rate = stream.codec_context.sample_rate
+        expected = seconds * rate * stream.codec_context.channels
         if seconds > _MAX_SECONDS or expected > _MAX_VALUES:
-            return []
+            return [], None
 
         # Keep the original sample rate and all channels. A stereo downmix
         # would cancel anti-phase signals and hide their peaks and energy.
@@ -59,13 +79,13 @@ def _overview(path: Path, *, rms=False) -> list[float]:
         elapsed = 0.0
         for frame in chain(container.decode(stream), (None,)):
             if time.monotonic() > deadline:
-                return []
+                return [], None
             for block in converter.resample(frame):
                 channels = len(block.layout.channels)
                 total += block.samples * channels
                 elapsed += block.samples / block.sample_rate
                 if total > _MAX_VALUES or elapsed > _MAX_SECONDS:
-                    return []
+                    return [], None
                 while used + (block.samples + stride - 1) // stride > _BUFFER:
                     # Chunk sizes are powers of two, so partial groups only
                     # occur at EOF. Keep the last peak if a codec splits early.
@@ -95,11 +115,13 @@ def _overview(path: Path, *, rms=False) -> list[float]:
                         counts[used] = tail * channels
                     used += 1
     if not used:
-        return []
+        return [], None
     starts = np.arange(_BINS) * used // _BINS
     values = combine.reduceat(envelope[:used], starts)
+    bpm = None
     if rms:
         values = np.sqrt(values / np.add.reduceat(counts[:used], starts))
+        bpm = _tempo(envelope[:used], counts[:used], rate / stride)
         np.nan_to_num(values, copy=False, nan=0, posinf=0)
         # Apply a single linear gain per track. Silence remains exactly zero.
         maximum = values.max()
@@ -107,33 +129,39 @@ def _overview(path: Path, *, rms=False) -> list[float]:
             values /= maximum
     else:
         np.nan_to_num(values, copy=False, nan=0, posinf=1)
-    return np.clip(values, 0, 1).astype(np.float32, copy=False).tolist()
+    return np.clip(values, 0, 1).astype(np.float32, copy=False).tolist(), bpm
 
 
-def _read(cache: Path, signature: tuple[int, int]) -> list[float]:
+def _read(cache: Path, signature: tuple[int, int], rms: bool) -> tuple[list[float], float | None] | None:
+    length = _BINS * 4 + (_BPM.size if rms else 0)
     try:
         with cache.open("rb") as stream:
             version, stamp, size, checksum = _HEADER.unpack(stream.read(_HEADER.size))
-            if version != _VERSION or (stamp, size) != signature:
-                return []
-            data = stream.read(_BINS * 4 + 1)
-        if len(data) != _BINS * 4 or crc32(data) != checksum:
-            return []
-        peaks = np.frombuffer(data, dtype="<f4")
+            if version != (_RMS_VERSION if rms else _VERSION) or (stamp, size) != signature:
+                return None
+            data = stream.read(length + 1)
+        if len(data) != length or crc32(data) != checksum:
+            return None
+        bpm = _BPM.unpack_from(data, _BINS * 4)[0] if rms else 0
+        if bpm != 0 and not _MIN_BPM <= bpm <= _MAX_BPM:
+            return None
+        peaks = np.frombuffer(data, dtype="<f4", count=_BINS)
         if np.all((peaks >= 0) & (peaks <= 1)):
-            return peaks.tolist()
+            return peaks.tolist(), bpm or None
     except (OSError, struct.error):
         pass
-    return []
+    return None
 
 
-def _write(cache: Path, signature: tuple[int, int], peaks: list[float]) -> None:
+def _write(cache: Path, signature: tuple[int, int], peaks: list[float], rms: bool, bpm: float | None) -> None:
     cache.parent.mkdir(exist_ok=True, parents=True)
     data = np.asarray(peaks, dtype="<f4").tobytes()
+    if rms:
+        data += _BPM.pack(bpm or 0)
     tmp = tempfile.NamedTemporaryFile(dir=cache.parent, delete=False)
     try:
         with tmp:
-            tmp.write(_HEADER.pack(_VERSION, *signature, crc32(data)))
+            tmp.write(_HEADER.pack(_RMS_VERSION if rms else _VERSION, *signature, crc32(data)))
             tmp.write(data)
         os.replace(tmp.name, cache)
     finally:
@@ -145,27 +173,26 @@ def _signature(path: Path) -> tuple[int, int]:
     return info.st_mtime_ns, info.st_size
 
 
-def waveform(path: str, cache_dir: str, *, rms=False) -> list[float]:
-    """Return 640 full-scale peaks or track-normalized RMS values; [] if unavailable."""
+def _load(path: str, cache_dir: str, rms: bool) -> tuple[list[float], float | None]:
     try:
         audio = Path(path)
         if not audio.is_file():
-            return []
+            return [], None
         signature = _signature(audio)
         key = os.fsencode(os.path.normcase(os.path.abspath(audio)))
         suffix = ".rms.wfp" if rms else ".wfp"
         cache = Path(cache_dir) / (blake2s(key, digest_size=16).hexdigest() + suffix)
-        cached = _read(cache, signature)
-        if cached:
+        cached = _read(cache, signature, rms)
+        if cached is not None:
             return cached
-        peaks = _overview(audio, rms=rms)
+        peaks, bpm = _overview(audio, rms=rms)
         if not peaks or _signature(audio) != signature:
-            return []
+            return [], None
         try:
-            _write(cache, signature, peaks)
+            _write(cache, signature, peaks, rms, bpm)
         except (OSError, struct.error):
             pass  # A read-only cache should not prevent displaying valid peaks.
-        return peaks
+        return peaks, bpm
     except (
         OSError,
         av.FFmpegError,
@@ -176,4 +203,14 @@ def waveform(path: str, cache_dir: str, *, rms=False) -> list[float]:
         AttributeError,
         RuntimeError,
     ):
-        return []
+        return [], None
+
+
+def waveform(path: str, cache_dir: str, *, rms=False) -> list[float]:
+    """Return 640 full-scale peaks or track-normalized RMS values; [] if unavailable."""
+    return _load(path, cache_dir, rms)[0]
+
+
+def waveform_with_bpm(path: str, cache_dir: str) -> tuple[list[float], float | None]:
+    """Return the RMS overview and optional tempo from the same decode."""
+    return _load(path, cache_dir, True)

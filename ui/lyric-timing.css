@@ -101,6 +101,38 @@ button.cueSetting:enabled:hover > svg:last-child { transform: translateX(3px); }
   color: var(--sub);
 }
 :is(.cueSettings,.cueSources) .switch i { flex: none; }
+.cueSettings .cuePack { cursor: default; overflow-wrap: anywhere; }
+#cueMandarin .switch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+}
+#cueMandarin .switch > span { display: contents; }
+#cueMandarin .switch small {
+  grid-area: 2 / 1 / 3 / -1;
+  margin: 0;
+  line-height: 1.55;
+}
+.cuePack .action {
+  width: 96px;
+  padding: 0;
+  height: 32px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.cuePack .action[aria-busy] { position: relative; isolation: isolate; opacity: 1; }
+.cuePack .action[aria-busy]::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: -1;
+  width: var(--progress);
+  background: var(--signal);
+  opacity: .32;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not(.still) .cuePack .action[aria-busy]::before { transition: width .36s var(--ease); }
+}
 :is(.cueSettings:has(#cueBack),.cueSources,.lyricEditor) .dialogHead { padding-left: 12px; gap: 7px; }
 :root:not(.still) :is(.cueSettings,.cueSources,.lyricEditor) #fields { animation: pref-enter .2s var(--ease); }
 @media (height < 660px) {
@@ -225,7 +257,9 @@ button.cueSetting:enabled:hover > svg:last-child { transform: translateX(3px); }
 .cueText small { display: block; color: var(--sub); margin-top: 3px; }
 .cueText .creditTag { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 500; }
 .cueRow.credit .cueText { color: var(--sub); }
-.cueWord {
+.cueEnding { --word: var(--fill, 0%); }
+.cuePunctuation { --fill: var(--tail-fill); }
+.cueWord, .cuePunctuation {
   background: linear-gradient(to right, var(--ink) var(--fill, 0%), color-mix(in srgb, var(--ink) 42%, transparent) 0%);
   background-clip: text;
   color: transparent;
