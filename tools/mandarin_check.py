@@ -3,7 +3,8 @@
 Run with the development Python and --library to test the local read-only index.
 --speech uses only the offline Chinese Windows desktop voice with timed events.
 Add --noise to stress-test the same cue times with random transient sounds.
---pack DIR also tries an already downloaded Mandarin model, including fallback
+--language ja selects Japanese songs and counts kana as well as kanji.
+--pack DIR also tries an already downloaded model for the selected language, including fallback
 in the reported accuracy. No model or media is ever requested online.
 --code PATH selects a different OTORA checkout for a paired baseline run.
 --library --ids ID --annotation FILE compares one local recording with a
@@ -14,6 +15,7 @@ and compares the predicted interior character to that held-out timestamp.
 """
 
 import argparse
+import inspect
 import json
 import re
 import sqlite3
@@ -27,6 +29,7 @@ from pathlib import Path
 import numpy as np
 
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+JAPANESE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff々〇ー]")
 SENTENCES = (
     "请把窗户轻轻地关好", "今天下午我们一起去图书馆", "门口放着两双蓝色的鞋子",
     "河边的长椅刚刚刷过油漆", "数一数桌上还有多少个杯子", "请沿着中间的指示牌往前走",
@@ -124,10 +127,13 @@ def karaoke(track, text):
     return track["id"], track["path"], duration, rows, 0, False
 
 
-def library(home, selected, annotation=None):
+def library(home, selected, annotation=None, *, language="zh"):
     from resonance.lyric_credits import credit_indices
     from resonance.lyric_timing import LyricTiming, resolve_source
     from resonance.online_lyrics import OnlineLyrics
+
+    if language == "ja":
+        from resonance.japanese_text import is_japanese
 
     # Never initialize Library here: a benchmark must not migrate a user's DB.
     uri = (home / "library.sqlite3").as_uri() + "?mode=ro&immutable=1"
@@ -153,7 +159,11 @@ def library(home, selected, annotation=None):
         note = notes.get(str(key), {})
         override = note.get("file")
         doc, _ = resolve_source(track, override, online, note.get("preferOnline", False))
-        doc = timing.apply(track, doc, override)
+        if language == "ja":
+            # A cached automatic timeline must not become its own reference.
+            doc = timing.apply(track, doc, override, {"audioWordTiming": False, "autoAlignLyrics": False})
+        else:
+            doc = timing.apply(track, doc, override)
         if not doc["synced"]:
             continue
         offset = note.get("offset") or 0
@@ -161,45 +171,58 @@ def library(home, selected, annotation=None):
         rows = [row for i, row in enumerate(doc["lines"])
                 if i not in credits and 0 <= row["start"] - offset < track["duration"]]
         text = "".join(row["text"] for row in rows)
-        if len(HAN.findall(text)) < 40 or len(re.findall(r"[\u3040-\u30ff]", text)) >= 3:
+        if language == "ja":
+            if len(JAPANESE.findall(text)) < 40 or not is_japanese([r["text"] for r in rows]):
+                continue
+        elif len(HAN.findall(text)) < 40 or len(re.findall(r"[\u3040-\u30ff]", text)) >= 3:
             continue
         yield key, track["path"], track["duration"], rows, offset, bool(doc.get("timedLocally"))
 
 
-def markers(words):
+def markers(words, language="zh"):
     # A native word spanning multiple characters only certifies its first onset.
+    units = JAPANESE if language == "ja" else HAN
     result, index = {}, 0
     for word in words:
-        length = len(HAN.findall(word["text"]))
+        length = len(units.findall(word["text"]))
         if length:
             result[index] = word["start"]
             index += length
     return result
 
 
-def joined_onsets(rows, features, duration, offset, pack, scores):
+def _ctc(language):
+    if language == "ja":
+        from resonance import japanese_ctc
+        return japanese_ctc
+    from resonance import mandarin_ctc
+    return mandarin_ctc
+
+
+def joined_onsets(rows, features, duration, offset, pack, scores, language="zh"):
     from resonance.lyric_words import align_words
 
+    units = JAPANESE if language == "ja" else HAN
     joined, references = [], []
     for left, right in zip(rows[::2], rows[1::2]):
-        if not HAN.search(left["text"]) or not HAN.search(right["text"]):
+        if not units.search(left["text"]) or not units.search(right["text"]):
             continue
         joined.append(dict(text=left["text"] + " " + right["text"], start=left["start"], end=right["end"]))
-        references.append((len(HAN.findall(left["text"])), right["start"]))
+        references.append((len(units.findall(left["text"])), right["start"]))
     predicted = align_words(joined, features, duration, offset=offset)
     if scores is not None:
-        from resonance.mandarin_ctc import locate, overlay
-        _, traces = locate(scores, pack[1], joined, duration, offset=offset)
+        from resonance.mandarin_ctc import overlay
+        _, traces = _ctc(language).locate(scores, pack[1], joined, duration, offset=offset)
         predicted, _ = overlay(joined, traces, predicted, duration, offset=offset, bands=features)
     errors = []
     for words, (index, start) in zip(predicted, references, strict=True):
-        guess = markers(words)
+        guess = markers(words, language)
         if index in guess:
             errors.append(abs(guess[index] - start))
     return errors, len(references)
 
 
-def measure(key, path, duration, rows, offset, manual, *, pack=None, check_joined=False):
+def measure(key, path, duration, rows, offset, manual, *, pack=None, check_joined=False, language="zh"):
     from resonance.lyric_alignment import align_audio, audio_features
     from resonance.lyric_words import align_words
 
@@ -210,15 +233,16 @@ def measure(key, path, duration, rows, offset, manual, *, pack=None, check_joine
     predicted = align_words(source, features, duration, offset=offset)
     scores, matched, times, global_traces = None, 0, None, {}
     if pack:
-        from resonance.mandarin_ctc import infer, locate, overlay
+        from resonance.mandarin_ctc import overlay
+        ctc = _ctc(language)
         model, vocab = pack
-        scores = infer(model, path, duration)
+        scores = ctc.infer(model, path, duration)
         if scores is not None:
-            _, anchors = locate(scores, vocab, source, duration, offset=offset)
+            _, anchors = ctc.locate(scores, vocab, source, duration, offset=offset)
             predicted, matched = overlay(source, anchors, predicted, duration, offset=offset, bands=features)
     word_time = time.perf_counter()
     if scores is not None:
-        times, global_traces = locate(scores, vocab, [{"text": r["text"]} for r in rows], duration)
+        times, global_traces = ctc.locate(scores, vocab, [{"text": r["text"]} for r in rows], duration)
     located = bool(times)
     if not times:
         try:
@@ -236,22 +260,23 @@ def measure(key, path, duration, rows, offset, manual, *, pack=None, check_joine
             plain_words, _ = overlay(plain, global_traces, plain_words, duration, bands=features)
     word_errors, reference, estimated, eligible = [], 0, 0, 0
     plain_errors = []
+    units = JAPANESE if language == "ja" else HAN
     for row, words, untimed in zip(rows, predicted, plain_words, strict=True):
-        if len(HAN.findall(row["text"])) < 2:
+        if len(units.findall(row["text"])) < 2:
             continue
         eligible += 1
         if words:
             assert "".join(w["text"] for w in words) == row["text"]
             estimated += 1
-        true, guess = markers(row.get("words", [])), markers(words)
+        true, guess = markers(row.get("words", []), language), markers(words, language)
         # The first character's time can be copied from the line itself.
         true.pop(0, None)
         reference += len(true)
         word_errors.extend(abs(t - guess[i]) for i, t in true.items() if i in guess)
-        guess = markers(untimed)
+        guess = markers(untimed, language)
         plain_errors.extend(abs(t - offset - guess[i]) for i, t in true.items() if i in guess)
     finished = time.perf_counter()
-    hidden, count = joined_onsets(rows, features, duration, offset, pack, scores) if check_joined else ([], 0)
+    hidden, count = joined_onsets(rows, features, duration, offset, pack, scores, language) if check_joined else ([], 0)
     return {
         "id": key, "manual": manual, "eligible": eligible, "estimated": estimated, "lines": len(rows),
         "ctc_global": located, "ctc_word_lines": matched,
@@ -296,6 +321,22 @@ def summary(trials):
     }
 
 
+def load_pack(folder, language):
+    from resonance.mandarin_pack import _verify
+    if language == "ja":
+        from resonance.japanese_pack import _FILES
+        if _verify(folder, _FILES):
+            return folder / _FILES[0][0], folder
+    else:
+        from resonance.mandarin_ctc import vocabulary
+        from resonance.mandarin_pack import _FILES
+        # --code may point at the Mandarin-only baseline before pack sharing.
+        valid = _verify(folder) if len(inspect.signature(_verify).parameters) == 1 else _verify(folder, _FILES)
+        if valid:
+            return folder / _FILES[0][0], vocabulary(folder / _FILES[1][0])
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--code", type=Path, default=Path(__file__).resolve().parents[1])
@@ -303,13 +344,16 @@ def main():
     source.add_argument("--library", action="store_true")
     source.add_argument("--speech", action="store_true")
     parser.add_argument("--noise", action="store_true", help="add 10 dB SNR interference to --speech")
-    parser.add_argument("--pack", type=Path, help="folder containing the Mandarin model and tokens.txt")
+    parser.add_argument("--language", choices=("zh", "ja"), default="zh", help="Mandarin (default) or Japanese")
+    parser.add_argument("--pack", type=Path, help="folder containing the model and vocabulary or IPADIC files")
     parser.add_argument("--home", type=Path)
     parser.add_argument("--ids", nargs="+", type=int)
     parser.add_argument("--annotation", type=Path, help="local UTF-8 karaoke reference for one --library track")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--details", action="store_true")
     args = parser.parse_args()
+    if args.speech and args.language != "zh":
+        parser.error("--speech supports Mandarin only")
     if args.noise and not args.speech:
         parser.error("--noise requires --speech")
     if args.annotation and (not args.library or len(args.ids or []) != 1):
@@ -317,13 +361,10 @@ def main():
     sys.path.insert(0, str(args.code.resolve()))
     from resonance import profile_home
 
-    pack = None
-    if args.pack:
-        from resonance.mandarin_ctc import vocabulary
-        from resonance.mandarin_pack import _FILES, _verify
-        if not _verify(args.pack):
-            parser.error("The local Mandarin pack is missing or does not match this version.")
-        pack = args.pack / _FILES[0][0], vocabulary(args.pack / _FILES[1][0])
+    name = "Japanese" if args.language == "ja" else "Mandarin"
+    pack = load_pack(args.pack, args.language) if args.pack else None
+    if args.pack and not pack:
+        parser.error(f"The local {name} pack is missing or does not match this version.")
 
     if args.speech:
         with tempfile.TemporaryDirectory() as folder:
@@ -334,9 +375,9 @@ def main():
             print(json.dumps(summary(tests)))
         return
     trials = []
-    for case in library((args.home or profile_home()).resolve(), args.ids, args.annotation):
+    for case in library((args.home or profile_home()).resolve(), args.ids, args.annotation, language=args.language):
         try:
-            trial = measure(*case, pack=pack, check_joined=True)
+            trial = measure(*case, pack=pack, check_joined=True, language=args.language)
         except (OSError, ValueError) as exc:
             print(json.dumps({"id": case[0], "skipped": type(exc).__name__}), flush=True)
             continue
@@ -346,7 +387,7 @@ def main():
         if args.limit and len(trials) >= args.limit:
             break
     if not trials:
-        parser.error("No timed Mandarin references were found.")
+        parser.error(f"No timed {name} references were found.")
     print(json.dumps(summary(trials)))
 
 

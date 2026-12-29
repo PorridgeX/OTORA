@@ -8,7 +8,8 @@ from typing import NamedTuple
 
 from .lyric_timing import resolve_source
 
-_OPTIONS = ("autoAlignLyrics", "audioWordTiming", "mandarinTiming", "onlineLyrics")
+TIMING_OPTIONS = ("autoAlignLyrics", "audioWordTiming", "mandarinTiming", "japaneseTiming", "englishTiming")
+_OPTIONS = (*TIMING_OPTIONS, "onlineLyrics")
 logger = logging.getLogger(__name__)
 
 
@@ -52,6 +53,12 @@ class LyricPrefetch:
             with self.player.lock:
                 self._requests.remove(key)
 
+    @property
+    def pack_revision(self):
+        # These counters only increase when an installation succeeds.
+        t = self.timing
+        return t.pack.revision + t.japanese_pack.revision + t.english_pack.revision
+
     def _state(self):
         p = self.player
         if not p.cur or not p._wanted or p.dead.is_set() or p.loop:
@@ -59,7 +66,7 @@ class LyricPrefetch:
         # Don't use player.revision: volume adjustments and seeks don't change
         # upcoming songs. No database or file access while holding the lock.
         return _Plan(p.cur["id"], (p.index, p.queue_version, p.settings["repeat"]),
-                     (self.timing.pack.revision, *(p.settings[k] for k in _OPTIONS)))
+                     (self.pack_revision, *(p.settings[k] for k in _OPTIONS)))
 
     def _note(self, track_id):
         note = self.player.notes.get(str(track_id), {})

@@ -10,7 +10,7 @@
   overscroll-behavior: contain;
 }
 :is(.cueSettings,.cueSources) #fields > section { padding: 0 var(--inset) 5px; }
-.cueSettings #fields > section:only-child { padding-block: 16px; }
+.cueSettings #fields > section:first-child { padding-top: 16px; }
 :is(.cueSettings,.cueSources) #fields > section + section {
   border-top: 1px solid var(--border);
   padding-block: 14px 12px;
@@ -102,13 +102,18 @@ button.cueSetting:enabled:hover > svg:last-child { transform: translateX(3px); }
 }
 :is(.cueSettings,.cueSources) .switch i { flex: none; }
 .cueSettings .cuePack { cursor: default; overflow-wrap: anywhere; }
-#cueMandarin .switch {
+#fields .cuePackNote {
+  margin: 6px 0 2px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.cueRecognition .switch {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 4px 12px;
 }
-#cueMandarin .switch > span { display: contents; }
-#cueMandarin .switch small {
+.cueRecognition .switch > span { display: contents; }
+.cueRecognition .switch small {
   grid-area: 2 / 1 / 3 / -1;
   margin: 0;
   line-height: 1.55;
@@ -147,6 +152,58 @@ button.cueSetting:enabled:hover > svg:last-child { transform: translateX(3px); }
   #cueShift .ib { min-width: 24px; }
   #offset { min-width: 78px; }
 }
+#modal.readingEditor { width: min(94vw, 560px); }
+.readingEditor #fields {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  height: min(92vh - 57px, 610px);
+  overflow: hidden;
+}
+.readingEditor .cueHeading { align-items: center; margin: 0; gap: 6px; }
+.readingEditor .cueHeading small { flex-basis: 100%; line-height: 1.55; }
+#currentReading { height: 30px; font-size: 12px; padding-inline: 10px; }
+#readingRows { overflow: auto; overscroll-behavior: contain; }
+#readingRows details { border-bottom: 1px solid var(--border); }
+#readingRows details[open] { padding-bottom: 8px; }
+#readingRows summary {
+  cursor: pointer;
+  display: grid;
+  align-items: center;
+  gap: 9px;
+  grid-template-columns: 3ch minmax(0,1fr) auto auto;
+  padding: 12px var(--inset);
+  overflow-wrap: anywhere;
+}
+#readingRows summary:hover { background: var(--shade); }
+#readingRows details[open] summary {
+  background: color-mix(in srgb, var(--signal) 17%, transparent);
+  box-shadow: inset 3px 0 var(--signal);
+  margin-bottom: 6px;
+}
+#readingRows details[open] summary > svg { transform: rotate(180deg); }
+.readingPair {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  margin-inline: var(--inset);
+  padding-block: 4px;
+}
+.readingPair .field {
+  margin: 0;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  align-items: center;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.readingPair input { height: 32px; }
+.readingPair input[aria-invalid=true] { border-color: #cd4050; }
+.readingPair .ib { min-width: 28px; height: 30px; }
+.readingEditor small { color: var(--sub); font-size: 12px; }
+.readingEditor .formEnd { gap: 8px; padding: 12px var(--inset); }
+.readingEditor .formEnd .action { min-width: 0; flex-shrink: 0; padding-inline: 12px; }
+#readingStatus { flex: 1; overflow-wrap: anywhere; }
 #modal.lyricEditor {
   width: min(94vw, 740px);
   max-height: 94vh;

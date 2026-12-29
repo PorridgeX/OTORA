@@ -276,6 +276,21 @@ class PlayerTests(unittest.TestCase):
         self.assertIs(self.reopen().settings["autoAlignLyrics"], True)
         self.assertIs(self.player.settings["onlineLyrics"], False)
 
+    def test_language_timing_switches_are_independent_and_persistent(self):
+        p = self.player
+        switches = ("mandarinTiming", "japaneseTiming", "englishTiming")
+        for language in switches:
+            self.assertIs(p.settings[language], True)
+            p.update({language: False})
+            p = self.reopen()
+            for key in (*switches, "audioWordTiming", "autoAlignLyrics"):
+                self.assertIs(p.settings[key], key != language)
+            for bad in (0, 1, "true", None):
+                with self.subTest(language=language, bad=bad), self.assertRaises(ValueError):
+                    p.update({language: bad})
+            p.update({language: True})
+        self.assertIs(self.reopen().settings["englishTiming"], True)
+
     def test_hide_credits_is_a_display_preference(self):
         self.assertIs(self.player.settings["hideLyricCredits"], True)
         self.player.update({"hideLyricCredits": False})
@@ -333,26 +348,47 @@ class PlayerTests(unittest.TestCase):
 
     def test_lyric_type_settings_and_reset(self):
         self.assertEqual(self.player.settings["lyricSize"], 29)
-        self.assertIsNone(self.player.settings["lyricWeight"])
+        for key in ("lyricWeight", "lyricWeightEn", "lyricWeightJa"):
+            self.assertIsNone(self.player.settings[key])
         for size, weight in [(16, 300), (31, 650), (48, 900), (29, None)]:
             self.player.update({"lyricSize": size, "lyricWeight": weight})
             saved = self.reopen().settings
             self.assertEqual((saved["lyricSize"], saved["lyricWeight"]), (size, weight))
-        for key, values in (
-            ("lyricSize", [15, 49, False, None, 21.5, "22"]),
-            ("lyricWeight", [290, 910, 611, True, 600.0, "400"]),
-        ):
-            for value in values:
+        for value in (15, 49, False, None, 21.5, "22"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.player.update({"lyricSize": value})
+        for key in ("lyricWeight", "lyricWeightEn", "lyricWeightJa"):
+            for value in (290, 910, 611, True, 600.0, "400"):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     self.player.update({key: value})
 
+    def test_legacy_lyric_weight_migrates_once_then_resets_independently(self):
+        self.player.close()
+        state = {"settings": {"lyricWeight": 650}}
+        (self.root / "session.json").write_text(json.dumps(state), encoding="utf-8")
+        self.player = Player(self.lib, self.root, engine=Clock(), media=False)
+        keys = ("lyricWeight", "lyricWeightEn", "lyricWeightJa")
+        self.assertEqual([self.player.settings[k] for k in keys], [650, 650, 650])
+        for update, expected in (
+            ({"lyricWeightEn": 300, "lyricWeightJa": 900}, [650, 300, 900]),
+            ({"lyricWeight": 720}, [720, 300, 900]),
+            ({"lyricWeightEn": None}, [720, None, 900]),
+            ({"lyricWeightJa": None}, [720, None, None]),
+        ):
+            self.player.update(update)
+            saved = self.reopen().settings
+            self.assertEqual([saved[k] for k in keys], expected)
+
     def test_bad_saved_lyric_type_settings_do_not_reset_other_options(self):
         self.player.close()
-        state = {"settings": {"lyricSize": 50, "lyricWeight": 325, "lyricBlur": 75, "ambientPulse": 177}}
+        state = {"settings": {"lyricSize": 50, "lyricWeight": 325, "lyricWeightEn": 480,
+                              "lyricBlur": 75, "ambientPulse": 177}}
         (self.root / "session.json").write_text(json.dumps(state), encoding="utf-8")
         self.player = Player(self.lib, self.root, engine=Clock(), media=False)
         self.assertEqual(self.player.settings["lyricSize"], 29)
         self.assertIsNone(self.player.settings["lyricWeight"])
+        self.assertEqual(self.player.settings["lyricWeightEn"], 480)
+        self.assertIsNone(self.player.settings["lyricWeightJa"])
         self.assertEqual(self.player.settings["lyricBlur"], 75)
         self.assertEqual(self.player.settings["ambientPulse"], 125)
 

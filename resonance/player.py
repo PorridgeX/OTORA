@@ -33,7 +33,9 @@ DEFAULTS = dict(
     progressStyle="wave",
     density="normal",
     lyricSize=29,
-    lyricWeight=None,  # Use the original type weight of the selected layout.
+    lyricWeight=None,  # Chinese. None preserves the selected layout's original weights.
+    lyricWeightEn=None,
+    lyricWeightJa=None,
     lyricStyle="ambient",
     lyricLayout="diagonal",
     autoHideLyrics=True,
@@ -49,6 +51,11 @@ DEFAULTS = dict(
     autoAlignLyrics=True,
     audioWordTiming=True,
     mandarinTiming=True,
+    japaneseTiming=True,
+    japaneseReading="off",
+    englishTiming=True,
+    japaneseTranslation=True,
+    englishTranslation=True,
     hideLyricCredits=True,
     translations=True,
     tray=False,
@@ -59,9 +66,12 @@ DEFAULTS = dict(
     browseLayouts={},
 )
 
+_WEIGHT_RANGE = range(300, 901, 10)
 _LYRIC_RANGES = {
     "lyricSize": (range(16, 49), "歌词字号"),
-    "lyricWeight": (range(300, 901, 10), "歌词字重"),
+    "lyricWeight": (_WEIGHT_RANGE, "中文歌词字重"),
+    "lyricWeightEn": (_WEIGHT_RANGE, "英文歌词字重"),
+    "lyricWeightJa": (_WEIGHT_RANGE, "日语歌词字重"),
     "lyricBrightness": (range(101), "背景亮度"),
     "ambientPulse": (range(0, 201, 5), "沉浸背景呼吸幅度"),
     "ambientRichness": (range(0, 201, 5), "沉浸背景色彩丰富度"),
@@ -76,8 +86,8 @@ _LAYOUT_PAGES = frozenset((
 
 
 def _valid_lyric_value(key, value):
-    if key == "lyricWeight" and value is None:
-        return True
+    if value is None:
+        return DEFAULTS[key] is None
     return type(value) is int and value in _LYRIC_RANGES[key][0]
 
 
@@ -119,11 +129,17 @@ class Player:
         if isinstance(saved.get("settings"), dict):
             # Drop obsolete options on load, just as for live configuration.
             self.settings.update({k: v for k, v in saved["settings"].items() if k in DEFAULTS})
+            # Older profiles had one weight for all languages. Explicit null
+            # is a per-language reset, so inherit only when a field is absent.
+            for key in ("lyricWeightEn", "lyricWeightJa"):
+                if key not in saved["settings"]:
+                    self.settings[key] = self.settings["lyricWeight"]
         self.settings["browseLayouts"] = _layouts(self.settings["browseLayouts"])
         if not isinstance(self.settings["coverAccent"], bool):
             self.settings["coverAccent"] = False
-        for key in ("audioWordTiming", "mandarinTiming", "autoHideLyrics", "onlineLyrics", "autoAlignLyrics",
-                    "autoBrightness", "artistPhotos", "hideLyricCredits", "lyricCountIn"):
+        for key in ("audioWordTiming", "mandarinTiming", "japaneseTiming", "englishTiming", "autoHideLyrics",
+                    "onlineLyrics", "autoAlignLyrics", "autoBrightness", "artistPhotos", "hideLyricCredits",
+                    "lyricCountIn", "japaneseTranslation", "englishTranslation"):
             if not isinstance(self.settings[key], bool):
                 self.settings[key] = DEFAULTS[key]
         for key in _LYRIC_RANGES:
@@ -136,6 +152,10 @@ class Player:
             self.settings["lyricInk"] = DEFAULTS["lyricInk"]
         if self.settings["lyricStyle"] not in ("classic", "ambient"):
             self.settings["lyricStyle"] = DEFAULTS["lyricStyle"]
+        if self.settings["japaneseReading"] == "katakana":
+            self.settings["japaneseReading"] = "hiragana"
+        if self.settings["japaneseReading"] not in ("off", "romaji", "hiragana"):
+            self.settings["japaneseReading"] = DEFAULTS["japaneseReading"]
         if self.settings["lyricLayout"] not in ("vertical", "diagonal"):
             self.settings["lyricLayout"] = DEFAULTS["lyricLayout"]
         if self.settings["progressStyle"] not in ("wave", "line"):
@@ -713,6 +733,13 @@ class Player:
                 raise ValueError("音频逐字对齐应为开关值")
             if "mandarinTiming" in values and not isinstance(values["mandarinTiming"], bool):
                 raise ValueError("普通话歌声识别应为开关值")
+            if "japaneseTiming" in values and not isinstance(values["japaneseTiming"], bool):
+                raise ValueError("日语歌声识别应为开关值")
+            if "englishTiming" in values and not isinstance(values["englishTiming"], bool):
+                raise ValueError("英语歌声识别应为开关值")
+            if any(k in values and not isinstance(values[k], bool)
+                   for k in ("japaneseTranslation", "englishTranslation")):
+                raise ValueError("离线翻译应为开关值")
             if "hideLyricCredits" in values and not isinstance(values["hideLyricCredits"], bool):
                 raise ValueError("自动隐藏非演唱信息应为开关值")
             if "autoHideLyrics" in values and not isinstance(values["autoHideLyrics"], bool):
@@ -733,6 +760,8 @@ class Player:
                 raise ValueError("未知的歌词颜色")
             if "lyricStyle" in values and values["lyricStyle"] not in ("classic", "ambient"):
                 raise ValueError("未知的歌词样式")
+            if "japaneseReading" in values and values["japaneseReading"] not in ("off", "romaji", "hiragana"):
+                raise ValueError("未知的日语读音样式")
             if "lyricLayout" in values and values["lyricLayout"] not in ("vertical", "diagonal"):
                 raise ValueError("未知的歌词排列")
             if "progressStyle" in values and values["progressStyle"] not in ("wave", "line"):

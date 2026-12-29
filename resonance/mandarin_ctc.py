@@ -1,11 +1,11 @@
-"""Optional local Mandarin singing alignment. CTC output is used only for timing."""
+"""Mandarin inference and shared CTC timing, confidence checks and numeric cache."""
 
 from __future__ import annotations
 
-from itertools import chain
 import json
-from pathlib import Path
 import re
+from itertools import chain
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import av
@@ -42,7 +42,7 @@ def _features(wave):
     return np.log(np.maximum(power @ _MEL, 1.192093e-7)).astype(np.float32)
 
 
-def _chunks(path, active):
+def audio_windows(path, active, *, hop):
     # A little context on both sides, bounded even for long FLAC files.
     with open_audio(path) as source, av.open(source, options={"protocol_whitelist": "pipe,fd"},
                                             metadata_errors="replace") as audio:
@@ -54,15 +54,15 @@ def _chunks(path, active):
             for block in converter.resample(frame):
                 if not active():
                     return
-                wave = np.concatenate((wave, block.to_ndarray()[0] * 32768))
+                wave = np.concatenate((wave, block.to_ndarray()[0]))
                 if len(wave) >= 7 * _RATE:
-                    yield _features(wave[:7 * _RATE]), 125
+                    yield wave[:7 * _RATE], 5 * _RATE // hop
                     wave = wave[5 * _RATE:].copy()
         while len(wave) > _RATE:
-            count = min(125, round((len(wave) - _RATE) / 640))
+            count = min(5 * _RATE // hop, round((len(wave) - _RATE) / hop))
             if not count or not active():
                 break
-            yield _features(np.pad(wave, (0, 7 * _RATE - len(wave)))), count
+            yield np.pad(wave, (0, 7 * _RATE - len(wave))), count
             wave = wave[5 * _RATE:]
 
 
@@ -86,9 +86,10 @@ def infer(file, path, duration, active=lambda: True, progress=lambda _: None):
     # until the word anchors have been selected.
     scores = np.empty((round((duration + tolerance) / _STEP) + 1, 1000), np.float16)
     written = 0
-    for x, size in _chunks(path, active):
+    for wave, size in audio_windows(path, active, hop=640):
         if written + size > len(scores):
             return None
+        x = _features(wave * 32768)
         probs, _ = session.run(None, {"x": x[None], "x_lens": np.array([len(x)], dtype=np.int64)})
         part = probs[0, 25:25 + size]
         if not np.isfinite(part).all():
@@ -121,6 +122,14 @@ def _encode(ch, vocab):
 
 
 _HAN = re.compile(r"[\u4e00-\u9fff]")
+_KANA = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9d]")
+
+
+def _match_tokens(tokens, count, *, english=False):
+    # Mandarin traces count Han only. Japanese traces already map readings
+    # to every displayed unit, including an occasional foreign word.
+    return len(tokens) == count and (english or all(_HAN.search(t) for t in tokens)
+                                     or any(_KANA.search(t) for t in tokens))
 
 
 def _homophones(vocab):
@@ -216,6 +225,52 @@ def _trace(scores, chars, sounds, vocab, groups):
     return at[boundaries], quality
 
 
+def ordered_peaks(emissions, ids, blank, active, *, rest_cost=None):
+    """Find a monotone path through CTC spikes, with an optional rest at every step."""
+    frames, count = len(emissions), len(ids)
+    if not count or count > frames or frames * count > 40_000_000:
+        return None
+    ids = np.asarray(ids)
+    path = np.empty((frames, count), dtype=bool)
+    cost = np.full(count + 1, -np.inf, dtype=np.float32)
+    cost[0] = 0
+    for t in range(frames):
+        if t % 256 == 0 and not active():
+            return None
+        advance = cost[:-1] + emissions[t, ids] - blank[t]
+        if rest_cost is not None:
+            cost[1:] -= rest_cost
+        path[t] = advance > cost[1:]
+        np.maximum(cost[1:], advance, out=cost[1:])
+    at = np.empty(count, dtype=int)
+    t = frames - 1
+    for j in reversed(range(count)):
+        while t >= 0 and not path[t, j]:
+            t -= 1
+        if t < 0:
+            return None
+        at[j] = t
+        t -= 1
+    return at, emissions[at, ids]
+
+
+def display_units(times, q, owners, count):
+    # Adjacent vowels and inserted morae can share one short acoustic peak.
+    # Give them enough time to highlight without moving later clear attacks.
+    spacing = .06 * np.arange(len(times))
+    times = np.maximum.accumulate(times - spacing) + spacing
+    if len(owners) == count:
+        return times, q
+    # An unknown character between two readings can inherit their spacing,
+    # never their confidence. Give edge cases a short, bounded duration.
+    interpolated = np.interp(np.arange(count), owners, times)
+    interpolated[:owners[0]] = times[0] - .12 * np.arange(owners[0], 0, -1)
+    interpolated[owners[-1] + 1:] = times[-1] + .12 * np.arange(1, count - owners[-1])
+    confidence = np.full(count, -6.)
+    confidence[owners] = q
+    return interpolated, confidence
+
+
 def _credible(q):
     # A few uncertain syllables are normal in a mix. Don't force a timeline
     # for a whole section with no convincing match to the transcript.
@@ -238,7 +293,7 @@ def timing_warning(track, lines, traces, *, offset=0, bands=None):
         if i in skip or row.get("words") or len(q) < 4:
             continue
         tokens = _tokens(row["text"])
-        if len(tokens) != len(q) or not all(_HAN.search(token) for token in tokens):
+        if not _match_tokens(tokens, len(q), english=i in getattr(traces, "english", ())):
             continue
         # Traces and captions already share a clock. Only the independent
         # comparison against audio features needs the playback offset removed.
@@ -416,7 +471,7 @@ def overlay(lines, traces, fallback, duration, offset=0, *, bands=None):
         if row.get("words") or len(times) < 2 or not _credible(quality):
             continue
         tokens = _tokens(row["text"])
-        if len(tokens) != len(times) or not all(_HAN.search(t) for t in tokens):
+        if not _match_tokens(tokens, len(times), english=i in getattr(traces, "english", ())):
             continue
         start = max(row["start"], offset)
         end = min(row["end"], duration + offset)
@@ -483,7 +538,8 @@ def overlay(lines, traces, fallback, duration, offset=0, *, bands=None):
     return result, matched
 
 
-def _restore(file, rows, duration):
+def _restore(file, rows, duration, *, by_token=False):
+    from .lyric_words import _tokens
     if file.stat().st_size > 512 * 1024:
         return None
     starts, saved = json.loads(file.read_text(encoding="ascii"))
@@ -496,20 +552,26 @@ def _restore(file, rows, duration):
         if not 0 <= index < len(rows):
             return None
         t, q = np.asarray(value, dtype=float)
-        if not (t.ndim == 1 and 1 <= len(t) <= 64 and len(t) == len(_HAN.findall(rows[index]["text"]))
+        text = rows[index]["text"]
+        count = len(_tokens(text)) if by_token else len(_HAN.findall(text))
+        if not (t.ndim == 1 and 1 <= len(t) <= 64 and len(t) == count
                 and np.isfinite(t).all() and np.isfinite(q).all() and (np.diff(t) > 0).all()):
             return None
         traces[index] = t, q
     return starts, traces
 
 
-def recognize(folder, key, pack, track, rows, offset, active, progress, *, session=None):
+def recognize(folder, key, pack, track, rows, offset, active, progress, *, session=None,
+              japanese=False, exclude=(), guides=None):
     """Cache just timings and confidence, never audio, text or model activations."""
     from .lyric_credits import credit_indices
 
+    if japanese:
+        from . import japanese_ctc
+
     file = folder / f"{key}.json"
     try:
-        cached = _restore(file, rows, track["duration"])
+        cached = _restore(file, rows, track["duration"], by_token=japanese)
         if cached is not None:
             if session is not None:
                 session["completed"] = True
@@ -523,29 +585,50 @@ def recognize(folder, key, pack, track, rows, offset, active, progress, *, sessi
     else:
         files = pack.files()
         if not files or not active():
+            if session is not None:
+                session["failed"] = True
             return None, {}
-        progress("mandarin")
-        scores = infer(files[0], track["path"], track["duration"], active, progress)
+        progress("japanese" if japanese else "mandarin")
+        run = japanese_ctc.infer if japanese else infer
+        scores = run(files[0], track["path"], track["duration"], active, progress)
         if scores is None or not active():
+            if session is not None:
+                session["failed"] = True
             return None, {}
-        vocab = vocabulary(files[1])
+        vocab = files[0].parent if japanese else vocabulary(files[1])
         if session is not None:
             session["emissions"] = scores, vocab
-    starts, traces = locate(scores, vocab, rows, track["duration"],
-                            offset=offset, skip=set(credit_indices(track, rows)))
+    skip = set(credit_indices(track, rows)).union(exclude)
+    if japanese:
+        starts, traces = japanese_ctc.locate(scores, vocab, rows, track["duration"], offset=offset,
+                                             skip=skip, active=active)
+        if guides and active():
+            from .japanese_voice import review
+
+            guesses = review(scores, vocab, rows, track["duration"], offset, starts, traces, skip, active)
+            if guesses is not None and active():
+                store, revision = guides
+                store.save_auto(revision, guesses)
+    else:
+        starts, traces = locate(scores, vocab, rows, track["duration"], offset=offset, skip=skip)
     if active():
         if session is not None:
             session["completed"] = True
-        try:
-            saved = {i: (t.round(4).tolist(), q.astype(float).round(3).tolist()) for i, (t, q) in traces.items()}
-            folder.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile("w", dir=folder, delete=False) as handle:
-                json.dump([starts, saved], handle, separators=(",", ":"), allow_nan=False)
-            Path(handle.name).replace(file)
-            entries = [f for f in folder.glob("*.json") if re.fullmatch(r"[0-9a-f]{64}\.json", f.name)]
-            if len(entries) > 512:
-                for old in sorted(entries, key=lambda f: f.stat().st_mtime)[:-512]:
-                    old.unlink(missing_ok=True)
-        except OSError:
-            pass  # A read-only or full disk must not discard this playback's timings.
+        save_traces(file, starts, traces)
     return starts, traces
+
+
+def save_traces(file, starts, traces):
+    folder = file.parent
+    try:
+        saved = {i: (t.round(4).tolist(), q.astype(float).round(3).tolist()) for i, (t, q) in traces.items()}
+        folder.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile("w", dir=folder, delete=False) as handle:
+            json.dump([starts, saved], handle, separators=(",", ":"), allow_nan=False)
+        Path(handle.name).replace(file)
+        entries = [f for f in folder.glob("*.json") if re.fullmatch(r"[0-9a-f]{64}\.json", f.name)]
+        if len(entries) > 512:
+            for old in sorted(entries, key=lambda f: f.stat().st_mtime)[:-512]:
+                old.unlink(missing_ok=True)
+    except OSError:
+        pass  # A read-only or full disk must not discard this playback's timings.

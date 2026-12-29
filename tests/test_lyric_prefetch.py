@@ -111,6 +111,62 @@ class PrefetchTests(unittest.TestCase):
             self.run_steps(2)
             model.assert_called_once()
 
+    def test_japanese_pack_and_switch_invalidate_quiet_work_and_mini(self):
+        self.check_pack_invalidation("japanese", self.api._timing.japanese_pack)
+
+    def test_english_pack_and_switch_invalidate_quiet_work_and_mini(self):
+        self.check_pack_invalidation("english", self.api._timing.english_pack)
+
+    def check_pack_invalidation(self, language, pack):
+        op, switch = language + "Pack", language + "Timing"
+
+        def mini():
+            return self.api._call("miniStatus", {})["lyricRevision"]
+
+        first = mini()
+        with patch.object(pack, "install", return_value={"busy": True}) as install, \
+                patch.object(pack, "status", return_value={"installed": False}):
+            self.assertFalse(self.api._call(op, {})["installed"])
+            install.assert_not_called()
+            self.assertTrue(self.api._call(op, {"action": "install"})["busy"])
+            install.assert_called_once_with()
+        snapshots = []
+
+        def prepare(track_id, note, options, active):
+            self.assertTrue(active())
+            snapshots.append((track_id, options[switch], options["mandarinTiming"]))
+            if len(snapshots) == 1:
+                pack.revision += 1
+                self.assertFalse(active())
+            elif len(snapshots) == 2:
+                self.api._call("config", {switch: False})
+                self.assertFalse(active())
+
+        with patch.object(self.warm, "_prepare", side_effect=prepare):
+            self.run_steps(2)
+            second = mini()
+            self.assertGreater(second, first)
+            self.run_steps(4)
+            self.assertGreater(mini(), second)
+        self.assertEqual(snapshots, [(self.b, True, True), (self.b, True, True), (self.b, False, True)])
+
+    def test_mixed_foreground_progress_and_cancellation(self):
+        def analyze(track, override, online, key, options, active, *, progress):
+            self.assertTrue(options["japaneseTiming"])
+            self.assertTrue(active())
+            self.assertTrue(options["englishTiming"])
+            for phase in ("japanese:42", "english:65"):
+                progress(phase)
+                self.assertEqual(self.api._call("status", {})["lyricJob"],
+                                 {"id": self.a, "key": key, "phase": phase})
+            self.api._call("config", {"englishTiming": False})
+            self.assertFalse(active())
+
+        with patch.object(self.api._timing, "analyze", side_effect=analyze) as run:
+            self.assertIsNone(self.api._call("lyricTiming", {"id": self.a, "action": "auto", "key": "ja-en"}))
+            run.assert_called_once()
+        self.assertIsNone(self.api._lyric_job)
+
     def test_missing_score_uses_only_enabled_automatic_lookup(self):
         self.paths[self.b].with_suffix(".lrc").unlink()
         self.player.update({"onlineLyrics": False})

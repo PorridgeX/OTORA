@@ -88,6 +88,7 @@ function disposeLines() {
   scoreRows = [];
   beatPlan = null;
   activeWords = [];
+  activeAnnotations = null;
   rowTimings = [];
   renderedLyrics = null;
 }
@@ -258,6 +259,35 @@ function lightBeats(row, cue, time) {
     dots[i].classList.toggle('beatPulse', i === lit - 1);
   }
 }
+const lyricKana = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const lyricHan = /\p{Script=Han}/u;
+const lyricLatin = /\p{Script=Latin}/u;
+// A kanji-only cue can be part of a Japanese song. Only the original score
+// supplies this context, never a translation, romaji or the active model.
+function scoreLanguage(rows) {
+  let japanese = 0, otherHan = 0;
+  for (const row of rows) {
+    if (lyricKana.test(row.text)) japanese++;
+    else if (lyricHan.test(row.text)) otherHan++;
+  }
+  return japanese && japanese >= otherHan ? 'ja' : 'zh';
+}
+function lyricLanguage(text, context = 'zh') {
+  if (lyricKana.test(text)) return 'ja';
+  if (!lyricHan.test(text)) return lyricLatin.test(text) ? 'en' : context;
+  // Unambiguous Chinese cues in an otherwise Japanese score.
+  return context === 'ja' && !/[你她它们們这這吗嗎呢吧没还过么麼让说对该见爱听开样时风给从为连门边经将]/u.test(text) ? 'ja' : 'zh';
+}
+function lyricTextMarkup(text, lang) {
+  if (lang === 'en' || !lyricLatin.test(text)) return esc(text);
+  // Wrap just the Latin runs, never split time cells or mark up escaped HTML.
+  let html = '', cursor = 0;
+  for (const match of text.matchAll(/\p{Script=Latin}[\p{Script=Latin}\p{M}\d’'-]*/gu)) {
+    html += esc(text.slice(cursor, match.index)) + '<span lang="en">' + esc(match[0]) + '</span>';
+    cursor = match.index + match[0].length;
+  }
+  return html + esc(text.slice(cursor));
+}
 function prepareLyricRows({lines: rows, synced, forceWords}) {
   if (!rows?.length) return {timings: [], mode: '', hasTranslations: false, html: ''};
   const {translations} = cfg;
@@ -277,17 +307,17 @@ function prepareLyricRows({lines: rows, synced, forceWords}) {
   });
   const mode = !synced ? '纯文本，可手动滚动阅读' : audioAligned ? '音频逐字对齐' :
     timings.some(row => row.length) ? '逐字同步' : '逐行同步';
-  const hasTranslations = rows.some(row => row.translations?.length);
+  const hasTranslations = rows.some(hasLineTranslation);
+  const context = scoreLanguage(rows);
   const html = rows.map((line, i) => {
-    const label = esc(line.text);
-    const translation = translations
-      ? (line.translations || []).map(t => '<small>' + esc(t) + '</small>').join('') : '';
-    if (!synced) return '<p>' + label + translation + '</p>';
+    const lang = lyricLanguage(line.text, context);
+    const translation = translations ? translationMarkup(line) : '';
     // Off-screen rows only need text and their native scroll geometry.
     // Keep word boundaries and whitespace from the synchronized source.
-    const text = timings[i].length ? esc(timings[i].map(w => w.text).join('')) : label;
-    return '<button type="button" data-act="line.' + i + '" aria-label="' + label +
-      '"><span class="original">' + text + '</span>' + translation + '</button>';
+    const text = synced && timings[i].length ? timings[i].map(w => w.text).join('') : line.text;
+    const body = '<span class="original">' + lyricTextMarkup(text, lang) + '</span>' + translation;
+    if (!synced) return `<p lang="${lang}">${body}</p>`;
+    return `<button type="button" lang="${lang}" data-act="line.${i}" aria-label="${esc(line.text)}">${body}</button>`;
   }).join('');
   const result = {synced, translations, audioWordTiming, timings, mode, hasTranslations, html};
   preparedScores.set(rows, result);
@@ -400,14 +430,19 @@ function writeLines(changingTrack = false) {
   const reveal = changingTrack || el.classList.contains('waitingLyrics');
   const restore = rememberReadingPosition();
   disposeLines();
+  requestReadings();
+  // A cached translation can populate the new score synchronously. The old
+  // rows still in the scroller must not receive its annotation updates.
+  requestLocalTranslations();
   renderedLyrics = lyrics;
   const prepared = prepareLyricRows(lyrics);
   rowTimings = prepared.timings;
   el.setAttribute('aria-description', prepared.mode);
   const toggle = $('[data-act="translate"]');
-  toggle.hidden = !prepared.hasTranslations;
+  toggle.hidden = !prepared.hasTranslations && !canTranslateLocally();
   toggle.classList.toggle('engaged', !!cfg.translations);
   toggle.setAttribute('aria-pressed', String(!!cfg.translations));
+  syncReadingTools();
   syncLyricActivity();
   // A fresh scroller already starts at zero. Writing to it now would force
   // layout once with an empty column and again with the finished score.
@@ -433,6 +468,7 @@ function writeLines(changingTrack = false) {
   }
   el.className = lyrics.synced ? 'timed' : 'plain';
   el.innerHTML = prepared.html;
+  mountReadings(el);
   if (lyrics.synced) planCountIns(prepared.timings);
   bindLyricScroll(el);
   el.onkeydown = (e) => {
@@ -565,9 +601,12 @@ function scrollLine(force = false, before = null) {
 }
 // A final Han syllable can include a full-width stop or ellipsis. Leaving
 // it in the gradient box would finish the sung glyph well before its end.
-function lyricWordMarkup({text}, last, preview = false) {
-  const parts = last ? /^(\p{Script=Han}+)([\s\p{P}~～]+)$/u.exec(text) : null;
-  const ink = esc(parts?.[1] ?? text);
+function finalWordParts(text) {
+  return /^(\p{Script=Han}+)([\s\p{P}~～]+)$/u.exec(text);
+}
+function lyricWordMarkup({text}, last, preview = false, lang) {
+  const parts = last ? finalWordParts(text) : null;
+  const ink = preview ? esc(parts?.[1] ?? text) : lyricTextMarkup(parts?.[1] ?? text, lang);
   const glyph = '<span class="' + (preview ? 'cueWord' : 'word') + '">' + ink + '</span>';
   if (!parts) return preview ? glyph : '<span class="wordSlot">' + glyph + '</span>';
   const mark = esc(parts[2]);
@@ -578,26 +617,20 @@ function lyricWordMarkup({text}, last, preview = false) {
 
 // Only expand word spans near the playing line. Prepare neighbouring cues
 // before they enter the reading area, and keep the DOM bounded after seeks.
-function mountWordWindow(rows, index, added = false) {
+function mountWordWindow(rows, index) {
   const radius = 8;
   if (lineIndex >= 0) {
     for (let i = Math.max(0, lineIndex - radius); i <= Math.min(rowTimings.length - 1, lineIndex + radius); i++) {
       if (Math.abs(i - index) <= radius || !rowTimings[i].length) continue;
-      const text = rows[i].firstElementChild;
-      text.replaceChildren(text.textContent);
+      setLyricText(rows[i], scoreRows[i]);
+      const roman = $('.romanLine', rows[i]);
+      if (roman?.childElementCount) roman.textContent = roman.textContent;
     }
   }
   for (let i = Math.max(0, index - radius); i <= Math.min(rowTimings.length - 1, index + radius); i++) {
     if (scoreRows[i].beat) continue;
-    if (!rowTimings[i].length) {
-      const text = rows[i].firstElementChild;
-      if (added && text.childElementCount) text.replaceChildren(text.textContent);
-      continue;
-    }
-    if (rows[i].firstElementChild.childElementCount && !(added && scoreRows[i].estimatedWords))
-      continue;
-    const words = rowTimings[i];
-    rows[i].firstElementChild.innerHTML = words.map((word, k) => lyricWordMarkup(word, k === words.length - 1)).join('');
+    const words = rowTimings[i].length ? rowTimings[i] : null;
+    if ((rows[i].mountedWords || null) !== words) setLyricText(rows[i], scoreRows[i], words);
   }
 }
 // Word analysis can finish while the user is scrolling, calibrating or seeking.
@@ -616,9 +649,20 @@ function applyWordOverlay(next) {
       JSON.stringify(row.words) === JSON.stringify(old.words);
   });
   if (!unchanged) return false;
+  next.lines.forEach((row, i) => {
+    // The bridge serializes native cues again. Reuse the verified equal
+    // objects so mountWordWindow leaves existing words and ruby untouched.
+    if (row.words) row.words = lyrics.lines[i].words;
+    if (lyrics.lines[i].localTranslation && !hasLineTranslation(row))
+      row.localTranslation = lyrics.lines[i].localTranslation;
+  });
   lyrics.lines = next.lines;
   lyrics.allLines = next.allLines;
   lyrics.timingWarning = next.timingWarning;
+  if (next.readingRevision != null) {
+    lyrics.readingRevision = next.readingRevision;
+    requestReadings();
+  }
   const prepared = prepareLyricRows(lyrics);
   planCountIns(prepared.timings);
   el.setAttribute('aria-description', prepared.mode);
@@ -626,7 +670,14 @@ function applyWordOverlay(next) {
   return true;
 }
 function wordCells(line, index) {
-  return $$('.word', line).map((span, k) => ({span, word:rowTimings[index][k], last:-1}));
+  const words = line.displayWords || rowTimings[index];
+  const annotated = line.kana || line.querySelector('.lyricExtra');
+  const cells = $$('.word', line).map((span, k) => ({
+    span, word:words[k], length:annotated ? Array.from(span.textContent).length : 0, last:-1,
+  }));
+  activeAnnotations = annotated && annotationCells(line, cells.reduce((total, cell) => total + cell.length, 0));
+  if (line.kana && cells.length) cells.at(-1).tail = $('.kanaTail', line);
+  return cells;
 }
 function syncLines(position, refreshWords = false, resume = false) {
   if (!lyrics?.synced || !lyrics.lines?.length || !rowTimings.length || !beatPlan) return;
@@ -653,14 +704,14 @@ function syncLines(position, refreshWords = false, resume = false) {
     const previous = el.children[lineIndex];
     previous?.classList.remove('at');
     previous?.removeAttribute('aria-current');
-    mountWordWindow(el.children, i, refreshWords);
+    mountWordWindow(el.children, i);
     lineIndex = i;
     const line = el.children[i];
     line.classList.add('at');
     line.setAttribute('aria-current', 'true');
     activeWords = wordCells(line, i);
   } else if (refreshWords || layout) {
-    mountWordWindow(el.children, i, refreshWords);
+    mountWordWindow(el.children, i);
     activeWords = wordCells(el.children[i], i);
   }
   if (!browsingLyrics && (changed || layout || resume))
@@ -668,20 +719,28 @@ function syncLines(position, refreshWords = false, resume = false) {
   if (scoreRows[i].beat) lightBeats(el.children[i], scoreRows[i], time);
   // Fill follows the audio clock, including reverse seeks and pauses. Only
   // tokens whose progress changed since the previous frame incur a style write.
+  let sung = 0, glow = 0;
   for (const cell of activeWords) {
     const {span, word} = cell;
     const length = word.end - word.start;
     const p = clamp((time - word.start) / (length || 0.001));
+    sung += p * cell.length;
     const moving = !!cfg.motion && !scrub && p > 0 && p < 1;
-    if (p === cell.last && moving === cell.moving) continue;
+    if (p === cell.last && moving === cell.moving) {
+      if (moving) glow = cell.heat;
+      continue;
+    }
     cell.last = p;
     cell.moving = moving;
     const heat = !moving ? 0 :
       Math.sin(Math.PI * p) ** 0.8 * clamp(length * 1.35, 0.2, 1);
+    if (moving) glow = cell.heat = heat;
     // Share the clock, but keep the underline on the stationary slot.
     span.parentElement.style.setProperty('--word', (100 * p).toFixed(2) + '%');
+    if (cell.tail) cell.tail.style.setProperty('--tail-fill', (100 * clamp((p - .9) * 10)).toFixed(2) + '%');
     span.style.setProperty('--heat', heat.toFixed(3));
     span.classList.toggle('lit', p > 0 && p < 1);
     span.classList.toggle('done', p >= 1);
   }
+  if (activeAnnotations) lightAnnotations(sung, glow);
 }

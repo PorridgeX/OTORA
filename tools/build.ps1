@@ -14,6 +14,11 @@ foreach ($file in @($python, $spec, (Join-Path $root 'otoraw.py'), (Join-Path $r
                     (Join-Path $root 'licenses\onnxruntime\ThirdPartyNotices.txt'),
                     (Join-Path $root 'licenses\flatbuffers\LICENSE'),
                     (Join-Path $root 'licenses\protobuf\LICENSE'),
+                    (Join-Path $root 'licenses\ctranslate2\LICENSE'),
+                    (Join-Path $root 'licenses\ctranslate2\intel-openmp\LICENSE.txt'),
+                    (Join-Path $root 'licenses\ctranslate2\intel-openmp\third-party-programs.txt'),
+                    (Join-Path $root 'licenses\sentencepiece\LICENSE'),
+                    (Join-Path $root 'licenses\pyyaml\LICENSE'),
                     (Join-Path $root 'licenses\NOTICE.md'))) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing file: $file" }
 }
@@ -24,6 +29,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Wrong Python environment.' }
 if ($LASTEXITCODE -ne 0) { throw 'The local Python environment has broken dependencies.' }
 & $python -c "import onnxruntime as ort; assert ort.__version__ == '1.32.0' and 'CPUExecutionProvider' in ort.get_available_providers()"
 if ($LASTEXITCODE -ne 0) { throw 'Install the pinned CPU runtime from requirements.txt before building.' }
+& $python -B -I -c "import sys, yaml; sys.path.insert(0, sys.argv[1]); from otoraw import verify_translation_runtime; assert yaml.__version__ == '6.0.5'; verify_translation_runtime()" $root
+if ($LASTEXITCODE -ne 0) { throw 'Install the pinned CTranslate2, SentencePiece and PyYAML dependencies from requirements.txt before building.' }
 
 function Assert-OTORAOutputPath([string]$Path) {
     $full = [System.IO.Path]::GetFullPath($Path)
@@ -86,6 +93,10 @@ foreach ($relative in @('OTORA.exe', '_internal\ui\app.ico', '_internal\licenses
         '_internal\pythonnet\runtime\Python.Runtime.dll',
         '_internal\onnxruntime\capi\onnxruntime_pybind11_state.pyd',
         '_internal\onnxruntime\capi\onnxruntime_providers_shared.dll',
+        '_internal\ctranslate2\_ext.cp311-win_amd64.pyd',
+        '_internal\ctranslate2\ctranslate2.dll',
+        '_internal\ctranslate2\libiomp5md.dll',
+        '_internal\sentencepiece\_sentencepiece.cp311-win_amd64.pyd',
         '_internal\_sounddevice_data\portaudio-binaries\libportaudio64bit.dll',
         '_internal\winrt\windows\media\playback\_table.pywinrt')) {
     if (-not (Test-Path -LiteralPath (Join-Path $candidate $relative) -PathType Leaf)) {
@@ -94,6 +105,11 @@ foreach ($relative in @('OTORA.exe', '_internal\ui\app.ico', '_internal\licenses
 }
 if (-not (Get-ChildItem -LiteralPath (Join-Path $candidate '_internal\av.libs') -Filter 'avcodec-*.dll' -File)) {
     throw 'Missing FFmpeg codec library.'
+}
+foreach ($pattern in @('msvcp140-*.dll', 'vcomp140-*.dll')) {
+    if (-not (Get-ChildItem -LiteralPath (Join-Path $candidate '_internal\sentencepiece.libs') -Filter $pattern -File)) {
+        throw "Missing SentencePiece runtime library: $pattern"
+    }
 }
 [void][System.IO.Directory]::CreateDirectory($output)
 if (Test-Path -LiteralPath $target) {

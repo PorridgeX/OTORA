@@ -877,6 +877,8 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
     discardStagedScore();
     const previousWave = samples;
     if (!track || !canMove()) samples = [];
+    localRequest = null;
+    readingRequest = null;
     lyrics = track ? {status: 'reading'} : {};
     setLyricTempo(null);
     if ($('#mask:not([hidden]) :is(.cueSettings,.cueSources,.lyricEditor)')) hide('#mask');
@@ -2064,6 +2066,7 @@ async function boot() {
     } catch {}
   }
   cfg = init.settings;
+  installedTranslations = init.installedTranslations || [];
   // A development refresh can pair the new UI with the previous Python host.
   artistPortraitsAvailable = !window.otoraDev || !!init.artistPortraits || 'artistPhotos' in cfg;
   AlbumColors.restore(init.albumAccents);

@@ -216,11 +216,13 @@ def verify(page, app):
         page.wait_for_function("lyrics.sourceSynced && lyrics.timingKey && $('#mask').hidden && !lyrics.analysisKey")
         expected_error.assert_called_once_with("Command %s", "lyricTiming")
     print("Offline audio estimation, preview, editing, timing validation, saving and reset passed")
-    verify_synced(page, sidecar)
+    verify_synced(page, sidecar, app)
     verify_sources(page, app, audio)
+    verify_recognition_packs(page, app)
+    verify_translation_packs(page)
 
 
-def verify_synced(page, sidecar):
+def verify_synced(page, sidecar, app):
     fields = page.locator(".cueRow input")
     original = page.evaluate("lyrics.lines")
     assert len(original[0]["words"]) == 2 and len(original[1]["estimatedWords"]) == 2
@@ -270,6 +272,14 @@ def verify_synced(page, sidecar):
     page.locator("[data-edit=undo]").click()
     assert fields.first.input_value() == "00:01.350"
     assert fields.last.input_value() == "00:28.350"
+    for method, description in (("english", "英语"), ("mixed", "多语言")):
+        preview = {"method": method, "starts": [line["start"] + .05 for line in original]}
+        with patch.object(app._timing, "edit", return_value=preview):
+            page.locator("[data-edit=estimate]").click()
+            page.wait_for_function("!$('[data-edit=undo]').disabled")
+            assert description in page.locator("#cueStatus").inner_text()
+            page.locator("[data-edit=undo]").click()
+            assert fields.first.input_value() == "00:01.350"
     back_to_settings(page)
 
     # Explicitly requesting words for this song must work even when the
@@ -351,6 +361,112 @@ def verify_sources(page, app, audio):
     assert page.locator("#modal [data-act=editCues]").is_disabled()
     assert selected.read_text(encoding="utf-8") == MIXED
     print("Missing lyrics, offline search, file selection and unlinking from the same toolbar passed")
+
+
+def verify_recognition_packs(page, app):
+    # The original bridge has no language options, as on an older backend.
+    assert not page.locator(".cueRecognition").count()
+    page.evaluate("""() => {
+      const api = window.pywebview.api, original = api.invoke;
+      api.invoke = (op, p) => ['japanesePack', 'mandarinPack', 'englishPack', 'config'].includes(op)
+        ? window.timingBridge(op, p) : original(op, p);
+    }""")
+    ja, en = app._timing.japanese_pack, app._timing.english_pack
+    with (
+        patch.object(app._timing.pack, "status", return_value={"installed": True}),
+        patch.object(ja, "status", return_value={"installed": False}) as status,
+        patch.object(ja, "install", side_effect=[{"error": "下载中断"}, {"busy": True, "progress": .42}]) as install,
+        patch.object(en, "status", return_value={"installed": False}) as en_status,
+        patch.object(en, "install", return_value={"busy": True, "progress": .15}) as en_install,
+    ):
+        page.evaluate("() => { cfg.mandarinTiming = true; actions.alignLyrics(); }")
+        page.wait_for_function("$('#cueMandarin input')?.checked")
+        assert not page.locator("#cueJapanese").count()
+        status.assert_not_called()
+        page.set_viewport_size({"width": 375, "height": 525})
+        page.evaluate("() => { cfg.japaneseTiming = true; actions.alignLyrics(); }")
+        download = page.locator("#cueJapanese button")
+        check_panel(page, "cueSettings")
+        assert not page.locator("#cueEnglish").count()
+        en_status.assert_not_called()
+        assert "130 MiB" in page.locator("#cueJapanese").inner_text()
+        assert "不上传音频或歌词" in page.locator("#fields").inner_text()
+        install.assert_not_called()
+        download.click()
+        page.get_by_role("button", name="重试下载日语歌声识别包").wait_for()
+        assert "下载中断" in page.locator("#cueJapanese").inner_text()
+        status.return_value = {"busy": True, "progress": .76}
+        download.click()
+        page.wait_for_function("$('#cueJapanese [aria-busy]')?.textContent.includes('76%')")
+        assert download.is_disabled()
+        assert page.locator("#cueMandarin input").is_checked()
+        page.keyboard.press("Escape")
+        page.wait_for_function("$('#mask').hidden")
+        page.evaluate("() => { cfg.englishTiming = true; actions.alignLyrics(); }")
+        page.wait_for_function("$('#cueJapanese [aria-busy]')?.textContent.includes('76%')")
+        page.wait_for_function("$('#cueEnglish button')?.disabled === false")
+        english = page.locator("#cueEnglish")
+        text = english.inner_text()
+        assert "139 MiB" in text and "分离人声" in text and "英文句子" in text and "基础对齐" in text
+        en_install.assert_not_called()
+        en_status.return_value = {"busy": True, "progress": .29}
+        english.locator("button").click()
+        page.wait_for_function("$('#cueEnglish [aria-busy]')?.textContent.includes('29%')")
+        assert "76%" in download.inner_text()
+        check_panel(page, "cueSettings")
+        status.return_value = {"installed": True}
+        page.wait_for_function("$('#cueJapanese input')?.checked")
+        assert install.call_count == 2
+        assert english.locator("button").is_disabled()
+        en_status.return_value = {"installed": True}
+        page.wait_for_function("$('#cueEnglish input')?.checked")
+        en_install.assert_called_once_with()
+        english.locator("label").click()
+        page.wait_for_function("!cfg.englishTiming && cfg.japaneseTiming && cfg.mandarinTiming")
+        assert page.evaluate("window.timingBridge('config', {}).then(r => r.data.englishTiming)") is False
+        english.locator("label").click()
+        page.wait_for_function("cfg.englishTiming")
+        page.locator("#cueJapanese label").click()
+        page.wait_for_function("!cfg.japaneseTiming && cfg.mandarinTiming && cfg.englishTiming")
+        assert page.evaluate("window.timingBridge('config', {}).then(r => r.data.japaneseTiming)") is False
+        page.evaluate("""() => {
+          lyrics.analysisKey = 'probe';
+          showLyricProgress({id: track.id, key: 'probe', phase:'japanese:58'});
+        }""")
+        assert page.locator("#cueStatus").inner_text() == "正在识别日语歌声 58%…"
+        page.evaluate("showLyricProgress({id: track.id, key: 'probe', phase: 'english:72'})")
+        assert page.locator("#cueStatus").inner_text() == "正在识别英语歌声 72%…"
+    print("Parallel recognition packs, independent switches, retry and mixed-language progress passed")
+
+
+def verify_translation_packs(page):
+    assert not page.locator("#cueTranslations").count()
+    page.evaluate("""() => {
+      const api = window.pywebview.api, original = api.invoke;
+      lyricTest.translated = [];
+      window.refreshLocalTranslations = () => lyricTest.translated.push([cfg.japaneseTranslation, cfg.englishTranslation]);
+      api.invoke = (op,p) => {
+        if (op === 'config') return {data:p};
+        if (['japaneseTranslationPack', 'englishTranslationPack'].includes(op))
+          return {data:{installed:p.action === 'install'}};
+        return original(op,p);
+      };
+      cfg.japaneseTranslation = cfg.englishTranslation = true;
+      actions.alignLyrics();
+    }""")
+    check_panel(page, "cueSettings")
+    panel = page.locator("#cueTranslations")
+    assert "优先保留已有译文" in panel.inner_text()
+    for lang, size in (("Japanese", "80"), ("English", "79")):
+        row = panel.locator(f"#cue{lang}Translation")
+        assert size + " MiB" in row.inner_text()
+        row.locator("button").click()
+        row.locator("label").wait_for()
+        assert row.locator("input").is_checked()
+    panel.locator("#cueJapaneseTranslation label").click()
+    page.wait_for_function("lyricTest.translated.length === 3")
+    assert page.evaluate("lyricTest.translated") == [[True, True], [True, True], [False, True]]
+    print("Optional Japanese and English translation pack controls passed")
 
 
 if __name__ == "__main__":

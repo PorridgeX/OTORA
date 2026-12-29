@@ -1,4 +1,4 @@
-"""Optional, version-pinned Mandarin singing model. Only install() goes online."""
+"""Shared installer for pinned alignment packs. Only install() goes online."""
 
 from __future__ import annotations
 
@@ -28,16 +28,19 @@ class _Redirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         url = urlsplit(newurl)
         host = url.hostname or ""
-        if (url.scheme != "https" or url.netloc.lower() not in (host, host + ":443")
-                or not any(host == domain or host.endswith("." + domain) for domain in ("huggingface.co", "hf.co"))):
+        if urlsplit(req.full_url).hostname == "files.pythonhosted.org":
+            allowed = host == "files.pythonhosted.org"
+        else:
+            allowed = any(host == domain or host.endswith("." + domain) for domain in ("huggingface.co", "hf.co"))
+        if not allowed or url.scheme != "https" or url.netloc.lower() not in (host, host + ":443"):
             raise ValueError("Unexpected model redirect")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _stamp(folder: Path):
+def _stamp(folder: Path, files):
     try:
         result = []
-        for name, size, _ in _FILES:
+        for name, size, _ in files:
             info = (folder / name).stat()
             if info.st_size != size or not stat.S_ISREG(info.st_mode):
                 return None
@@ -47,9 +50,9 @@ def _stamp(folder: Path):
         return None
 
 
-def _verify(folder: Path) -> bool:
+def _verify(folder: Path, files) -> bool:
     try:
-        for name, _, expected in _FILES:
+        for name, _, expected in files:
             with (folder / name).open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                     return False
@@ -58,12 +61,30 @@ def _verify(folder: Path) -> bool:
         return False
 
 
-class MandarinPack:
-    def __init__(self, home):
-        self._folder = Path(home) / "models" / "urktv-cmn-v2"
+def _copy_verified(source, stage, spec, progress=None):
+    name, size, expected = spec
+    count, digest = 0, hashlib.sha256()
+    with (stage / name).open("xb") as dest:
+        while chunk := source.read(256 * 1024):
+            count += len(chunk)
+            if count > size:
+                return False
+            dest.write(chunk)
+            digest.update(chunk)
+            if progress:
+                progress(count)
+    return count == size and digest.hexdigest() == expected
+
+
+class _ModelPack:
+    _title: str
+    _corrupt: str
+
+    def __init__(self, home, folder, files, downloads):
+        self._folder = Path(home) / "models" / folder
+        self._files = files
+        self._downloads = downloads
         self._sources = [self._folder]
-        if not getattr(sys, "frozen", False) and Path(home).absolute() == profile_home().absolute():
-            self._sources.append(_DEV)
         self._lock = threading.Lock()
         self._checking = threading.Lock()
         self._checks = {}
@@ -76,7 +97,7 @@ class MandarinPack:
         # No hashing or network on the UI path. Reject known-bad copies until
         # a new file appears in their place.
         installed = not self._busy and any(
-            (stamp := _stamp(folder)) and self._checks.get(folder) != (stamp, False)
+            (stamp := _stamp(folder, self._files)) and self._checks.get(folder) != (stamp, False)
             for folder in self._sources
         )
         return {
@@ -88,12 +109,12 @@ class MandarinPack:
         with self._lock:
             return self._status()
 
-    def files(self) -> tuple[Path, Path] | None:
+    def files(self) -> tuple[Path, ...] | None:
         # Serialize the first digest across analysis workers, never against
         # the renderer polling status. Cache both outcomes by file identity.
         with self._checking:
             for folder in self._sources:
-                stamp = _stamp(folder)
+                stamp = _stamp(folder, self._files)
                 if not stamp:
                     continue
                 with self._lock:
@@ -101,15 +122,15 @@ class MandarinPack:
                         return None
                     cached = self._checks.get(folder)
                 if not cached or cached[0] != stamp:
-                    valid = _verify(folder)
+                    valid = _verify(folder, self._files)
                     with self._lock:
-                        if self._busy or stamp != _stamp(folder):
+                        if self._busy or stamp != _stamp(folder, self._files):
                             continue
                         cached = self._checks[folder] = (stamp, valid)
                         if not valid:
-                            self._error = _CORRUPT
+                            self._error = self._corrupt
                 if cached[1]:
-                    return folder / _FILES[0][0], folder / _FILES[1][0]
+                    return tuple(folder / name for name, *_ in self._files)
         return None
 
     def install(self):
@@ -118,50 +139,58 @@ class MandarinPack:
             if state["installed"] or self._busy:
                 return state
             self._busy, self._progress, self._error = True, 0.0, ""
-            threading.Thread(target=self._install, name="Mandarin model", daemon=True).start()
+            threading.Thread(target=self._install, name=self._title, daemon=True).start()
             return self._status()
 
     def _download(self, stage):
         opener = build_opener(_Redirect())
-        total = sum(size for _, size, _ in _FILES)
+        total = sum(spec[1] for _, spec in self._downloads)
         done = 0
-        for name, size, expected in _FILES:
-            count, digest = 0, hashlib.sha256()
-            with opener.open(_BASE + name, timeout=25) as source, (stage / name).open("xb") as dest:
-                while chunk := source.read(256 * 1024):
-                    count += len(chunk)
-                    if count > size:
-                        return False
-                    dest.write(chunk)
-                    digest.update(chunk)
-                    with self._lock:
-                        self._progress = min(0.99, (done + count) / total)
-            if count != size or digest.hexdigest() != expected:
-                return False
-            done += count
+
+        def progress(count):
+            with self._lock:
+                self._progress = min(0.99, (done + count) / total)
+
+        for url, spec in self._downloads:
+            with opener.open(url, timeout=25) as source:
+                if not _copy_verified(source, stage, spec, progress):
+                    return False
+            done += spec[1]
         return True
 
     def _install(self):
-        error = ""
+        error = f"{self._title}安装失败，请检查网络和磁盘空间后重试。"
         try:
             folder = self._folder
             folder.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=folder.parent, prefix=".cmn-") as temp:
+            with TemporaryDirectory(dir=folder.parent, prefix=".model-") as temp:
                 stage = Path(temp)
                 if not self._download(stage):
-                    error = _CORRUPT
-                elif not folder.exists():
+                    error = self._corrupt
+                    return
+                if not folder.exists():
                     stage.replace(folder)
                 else:
-                    # Repair only these two known files, after verifying both.
-                    for name, _, _ in _FILES:
+                    # Repair only the pinned files, after verifying all of them.
+                    for name, _, _ in self._files:
                         (stage / name).replace(folder / name)
+            error = ""
         except (OSError, ValueError, HTTPException, RuntimeError):
             # Redirect URLs can contain temporary credentials. Keep them out of
             # renderer messages and logs, and allow an explicit retry.
-            error = "普通话模型安装失败，请检查网络和磁盘空间后重试。"
+            pass
         finally:
             with self._lock:
                 self._error, self._busy, self._progress = error, False, 0.0
                 if not error:
                     self.revision += 1
+
+
+class MandarinPack(_ModelPack):
+    _title = "普通话模型"
+    _corrupt = _CORRUPT
+
+    def __init__(self, home):
+        super().__init__(home, "urktv-cmn-v2", _FILES, [(_BASE + spec[0], spec) for spec in _FILES])
+        if not getattr(sys, "frozen", False) and Path(home).absolute() == profile_home().absolute():
+            self._sources.append(_DEV)

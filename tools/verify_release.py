@@ -44,6 +44,12 @@ RUNTIME = (
     "numpy.libs/libscipy_openblas*.dll",
     "onnxruntime/capi/onnxruntime_pybind11_state*.pyd",
     "onnxruntime/capi/onnxruntime_providers_shared.dll",
+    "ctranslate2/_ext*.pyd",
+    "ctranslate2/ctranslate2.dll",
+    "ctranslate2/libiomp5md.dll",
+    "sentencepiece/_sentencepiece*.pyd",
+    "sentencepiece.libs/msvcp140-*.dll",
+    "sentencepiece.libs/vcomp140-*.dll",
     "av/audio/resampler*.pyd",
     *(
         f"av.libs/{name}-*.dll"
@@ -71,7 +77,8 @@ def verify(exe: Path):
     ]
     if missing:
         raise ValueError("Missing bundled runtime files: " + ", ".join(missing))
-    if any(path.endswith((".onnx", "/onnxruntime.dll")) or path == "onnxruntime.dll" for path in paths):
+    forbidden = {"model.bin", "shared_vocabulary.json", "onnxruntime.dll"}
+    if any(path.endswith((".onnx", ".spm")) or path.rsplit("/", 1)[-1] in forbidden for path in paths):
         raise ValueError("Unexpected model weights or duplicate ONNX Runtime engine")
     if "otoraw" not in archive.toc or archive.toc["otoraw"][-1] != PKG_ITEM_PYSOURCE:
         raise ValueError("Missing OTORA entry point")
@@ -91,6 +98,8 @@ def verify(exe: Path):
         "numpy",
         "onnxruntime",
         "onnxruntime.capi.onnxruntime_inference_collection",
+        "ctranslate2",
+        "sentencepiece",
         "sounddevice",
         "mutagen",
         "av",

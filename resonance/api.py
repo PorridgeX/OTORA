@@ -15,8 +15,9 @@ from .bili_buffer import is_buffering
 from .bili_online import BiliOnline
 from .library import EXTENSIONS, Library
 from .lyric_credits import credit_indices
-from .lyric_prefetch import LyricPrefetch
+from .lyric_prefetch import TIMING_OPTIONS, LyricPrefetch
 from .lyric_timing import LyricTiming, resolve_source
+from .lyric_translation import LyricTranslation
 from .lyrics import load_lyrics
 from .online_lyrics import OnlineLyrics
 from .player import Player
@@ -25,6 +26,9 @@ from .waveform import waveform, waveform_with_bpm
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ROOT / "assets" / "scenes"
+_RECOGNITION_PACKS = {"mandarinPack": "pack", "japanesePack": "japanese_pack", "englishPack": "english_pack"}
+_TRANSLATION_FIELDS = {"japaneseTranslation": "ja_pack", "englishTranslation": "en_pack"}
+_TRANSLATION_PACKS = {field + "Pack": name for field, name in _TRANSLATION_FIELDS.items()}
 
 
 class DesktopAPI:
@@ -34,6 +38,7 @@ class DesktopAPI:
         self._lib = Library(str(home))
         self._online = OnlineLyrics(self._home)
         self._timing = LyricTiming(self._home)
+        self._translation = LyricTranslation(self._home)
         self._window = None
         self._development = False
         self._task = {"serial": 0, "busy": False}
@@ -256,9 +261,66 @@ class DesktopAPI:
         id = p.get("id")
         if op == "bili":
             return self._online_audio(p)
-        if op == "mandarinPack":
-            pack = self._timing.pack
+        if op in _RECOGNITION_PACKS or op in _TRANSLATION_PACKS:
+            pack = (getattr(self._translation, _TRANSLATION_PACKS[op]) if op in _TRANSLATION_PACKS
+                    else getattr(self._timing, _RECOGNITION_PACKS[op]))
             return pack.install() if p.get("action") == "install" else pack.status()
+        if op == "localTranslations":
+            # Resolve the track here, independent of model alignment. Never accept
+            # arbitrary strings or filenames from either webview.
+            with player.lock:
+                options = {k: player.settings[k] for k in _TRANSLATION_FIELDS}
+                source = dict(player.notes.get(str(id), {}))
+
+            def selected():
+                with player.lock:
+                    note = player.notes.get(str(id), {})
+                    return (not player.dead.is_set() and player.cur and player.cur["id"] == id
+                            and all(player.settings[k] == v for k, v in options.items())
+                            and all(note.get(k) == source.get(k) for k in ("file", "preferOnline")))
+
+            if type(id) is not int or id < 0 or not p.get("key") or not selected():
+                return None
+            if not any(options[k] and getattr(self._translation, name).status()["installed"]
+                       for k, name in _TRANSLATION_FIELDS.items()):
+                return None
+            doc = self._call("lyrics", {"id": id})
+            if p["key"] != doc.get("timingKey"):
+                return None
+            result = self._translation.apply(doc, options, selected)
+            return result if selected() else None
+        if op in ("japaneseReadings", "saveJapaneseReadings", "japaneseVoices"):
+            # Resolve the local source ourselves. Don't accept arbitrary text,
+            # file paths or translations from the renderer.
+            doc = self._call("lyrics", {"id": id})
+            if not p.get("key") or p["key"] != doc.get("timingKey"):
+                if op == "saveJapaneseReadings":
+                    raise ValueError("歌词版本已变化，请重新打开读音校正")
+                return None
+
+            def current():
+                with player.lock:
+                    return not player.dead.is_set() and player.cur and player.cur["id"] == id
+
+            if op == "japaneseVoices":
+                def listening():
+                    return (current() and player.settings["japaneseTiming"]
+                            and player.settings["japaneseReading"] != "off")
+
+                if not listening() or doc.get("analysisKey"):
+                    return None
+                with self._prefetch.foreground():
+                    return self._timing.check_voices(lib.get(id), doc, listening)
+            guide = self._timing.readings(doc)
+            if op == "saveJapaneseReadings":
+                if not current() or not guide["installed"] or not guide["japanese"]:
+                    raise ValueError("当前曲目或日语包已变化，请重新打开读音校正")
+                self._timing.reading_store.save_manual(doc["timingKey"], p.get("edits"), guide["readings"])
+                return self._timing.readings(doc)
+            if (guide["installed"] and guide["japanese"] and player.settings["japaneseTiming"]
+                    and doc["synced"] and not doc.get("analysisKey") and not doc.get("readingRevision")):
+                guide["checkVoice"] = True
+            return guide
         if op == "defaultPlayer":
             from .file_associations import configure_default_player
 
@@ -274,6 +336,8 @@ class DesktopAPI:
             return dict(
                 summary=self._summary(),
                 settings=player.settings,
+                installedTranslations=[op for op, name in _TRANSLATION_PACKS.items()
+                                       if getattr(self._translation, name).status()["installed"]],
                 albumAccents=lib.album_accents(),
                 artistPortraits=True,
                 state=self._status(),
@@ -309,7 +373,9 @@ class DesktopAPI:
                         fadingOut=state.get("fadingOut", False),
                         volume=settings["volume"], motion=settings["motion"], accent=settings["accent"],
                         coverAccent=settings["coverAccent"],
-                        mini=self._mini.status() if self._mini else None, lyricRevision=self._lyric_revision)
+                        mini=self._mini.status() if self._mini else None,
+                        lyricRevision=self._lyric_revision + self._prefetch.pack_revision
+                        + self._translation.ja_pack.revision + self._translation.en_pack.revision)
         if op == "selectedTracks":
             ids = lib.query_ids(p["opts"])
             positions = p["indices"]
@@ -390,7 +456,7 @@ class DesktopAPI:
             player.start(p.get("opts", {}), id, p.get("random", False))
         elif op == "config":
             player.update(p)
-            if {"autoAlignLyrics", "hideLyricCredits", "mandarinTiming"} & p.keys():
+            if {*TIMING_OPTIONS, "hideLyricCredits", "japaneseTranslation", "englishTranslation"} & p.keys():
                 self._lyric_revision += 1
             if "artistPhotos" in p:
                 self._portraits.enable(player.settings["artistPhotos"])
@@ -464,8 +530,7 @@ class DesktopAPI:
                 override, offset = note.get("file"), note.get("offset")
                 preferred = note.get("preferOnline") is True
                 revision = self._lyric_revision
-                options = {k: player.settings[k] for k in
-                           ("autoAlignLyrics", "audioWordTiming", "mandarinTiming", "onlineLyrics")}
+                options = {k: player.settings[k] for k in (*TIMING_OPTIONS, "onlineLyrics")}
                 options.update(offset=offset, preferOnline=preferred)
 
             def same_source(note):
@@ -480,9 +545,7 @@ class DesktopAPI:
                             and (not retry or (player.settings["onlineLyrics"] and not override
                                                and self._lyric_revision == revision
                                                and not current.get("offset")))
-                            and player.settings["mandarinTiming"] == options["mandarinTiming"]
-                            and player.settings["autoAlignLyrics"] == options["autoAlignLyrics"]
-                            and player.settings["audioWordTiming"] == options["audioWordTiming"])
+                            and all(player.settings[k] == options[k] for k in TIMING_OPTIONS))
 
             if automatic:
                 if retry:
@@ -600,6 +663,7 @@ class DesktopAPI:
             source, has_local = resolve_source(track, settings.get("file"), self._online if can_search else None, preferred)
             options = dict(player.settings, offset=settings.get("offset"))
             doc = self._timing.apply(track, source, settings.get("file"), options)
+            self._timing.reading_revision(track, doc, settings.get("offset"))
             if doc.get("analysisKey") and doc["analysisKey"] == self._prefetch.analyzing_key:
                 doc["prefetching"] = True
             return dict(doc, canSearch=can_search and not has_local, canSearchOnline=can_search,

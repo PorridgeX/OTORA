@@ -36,10 +36,13 @@ async function refreshAutomaticLyrics() {
   }
   await fetchLyrics();
 }
+const recognitionLanguages = {mandarin:'普通话', japanese:'日语', english:'英语'};
 function showLyricProgress(job) {
   if (track?.id !== job.id || (job.key ? lyrics.analysisKey !== job.key : lyrics.status !== 'loading')) return;
-  const speech = /^mandarin(?::(\d+))?$/.exec(job.phase);
-  const message = speech ? '正在识别普通话歌声' + (speech[1] ? ` ${clamp(+speech[1], 0, 100)}%` : '') + '…' : {
+  const speech = /^([a-z]+)(?::(\d+))?$/.exec(job.phase);
+  const message = speech && Object.hasOwn(recognitionLanguages, speech[1]) ?
+    `正在识别${recognitionLanguages[speech[1]]}歌声` +
+    (speech[2] ? ` ${clamp(+speech[2], 0, 100)}%` : '') + '…' : {
     comparing:'正在比较相近版本的逐行时间…', lines:'正在匹配逐行时间…',
     checking:'正在核对逐行时间…', words:'正在匹配逐字时间…',
   }[job.phase];
@@ -129,6 +132,8 @@ function scheduleLyricRematch() {
 }
 function refreshLyricView() {
   canvasDirty = true;
+  requestReadings();
+  requestLocalTranslations();
   if (view === 'immersive' && listening.dataset.track === String(track?.id) && !$('#verses')?.inert &&
       (!lyrics.lines?.length || renderedLyrics !== lyrics)) writeLines();
   else if (lyrics.lines?.length) scheduleLyricPrep();
@@ -537,6 +542,7 @@ function immersive(shared, changingTrack = false) {
       <div class="lyricActions" role="group" aria-label="歌词工具">
         ${btn('spectrum', 'audio-lines', '切换音乐可视化')}
         <button data-act="translate" class="ib translationSwitch" title="显示或隐藏译文" hidden>译</button>
+        <button data-act="readingMenu" class="ib" title="日语读音" aria-label="日语读音" aria-haspopup="true" hidden>音</button>
         ${btn('audioInfo', 'info', '音频信息') + btn('alignLyrics', 'wand-sparkles', '歌词调整') + btn('lyricOptions', 'settings-2', '歌词设置')}
       </div>
     </div>
@@ -1231,7 +1237,9 @@ function sleepMenu() {
 function syncLyricTypography() {
   listening.classList.toggle('diagonalLyrics', cfg.lyricLayout === 'diagonal');
   listening.style.setProperty('--lyric', cfg.lyricSize + 'px');
-  listening.style.setProperty('--lyric-weight', cfg.lyricWeight ?? '');
+  listening.style.setProperty('--lyric-zh', cfg.lyricWeight ?? '');
+  listening.style.setProperty('--lyric-en', cfg.lyricWeightEn ?? '');
+  listening.style.setProperty('--lyric-ja', cfg.lyricWeightJa ?? '');
   listening.style.setProperty('--lyric-blur', cfg.lyricBlur / 100);
   listening.style.setProperty('--lyric-glow', cfg.lyricGlow / 100);
   listening.classList.toggle('glowingLyrics', cfg.lyricGlow > 0);
@@ -1248,7 +1256,9 @@ function lyricPreferences() {
       <button id="resetAppearance" type="button">${icon('rotate-ccw', 14)}恢复默认</button>
     </div>
     ${preferenceRange('lyricSize', '歌词字号', 16, 48, 1)}
-    ${preferenceRange('lyricWeight', '字体粗细', 300, 900, 10)}
+    ${preferenceRange('lyricWeight', '中文粗细', 300, 900, 10)}
+    ${preferenceRange('lyricWeightEn', '英文粗细', 300, 900, 10)}
+    ${preferenceRange('lyricWeightJa', '日语粗细', 300, 900, 10)}
     ${preferenceRange('lyricBlur', '远句模糊', 0, 200, 5)}
     ${preferenceRange('lyricGlow', '高亮流光', 0, 200, 5)}
   </div>
@@ -1257,22 +1267,31 @@ function lyricPreferences() {
   </div>
   ${toggle('autoHideLyrics', '自动隐藏歌词控件')}
   ${toggle('lyricCountIn', '前奏和长间奏结束前倒数四拍')}
-  ${toggle('translations', '显示翻译和音译')}
+  ${toggle('translations', '显示译文和音译')}
+  ${readingPreferences()}
   <section id="lyricTrack">
     ${cueLink('alignLyrics', 'wand-sparkles', '歌词调整', '时间校正、歌词来源与自动对齐')}
+    ${typeof cfg.japaneseTranslation === 'boolean' ? cueLink('translationPacks', 'captions', '离线翻译', '日译中与英译中模型') : ''}
   </section>`;
 }
 async function changeLyricPreference({name, checked}) {
   if (name === 'onlineLyrics') return setLyricNetwork(checked);
   if (name === 'hideLyricCredits') return toggleCredits(checked);
-  if (name === 'autoAlignLyrics' || name === 'audioWordTiming' || name === 'mandarinTiming') {
+  if (translationPacks.some(p => p.field === name)) {
+    await configure({[name]:checked});
+    if (cfg[name] === checked) await refreshLocalTranslations();
+    return;
+  }
+  if (name === 'autoAlignLyrics' || name === 'audioWordTiming' || recognitionPacks.some(p => p.field === name)) {
     await configure({[name]: checked});
     if (cfg[name] === checked) await refreshAutomaticLyrics();
   }
 }
 function bindLyricPreferences(panel) {
+  syncReadingTools();
   const appearance = $('#lyricAppearance');
-  const defaults = {lyricSize: 29, lyricWeight: null, lyricBlur: 100, lyricGlow: 100};
+  const defaults = {lyricSize: 29, lyricWeight: null, lyricWeightEn: null, lyricWeightJa: null,
+    lyricBlur: 100, lyricGlow: 100};
   const populate = () => {
     const defaultWeight = !lyrics.synced ? 600 : cfg.lyricStyle === 'ambient' ? 740 : 790;
     for (const input of $$('input', appearance)) {
@@ -1281,7 +1300,8 @@ function bindLyricPreferences(panel) {
     }
   };
   const preview = values => {
-    const reflow = view === 'immersive' && ('lyricSize' in values || 'lyricWeight' in values);
+    const reflow = view === 'immersive' &&
+      Object.keys(values).some(key => key === 'lyricSize' || key.startsWith('lyricWeight'));
     const restore = reflow && rememberReadingPosition();
     Object.assign(cfg, values);
     syncLyricTypography();
@@ -1301,6 +1321,8 @@ function bindLyricPreferences(panel) {
   panel.onchange = ({target: el}) => {
     if (appearance.contains(el)) return configure({[el.name]: el.valueAsNumber});
     if (el.name === 'lyricLayout') return configure({ [el.name]: el.value });
+    if (el.name === 'japaneseReading') return setJapaneseReading(el.value);
+    if (el.name === 'translations') return setTranslations(el.checked);
     const restore = rememberReadingPosition();
     configure({ [el.name]: el.checked });
     if (el.name === 'autoHideLyrics') return syncLyricControls();
@@ -1424,7 +1446,7 @@ function syncMini(options) {
   };
   put('strong', song?.title || 'OTORA');
   put('b', line?.text || (song ? song.artist || '' : '夜色轻落在窗前'));
-  put('small', live.bilingual ? line?.translations?.[0] || (!song ? 'Night falls by the window' : '') : '');
+  put('small', live.bilingual ? line?.translations?.[0] || line?.localTranslation || (!song ? 'Night falls by the window' : '') : '');
 }
 
 async function changeMini(action, input) {
@@ -1556,7 +1578,7 @@ function generalPreferences() {
   <details><summary>${icon('keyboard', 17)}快捷键</summary>
     <p>空格 播放或暂停　 ← / → 快进退 5 秒　 Ctrl + ← / → 切歌<br>Ctrl + K 搜索　Ctrl + O 导入　L / F 展开或收起歌词　Q 队列<br>A 选段循环　M 静音　F11 切换全屏　Esc 退出全屏或返回</p>
   </details>
-  <small class="version">OTORA　/　0.3.0　 ·　 音乐播放器</small>`;
+  <small class="version">OTORA　/　0.4.0　 ·　 音乐播放器</small>`;
 }
 
 function playbackPreferences() {
@@ -2169,9 +2191,9 @@ Object.assign(actions, {
     else hide('#mask');
     startLyricCalibration();
   },
-  translate: () => {
-    configure({ translations: !cfg.translations });
-    writeLines();
-  },
+  translate: () => setTranslations(!cfg.translations),
+  readingMenu: showReadingMenu,
+  readingPack: openReadingPack,
+  translationPacks: openTranslationPacks,
   loop,
 });

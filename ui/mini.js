@@ -85,17 +85,24 @@ function put(key, value) {
 function lines() {
   const line = currentLine();
   put('#line', line?.text || snapshot.track?.artist || '');
-  put('#translation', snapshot.mini.bilingual ? line?.translations?.[0] || '' : '');
+  put('#translation', snapshot.mini.bilingual ? line?.translations?.[0] || line?.localTranslation || '' : '');
 }
 async function loadLyrics(id, revision) {
   const result = await api('lyrics', {id});
   if (snapshot.track?.id !== id || snapshot.lyricRevision !== revision) return;
+  const source = result.lines;
   if (result.hideLyricCredits && result.creditLines?.length) {
     const hidden = new Set(result.creditLines);
     result.lines = result.lines.filter((_, i) => !hidden.has(i));
   }
   lyrics = result;
   lines();
+  if (snapshot.mini.bilingual && result.timingKey && source.some(row => !row.translations?.length)) {
+    const translated = await api('localTranslations', {id, key:result.timingKey});
+    if (lyrics !== result || translated?.translations?.length !== source.length) return;
+    source.forEach((row, i) => { row.localTranslation = translated.translations[i]; });
+    lines();
+  }
 }
 function volumeLevel() {
   volume.style.setProperty('--level', volume.value + '%');
@@ -129,7 +136,7 @@ function paint(state) {
         {duration:285,easing:'ease-out'});
     }
   }
-  if (changed || prev.lyricRevision !== state.lyricRevision) {
+  if (changed || prev.lyricRevision !== state.lyricRevision || prev.mini.bilingual !== mini.bilingual) {
     if (changed) lyrics = null;
     if (track) loadLyrics(track.id, state.lyricRevision).catch(warn);
   }

@@ -35,7 +35,7 @@ function canEditLyrics() {
 // analysis. Only operations that need the missing timeline are unavailable.
 function syncCueSettings() {
   const panel = $('#mask:not([hidden]) :is(.cueSettings,.cueSources)');
-  if (!track || !panel || $('#cuePicker')) return;
+  if (!track || !panel || $('#cuePicker') || $('#readingRows')) return;
   const loaded = !!lyrics.lines?.length;
   const ready = loaded && lyrics.synced && lyrics.status !== 'loading' && !lyrics.rematching;
   let message = lyrics.synced ? (lyrics.autoAligned ? '自动逐行对齐' : lyrics.timedLocally ? '已校正' :
@@ -59,6 +59,7 @@ function syncCueSettings() {
     return;
   }
   $('#cueStatus').textContent = lyrics.activity || message;
+  syncReadingTools();
   $('[data-act="cueSources"] small', panel).textContent = lyrics.source || '关联文件或联网搜索';
   $('[data-act="editCues"]', panel).disabled = !canEditLyrics();
   $('[data-act="pickCue"]', panel).disabled = !ready;
@@ -74,22 +75,25 @@ function cueSongHeading() {
 function cueSwitch(name, label, note) {
   return toggle(name, `<span><strong>${label}</strong><small>${note}</small></span>`);
 }
-// The download belongs to the player, not a particular track or dialog.
-const mandarinPack = (() => {
+// Downloads outlive the dialog. Each language has its own timer and switch.
+function lyricPack(language, size, detail, translation = false) {
   let pack, pending = false;
-  const name = '普通话歌声识别';
-  const supported = () => typeof cfg.mandarinTiming === 'boolean';
-  const percent = () => Math.floor(clamp(pack?.progress || 0) * 100);
-  function setting() {
-    const detail = '适用于普通话歌曲。没有时间轴的纯文本歌词也能自动逐行、逐字对齐。已有时间轴明显错位时，会尝试重新匹配。';
-    const privacy = '对齐全程在本机离线完成，不上传音频或歌词。';
-    if (pack?.installed)
-      return cueSwitch('mandarinTiming', name, detail + '保留手动校正。' + privacy);
-    const hint = detail + '首次需下载约 60 MiB 的识别包。' + privacy + (pack?.error || '');
-    const disabled = pack?.busy || !pack;
+  const name = translation ? (language === 'japanese' ? '日译中' : '英译中') : recognitionLanguages[language] + '歌声识别';
+  const key = language + (translation ? 'Translation' : '');
+  const suffix = key[0].toUpperCase() + key.slice(1);
+  const id = 'cue' + suffix, download = 'download' + suffix;
+  const field = translation ? key : language + 'Timing', op = key + 'Pack';
+  const supported = () => typeof cfg[field] === 'boolean';
+  // The final verification can take a moment after all bytes arrive.
+  const percent = () => Math.min(99, Math.round(clamp(pack?.progress || 0) * 100));
+  function setting(checking = false) {
+    if (pack?.installed) return cueSwitch(field, name, detail);
+    const hint = `${detail}下载约 ${size}。${pack?.error || ''}`;
+    const disabled = checking || pack?.busy || !pack;
     return `<div class="switch cuePack">
-      <span><strong>${name}</strong><small id="cuePackInfo">${esc(hint)}</small></span>
-      <button type="button" class="action line" data-act="downloadMandarin" aria-describedby="cuePackInfo"
+      <span><strong>${name}</strong><small id="${id}Info">${esc(hint)}</small></span>
+      <button type="button" class="action line" data-act="${download}" aria-describedby="${id}Info"
+        aria-label="${pack?.error ? '重试下载' : '下载'}${name}包"
         ${disabled ? 'disabled' : ''} ${pack?.busy ? `aria-busy="true" style="--progress:${percent()}%"` : ''}>
         ${pack?.busy ? `下载中 ${percent()}%` : icon('download', 15) + (pack?.error ? '重试' : '下载')}
       </button></div>`;
@@ -97,16 +101,16 @@ const mandarinPack = (() => {
   async function read(action = 'status') {
     if (!supported() || pending) return;
     pending = true;
-    clearTimeout(timers.mandarinPack);
+    clearTimeout(timers[op]);
     const downloading = action === 'install' || pack?.busy;
     try {
-      pack = await api('mandarinPack', {action});
+      pack = await api(op, {action});
     } catch {
-      pack = {error: '暂时无法读取识别包，仍可使用基础对齐'};
+      pack = {error: translation ? '暂时无法读取翻译包，已保留原歌词。' : '暂时无法读取识别包，仍可使用基础对齐。'};
     } finally {
       pending = false;
     }
-    const row = $('#mask:not([hidden]) #cueMandarin');
+    const row = $('#mask:not([hidden]) #' + id);
     const meter = row?.querySelector('[aria-busy=true]');
     if (meter && pack?.busy) {
       const value = percent() + '%';
@@ -115,19 +119,34 @@ const mandarinPack = (() => {
         meter.textContent = '下载中 ' + value;
       }
     } else if (row && !(pack?.installed && row.querySelector('input'))) row.innerHTML = setting();
-    if (pack?.busy) later('mandarinPack', () => read(), 650);
-    else if (downloading && pack?.installed && cfg.mandarinTiming && !lyricPickerOpen() &&
-        !$('#mask:not([hidden]) .lyricEditor')) await refreshAutomaticLyrics();
+    if (field === 'japaneseTiming' && row) syncReadingTools();
+    if (pack?.busy) later(op, () => read(), 650);
+    else if (downloading && pack?.installed) {
+      if (translation) return refreshLocalTranslations();
+      if (language === 'japanese') readingPackInstalled();
+      if (cfg[field] && !lyricPickerOpen() && !$('#mask:not([hidden]) .lyricEditor'))
+        await refreshAutomaticLyrics();
+    }
   }
-  return {
-    row: () => supported() ? `<div id="cueMandarin" aria-live="polite">${setting()}</div>` : '',
-    read,
+  actions[download] = button => {
+    button.disabled = true;
+    return read('install');
   };
-})();
-actions.downloadMandarin = button => {
-  button.disabled = true;
-  return mandarinPack.read('install');
-};
+  return {
+    row: () => supported() ? `<div id="${id}" class="cueRecognition" aria-live="polite">${setting(true)}</div>` : '',
+    field, read,
+    get installed() { return !!pack?.installed; },
+  };
+}
+const recognitionPacks = [
+  lyricPack('mandarin', '60 MiB', '按普通话发音估算每句、每个字的时间。'),
+  lyricPack('japanese', '130 MiB', '对照人声逐行逐字对齐，并判断多音词的读法。关闭识别后仍可用词典显示平假名和罗马音。'),
+  lyricPack('english', '139 MiB', '分离人声后对齐英文歌词。中文和日语歌中的英文句子也会自动使用英语包。未安装或关闭时使用基础对齐。'),
+];
+const translationPacks = [
+  lyricPack('japanese', '80 MiB', '把日语歌词翻译为中文。', true),
+  lyricPack('english', '79 MiB', '把英语歌词翻译为中文。', true),
+];
 actions.alignLyrics = opener => {
   dismissTimingPrompt();
   const prefs = opener?.closest?.('#pref-lyrics');
@@ -148,22 +167,35 @@ actions.alignLyrics = opener => {
         ${btn('resetOffset', 'rotate-ccw', '清除整首偏移', '', 16)}
       </div>
       ${cueLink('editCues', 'list-music', '逐句校正', '试听和编辑时间轴')}
+      ${cueLink('editReadings', 'captions', '校正日语读音', '按句修改平假名')}
       ${cueLink('cueSources', 'file-music', '歌词来源')}
     </section>` : '';
+  const packs = recognitionPacks.map(pack => pack.row()).join('');
+  const translations = translationPacks.map(pack => pack.row()).join('');
   cuePage('歌词调整', `
     ${song}
     <section aria-label="全部歌曲">
       <h3>全部歌曲</h3>
       ${cueSwitch('onlineLyrics', '缺少歌词时自动联网匹配', '用曲名和艺术家查询网易云音乐、LRCLIB，含接下来 3 首')}
-      ${cueSwitch('autoAlignLyrics', '自动逐行对齐', '让没有时间轴的纯文本歌词随歌滚动。启用普通话识别后，也会检查已有时间轴。')}
-      ${cueSwitch('audioWordTiming', '自动逐字对齐', '保留自带的逐字时间，按发音补齐缺失部分。提前为接下来 3 首歌对齐并缓存结果。')}
-      ${mandarinPack.row()}
+      ${cueSwitch('autoAlignLyrics', '自动逐行对齐', '让没有时间轴的歌词随歌滚动。开启歌声识别后也会检查已有时间轴。')}
+      ${cueSwitch('audioWordTiming', '自动逐字对齐', '保留自带的逐字时间，补齐缺失部分。提前缓存接下来 3 首。')}
       ${cueSwitch('hideLyricCredits', '自动隐藏非演唱信息', '跟唱时略过署名、制作名单等内容')}
-    </section>`, 'cueSettings');
+    </section>
+    ${packs ? `<section aria-label="离线歌声识别">
+      <h3>离线歌声识别</h3>
+      <p class="cuePackNote">没有时间轴的纯文本歌词也能自动逐行、逐字对齐。时间轴明显错位时会尝试重新匹配，保留手动校正。</p>
+      <p class="cuePackNote">下载后默认启用，可单独关闭。播放器根据歌词原文选择语言，在本机对齐，不上传音频或歌词。</p>
+      ${packs}
+    </section>` : ''}
+    ${translations ? `<section id="cueTranslations" aria-label="离线翻译">
+      <h3>离线翻译</h3>
+      <p class="cuePackNote">在歌词设置中开启译文显示后，优先保留已有译文，只在本机补译缺少译文的歌词。</p>
+      ${translations}
+    </section>` : ''}`, 'cueSettings');
   const form = $('#form');
   form.opener = opener;
   form.onchange = event => changeLyricPreference(event.target);
-  mandarinPack.read();
+  for (const pack of [...recognitionPacks, ...translationPacks]) pack.read();
   syncCueSettings();
   if (opener?.fromLyrics !== undefined) {
     cuePageBack('歌词设置', () => {
@@ -173,6 +205,124 @@ actions.alignLyrics = opener => {
     });
   }
   ($('#cueBack') || $('#modal [data-act="cancel"]')).focus({preventScroll:true});
+};
+
+actions.editReadings = async button => {
+  const {id, title} = track;
+  const key = lyrics.timingKey, opener = $('#form').opener;
+  const current = () => id === track?.id && key === lyrics.timingKey;
+  button.disabled = true;
+  await requestReadings(true);
+  button.disabled = false;
+  if (!button.isConnected || $('#mask').hidden || !current()) return;
+  const data = currentReadings(), lines = lyrics.allLines || lyrics.lines;
+  if (!data?.installed || !data.japanese || data.readings?.length !== lines.length)
+    return notify('未能读取当前版本的日语读音，请重新打开歌词调整。');
+  // Retain source line numbers even when credits or kana-only rows are hidden.
+  const visible = new Set(lyrics.lines);
+  const entries = lines.map((row, i) => ({row, i, groups:data.readings[i]?.ruby}))
+    .filter(entry => visible.has(entry.row) && entry.groups?.length);
+  if (!entries.length) return notify('当前歌词没有可校正的汉字读音。');
+  const back = () => actions.alignLyrics(opener);
+  cuePage('校正日语读音', `
+    <div class="cueHeading"><strong>${esc(title)}</strong>
+      <button type="button" class="action line" id="currentReading" ${lyrics.synced ? '' : 'hidden'}>
+        ${icon('scan-line', 15)}定位当前句</button>
+      <small>点开一句，用平假名修改读音。只对本曲的这版歌词生效，罗马音也会更新。</small>
+    </div>
+    <div id="readingRows">${entries.map(({row, i, groups}) => `
+      <details name="readingLine" data-line="${i}">
+        <summary><span class="cueNumber">${pad(i+1)}</span><strong lang="ja">${esc(row.text)}</strong>
+          <small>${groups.some(g => g.manual) ? '手动' : ''}</small>${icon('chevron-down', 16)}</summary>
+      </details>`).join('')}
+    </div>
+    <div class="formEnd">
+      <small role="status" id="readingStatus"></small>
+      <button type="button" class="action line" id="readingCancel">取消</button>
+      <button type="submit" class="action solid cut" disabled>${icon('check', 17)}保存读音</button>
+    </div>`, 'cueSources readingEditor', save);
+  const form = $('#form'), status = $('#readingStatus'), submit = $('[type="submit"]', form);
+  const rows = $$('#readingRows details'), edits = new Map();
+  cuePageBack('歌词调整', back);
+  $('#readingCancel').onclick = back;
+  function locate() {
+    const t = currentTime() + (lyrics.offset || 0);
+    const index = lyrics.synced ? Math.max(0, entries.findLastIndex(({row}) => row.start <= t + .0005)) : 0;
+    const row = rows[index];
+    row.open = true;
+    expand(row, entries[index]);
+    $('summary', row).focus({preventScroll:true});
+    row.scrollIntoView({block:'center', behavior:'instant'});
+  }
+  function expand(row, {i, row:source, groups}) {
+    if (row.childElementCount > 1) return;
+    const chars = Array.from(source.text);
+    for (const {start, end, text, manual, detected} of groups) {
+      const word = esc(chars.slice(start, end).join('')), label = manual ? '手动' : detected ? '听辨' : '词典';
+      const item = document.createElement('div');
+      item.className = 'readingPair';
+      item.innerHTML = `<label class="field"><b lang="ja">${word}</b>
+        <input type="text" lang="ja" spellcheck="false" autocomplete="off" maxlength="32" value="${esc(text)}"
+          aria-label="第 ${i + 1} 句，${word} 的平假名" placeholder="恢复自动"></label>
+        <small>${label}</small>
+        <button type="button" class="ib" aria-label="还原 ${word}" title="还原 ${word}" ${manual ? '' : 'disabled'}>
+          ${icon('rotate-ccw', 16)}</button>`;
+      const field = $('input', item), reset = $('button', item);
+      const update = () => {
+        const value = field.value.trim().normalize('NFC');
+        const changed = value !== text && (!!value || manual);
+        const invalid = value && !/^[ぁ-ゖー]{1,32}$/u.test(value);
+        if (changed) edits.set(field, {line:i, start, end, text:value});
+        else edits.delete(field);
+        reset.disabled = !value || (!changed && !manual);
+        field.setAttribute('aria-invalid', String(!!invalid));
+        $('small', item).textContent = changed ? (value ? '已改' : '还原') : label;
+        $('summary small', row).textContent = $('.readingPair input[aria-invalid=true]', row) ? '请检查' :
+          [...edits.values()].some(edit => edit.line === i) ? '已改' : groups.some(g => g.manual) ? '手动' : '';
+        const error = $('input[aria-invalid=true]', form) ? '请用平假名或长音符 ー' :
+          edits.size > 2000 ? '单次最多校正 2000 处' : '';
+        status.textContent = error || (edits.size ? `已改 ${edits.size} 处` : '');
+        submit.disabled = !!error || !edits.size;
+      };
+      field.oninput = e => { if (!e.isComposing) update(); };
+      field.oncompositionend = update;
+      field.onblur = () => { if (!manual && !field.value.trim()) field.value = text; };
+      reset.onclick = () => { field.value = manual ? '' : text; update(); };
+      row.append(item);
+    }
+  }
+  rows.forEach((row, index) => {
+    row.ontoggle = () => { if (row.open) expand(row, entries[index]); };
+  });
+  $('#currentReading').onclick = locate;
+  locate();
+  async function save() {
+    if (submit.disabled) return false;
+    if (!current()) {
+      notify('歌词版本已更换，请重新打开校正。');
+      return false;
+    }
+    submit.disabled = true;
+    form.inert = true;
+    try {
+      const result = await api('saveJapaneseReadings', {id, key, edits:[...edits.values()]});
+      if (!current()) return false;
+      if (!result?.installed || !result.japanese || result.readings?.length !== lines.length) {
+        notify('未保存读音，请检查歌词版本。');
+        return false;
+      }
+      readingRequest = {id, key, revision:lyrics.readingRevision, voiceEnabled:cfg.japaneseTiming, result};
+      refreshAnnotations();
+      syncReadingTools();
+      if (form.isConnected && !$('#mask').hidden) back();
+    } catch {
+      status.textContent = '未保存，请重试';
+    } finally {
+      submit.disabled = false;
+      form.inert = false;
+    }
+    return false;
+  }
 };
 
 actions.cueSources = () => {
@@ -412,9 +562,10 @@ actions.editCues = origin => {
         hint = result.reason;
         return;
       }
+      const language = result.method === 'mixed' ? '多语言' : recognitionLanguages[result.method];
       const message = result.method === 'reference'
         ? '已匹配本机同步歌词' + (result.matched.includes(false) ? ' · 虚线处为推算时间' : '')
-        : result.method === 'mandarin' ? '已按普通话歌声对齐 · 可试听并校正每句起点'
+        : language ? `已按${language}歌声对齐 · 可试听并校正每句起点`
         : '根据音频估算 · 请试听并校正每句起点';
       if (times.some(t => t != null)) {
         hint = previousHint;

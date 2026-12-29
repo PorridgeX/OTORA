@@ -3,7 +3,7 @@
 from pathlib import Path
 import sys
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_delvewheel_libs_directory, collect_dynamic_libs, collect_submodules
 
 root = Path(SPECPATH)
 if sys.platform != "win32" or sys.maxsize <= 2**32:
@@ -20,11 +20,16 @@ hidden = [
     "winrt.windows.media", "winrt.windows.media.playback", "winrt.windows.storage.streams",
 ]
 hidden += collect_submodules("mutagen", filter=lambda name: not name.startswith("mutagen._tools"))
+# These native modules are imported only on an offline translation cache miss.
+# Keep SentencePiece's hashed MSVC libraries beside its package and collect
+# only CTranslate2's CPU runtime. Translation models live in the user profile.
+sp_data, sp_libs = collect_delvewheel_libs_directory("sentencepiece")
+ct_libs = collect_dynamic_libs("ctranslate2", search_patterns=["ctranslate2.dll", "libiomp5md.dll"])
 analysis = Analysis(
     [str(root / "otoraw.py")],
     pathex=[str(root)],
-    binaries=[],
-    datas=[(str(root / folder), folder) for folder in ("ui", "assets", "licenses")],
+    binaries=ct_libs + sp_libs,
+    datas=sp_data + [(str(root / folder), folder) for folder in ("ui", "assets", "licenses")],
     hiddenimports=hidden,
     excludes=[
         "scipy", "matplotlib", "pandas", "pytest", "IPython", "tkinter", "_tkinter", "PIL.ImageTk",
@@ -32,7 +37,7 @@ analysis = Analysis(
         # and their conversion-only dependencies in the pinned CPU wheel.
         "onnxruntime.tools", "onnxruntime.datasets", "onnxruntime.training", "onnxruntime.transformers",
         "onnxruntime.quantization", "onnxruntime.backend", "onnx", "torch", "sympy", "ml_dtypes",
-        "flatbuffers", "google.protobuf",
+        "flatbuffers", "google.protobuf", "ctranslate2.converters", "ctranslate2.specs",
         "PySide6", "PySide2", "PyQt6", "PyQt5", "qtpy", "cefpython3", "gi", "objc", "AppKit",
         "webview.platforms.android", "webview.platforms.cocoa", "webview.platforms.gtk",
         "webview.platforms.cef", "webview.platforms.qt", "pystray._darwin", "pystray._gtk",

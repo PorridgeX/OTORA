@@ -540,7 +540,8 @@ def verify_appearance(page, style, row):
     lyrics_tab = page.locator('[data-pref-tab="lyrics"]')
     visual_tab = page.get_by_role("tab", name="外观设置", exact=True)
     assert lyrics_tab.get_attribute("aria-selected") == "true"
-    weight = page.locator("#lyricWeight")
+    # Cue 13 is in English, while its neighbours are in Chinese.
+    weight = page.locator("#lyricWeightEn")
     blur = page.locator("#lyricBlur")
     glow = page.locator("#lyricGlow")
     pulse = page.locator("#ambientPulse")
@@ -609,7 +610,8 @@ def verify_appearance(page, style, row):
     page.locator("#resetPulse").click()
     assert pulse.input_value() == "125" and page.evaluate("cfg.ambientPulse===125")
     page.wait_for_function("normal => getComputedStyle($('#verses .at .word.lit')).filter===normal", arg=normal)
-    assert page.evaluate("cfg.lyricWeight===null && cfg.lyricSize===29 && cfg.lyricBlur===100")
+    assert page.evaluate("""cfg.lyricWeight===null && cfg.lyricWeightEn===null &&
+                         cfg.lyricWeightJa===null && cfg.lyricSize===29 && cfg.lyricBlur===100""")
     page.locator('#modal [data-act="cancel"]').click()
     assert abs(anchored(page, 13)["screenY"] - row["screenY"]) < 2
 

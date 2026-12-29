@@ -176,6 +176,19 @@ def launch(profile=None, paths=(), hook=None, *, render_cache=None, open_files=(
             api._bili.close()
 
 
+def verify_translation_runtime():
+    """Load the two native CPU extensions without opening a model or profile."""
+    import ctranslate2 as ct
+    import sentencepiece as sp
+
+    if ct.__version__ != "4.9.5" or sp.__version__ != "0.2.3":
+        raise RuntimeError("Install the translation runtimes pinned in requirements.txt.")
+    if not hasattr(ct, "Translator") or "int8" not in ct.get_supported_compute_types("cpu"):
+        raise RuntimeError("CTranslate2 CPU INT8 inference is unavailable.")
+    # Constructing a processor exercises the DLLs even without a downloaded tokenizer.
+    sp.SentencePieceProcessor()
+
+
 def verify_release():
     """Exercise the bundled CPU runtime, WebView and bridge without a live profile."""
     import tempfile
@@ -190,6 +203,7 @@ def verify_release():
     sample = np.array([0.25], dtype=np.float32)
     if not np.array_equal(ort.OrtValue.ortvalue_from_numpy(sample).numpy(), sample):
         return 1
+    verify_translation_runtime()
 
     passed = False
 
