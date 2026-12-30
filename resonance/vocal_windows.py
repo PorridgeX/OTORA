@@ -17,7 +17,7 @@ _WINDOW = np.hanning(_N + 1)[:-1].astype(np.float32)
 _RATE = 16000
 
 
-def _extract(session, stereo):
+def _extract(session, stereo, isolate=None):
     padded = np.pad(stereo, ((0, 0), (_N // 2, _N // 2)), mode="reflect")
     frames = sliding_window_view(padded, _N, axis=1)[:, ::_H]
     spectra = np.fft.rfft(frames * _WINDOW, axis=-1)[:, :, :_BINS]
@@ -25,7 +25,7 @@ def _extract(session, stereo):
     inputs[0, ::2] = spectra.real.swapaxes(1, 2)
     inputs[0, 1::2] = spectra.imag.swapaxes(1, 2)
     del spectra
-    y = session.run(None, {"input": inputs})[0][0]
+    y = isolate(inputs)[0] if isolate else session.run(None, {"input": inputs})[0][0]
     # The output is a complex vocal spectrum. Downmix before inverse STFT.
     mono = ((y[0] + y[2]) + 1j * (y[1] + y[3])) * (0.5 * 1.03)
     blocks = np.fft.irfft(mono.T, n=_N, axis=-1) * _WINDOW
@@ -61,7 +61,7 @@ def _pieces(path, active):
             buf = buf[:, _CORE:]
 
 
-def _vocals(model_path, path, active, windows):
+def _vocals(model_path, path, active, windows, isolate):
     # The CTC context needs the adjacent chunks. Advance the same resampler
     # through skipped sections with silence so fractional phases never drift.
     session = None
@@ -71,14 +71,15 @@ def _vocals(model_path, path, active, windows):
         if windows is not None and not any(i in windows for i in (index - 1, index, index + 1)):
             yield np.zeros(size, np.float32)
             continue
-        if session is None:
+        if session is None and isolate is None:
             session = _session(model_path)
             if not active():
                 return
-        yield _extract(session, stereo)[:size]
+        chunk = _extract(session, stereo, isolate) if isolate else _extract(session, stereo)
+        yield chunk[:size]
 
 
-def vocal_windows(model_path, audio_path, active, *, hop=320, windows=None):
+def vocal_windows(model_path, audio_path, active, *, hop=320, windows=None, isolate=None):
     """Yield (7 s mono float32 or None, valid 5 s centre frame count), in order.
 
     windows selects zero-based 5 s centres. None selects all. Every centre
@@ -89,7 +90,7 @@ def vocal_windows(model_path, audio_path, active, *, hop=320, windows=None):
     resample = av.AudioResampler(format="fltp", layout="mono", rate=_RATE, threads=1)
     wave = np.zeros(_RATE, np.float32)
     index = 0
-    for part in chain(_vocals(model_path, audio_path, active, windows), (None,)):
+    for part in chain(_vocals(model_path, audio_path, active, windows, isolate), (None,)):
         if not active():
             return
         frame = None

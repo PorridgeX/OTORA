@@ -113,7 +113,7 @@ def _query():
 
 
 class GpuMonitor:
-    """One query while visible, with hysteresis and a cooldown on unsupported drivers."""
+    """One shared query for visible effects and background work, with hysteresis."""
 
     def __init__(self, shutdown):
         self._shutdown = shutdown
@@ -141,8 +141,7 @@ class GpuMonitor:
             with _query() as sample:
                 busy, streak = False, 0
                 while not stop.wait(_INTERVAL) and not self._shutdown.is_set():
-                    # A suspended WebView may stop polling before its first
-                    # standby request. Let the next visible poll reopen PDH.
+                    # Stop when neither the WebView nor an analysis worker needs samples.
                     if time.monotonic() - self._last_poll > 4:
                         break
                     load = sample()

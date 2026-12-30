@@ -95,7 +95,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
   state = s;
   if (activity === activityRevision) syncActivity(s);
   if (cfg.pureListening && (!clockRunning(prev) || !clockRunning(s))) requestPaint(true);
-  if (!!prev?.gpuBusy !== !!s.gpuBusy && cfg.adaptiveGpu !== false) syncRenderBudget();
+  if (!!prev?.gpuBusy !== !!s.gpuBusy) syncRenderBudget();
   if (s.mini) syncMini(s.mini);
   const heartChanged = sameTrack && track && track.favorite !== s.track.favorite;
   const albumChanged = track?.albumKey !== s.track?.albumKey;
@@ -126,7 +126,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
   if (changed) {
     discardStagedScore();
     const previousWave = samples;
-    if (!track || !canMove()) samples = [];
+    if (!track || !canMove() || analysisPaused()) samples = [];
     localRequest = null;
     readingRequest = null;
     lyrics = track ? {status: 'reading'} : {};
@@ -144,6 +144,10 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
       changeTrack(track?.id, ready, localLyrics);
     $$('.song').forEach((el) => el.classList.toggle('current', +el.dataset.id === track?.id));
     if (surface.className && surface.className !== 'home') deckTrack();
+  }
+  if (track && !changed && !cfg.pureListening && prev?.analysisRevision !== s.analysisRevision) {
+    if (visual.buffered !== track.id) loadTrackWave(track.id);
+    resumeDeferredLyrics(track.id);
   }
   // A saved colour is available even before the cover has decoded. A tag
   // edit may also change the album without changing the playing track ID.

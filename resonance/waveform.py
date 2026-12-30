@@ -175,7 +175,7 @@ def _signature(path: Path) -> tuple[int, int]:
     return info.st_mtime_ns, info.st_size
 
 
-def _load(path: str, cache_dir: str, rms: bool, active=None) -> tuple[list[float], float | None]:
+def _load(path: str, cache_dir: str, rms: bool, active=None, defer=None) -> tuple[list[float], float | None]:
     try:
         if active is not None and not active():
             return [], None
@@ -191,6 +191,13 @@ def _load(path: str, cache_dir: str, rms: bool, active=None) -> tuple[list[float
             return [], None
         if cached is not None:
             return cached
+        if defer is not None:
+            current = active
+            def active():
+                return (current is None or current()) and not defer()
+
+            if not active():
+                return [], None
         peaks, bpm = _overview(audio, rms=rms, active=active)
         if not peaks or (active is not None and not active()) or _signature(audio) != signature:
             return [], None
@@ -212,11 +219,11 @@ def _load(path: str, cache_dir: str, rms: bool, active=None) -> tuple[list[float
         return [], None
 
 
-def waveform(path: str, cache_dir: str, *, rms=False, active=None) -> list[float]:
+def waveform(path: str, cache_dir: str, *, rms=False, active=None, defer=None) -> list[float]:
     """Return 640 peaks or normalized RMS values, [] if unavailable or cancelled."""
-    return _load(path, cache_dir, rms, active)[0]
+    return _load(path, cache_dir, rms, active, defer)[0]
 
 
-def waveform_with_bpm(path: str, cache_dir: str, *, active=None) -> tuple[list[float], float | None]:
+def waveform_with_bpm(path: str, cache_dir: str, *, active=None, defer=None) -> tuple[list[float], float | None]:
     """Return RMS and tempo from one decode, ([], None) if unavailable or cancelled."""
-    return _load(path, cache_dir, True, active)
+    return _load(path, cache_dir, True, active, defer)

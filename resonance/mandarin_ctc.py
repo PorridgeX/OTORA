@@ -568,7 +568,7 @@ def _restore(file, rows, duration, *, by_token=False):
 
 
 def recognize(folder, key, pack, track, rows, offset, active, progress, *, session=None,
-              japanese=False, exclude=(), guides=None):
+              japanese=False, exclude=(), guides=None, gpu=None):
     """Cache just timings and confidence, never audio, text or model activations."""
     from .lyric_credits import credit_indices
 
@@ -595,8 +595,10 @@ def recognize(folder, key, pack, track, rows, offset, active, progress, *, sessi
                 session["failed"] = True
             return None, {}
         progress("japanese" if japanese else "mandarin")
-        run = japanese_ctc.infer if japanese else infer
-        scores = run(files[0], track["path"], track["duration"], active, progress)
+        if japanese:
+            scores = japanese_ctc.acoustic_scores(files[0], track, active, progress, gpu=gpu, session=session)
+        else:
+            scores = infer(files[0], track["path"], track["duration"], active, progress)
         if scores is None or not active():
             if session is not None:
                 session["failed"] = True
@@ -620,7 +622,8 @@ def recognize(folder, key, pack, track, rows, offset, active, progress, *, sessi
     if active():
         if session is not None:
             session["completed"] = True
-        save_traces(file, starts, traces)
+        if not (session and session.get("gpu_fallback")):
+            save_traces(file, starts, traces)
     return starts, traces
 
 

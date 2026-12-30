@@ -94,7 +94,8 @@ def _candidates(doc):
 
 
 class LyricTranslation:
-    def __init__(self, home):
+    def __init__(self, home, *, defer=None):
+        self._defer = defer
         self.ja_pack = TranslationPack(home, "ja")
         self.en_pack = TranslationPack(home, "en")
         self._cache = Path(home) / "cache" / "lyric-translation" / "lines.sqlite3"
@@ -112,6 +113,7 @@ class LyricTranslation:
         return {"translations": []}
 
     def _translate(self, doc, settings, active):
+        defer = self._defer
         result = [""] * len(doc["lines"])
         if not active():
             return []
@@ -141,15 +143,16 @@ class LyricTranslation:
                         result[i] = value
                 else:
                     missing[key] = text
-            if not missing:
+            if not missing or (defer and defer()):
                 continue
             try:
                 files = pack.files()
-                if not files or not active():
+                if not files or not active() or (defer and defer()):
                     continue
                 from .local_translator import translate
 
-                values = translate(files, list(missing.values()), active)
+                running = (lambda: active() and not defer()) if defer else active
+                values = translate(files, list(missing.values()), running)
             except (OSError, ImportError, RuntimeError, TypeError, ValueError) as exc:
                 logger.warning("%s translation unavailable (%s)", lang, type(exc).__name__)
                 continue

@@ -84,10 +84,14 @@ def _verify(folder: Path, files) -> bool:
 
 
 def _copy_verified(source, stage, spec, progress=None):
+    return _write_verified(iter(lambda: source.read(256 * 1024), b""), stage, spec, progress)
+
+
+def _write_verified(chunks, stage, spec, progress=None):
     name, size, expected = spec
     count, digest = 0, hashlib.sha256()
     with (stage / name).open("xb") as dest:
-        while chunk := source.read(256 * 1024):
+        for chunk in chunks:
             count += len(chunk)
             if count > size:
                 return False

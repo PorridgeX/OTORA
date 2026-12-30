@@ -11,7 +11,18 @@ function resetFrameClock() {
   lastVsync = undefined;
 }
 const effectInterval = () => reduceGraphics() ? 76 : activityLevel === 'background' ? 50 : 32;
+function syncGpuPolicy() {
+  const label = $('#gpuPolicy');
+  if (!label) return;
+  const active = [];
+  if (reduceGraphics()) active.push(`限帧 ${cfg.adaptiveFps} FPS`);
+  if (analysisPaused()) active.push('自动分析已暂停');
+  if (visualsPaused()) active.push('背景和频谱已暂停');
+  label.hidden = !active.length;
+  label.textContent = active.length ? '高负载保护中 · ' + active.join(' · ') : '';
+}
 function syncRenderBudget() {
+  syncGpuPolicy();
   const reduced = reduceGraphics();
   resetFrameClock();
   syncListeningMode();
@@ -23,7 +34,7 @@ function syncRenderBudget() {
   }
   visual.settled = !!cfg.pureListening;
   canvasDirty = true;
-  if (!reduced && !cfg.pureListening) scheduleLyricPrep();
+  if (!reduced && !visualsPaused() && !cfg.pureListening) scheduleLyricPrep();
 }
 // Keep fractional deadlines across refreshes (e.g. 45 fps on a 144 Hz
 // display). Skip missed frames, never replay them or slow the audio clock.

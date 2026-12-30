@@ -25,24 +25,25 @@ class Traces(dict):
         self.english = frozenset(english)
 
 
-def infer(files, path, duration, active, progress, windows):
+def infer(files, path, duration, active, progress, windows, *, predict=None, isolate=None):
     if not 0 < duration <= 1200 or not active():
         return None
     model, dictionary, separator = files
     vocab = json.loads(dictionary.read_text(encoding="utf-8"))
     cols = [vocab["<pad>"], *(vocab[c.upper()] for c in _ALPHABET[1:])]
-    session = ctc._session(model)
+    session = None if predict else ctc._session(model)
     tolerance = max(.5, .02 * duration)
     scores = np.full((round((duration + tolerance) / _STEP) + 1, len(cols)), -24., np.float32)
     scores[:, 0] = 0
     written = 0
-    for wave, count in vocal_windows(separator, path, active, windows=windows):
+    for wave, count in vocal_windows(separator, path, active, windows=windows, isolate=isolate):
         if not active() or written + count > len(scores):
             return None
         if wave is not None and wave.var() > 1.e-10:
             # Normalize after isolating vocals. Drop the 1 s receptive-field context.
             x = (wave - wave.mean()) / np.sqrt(wave.var() + 1.e-7)
-            logits = session.run(None, {"input_values": x[None]})[0][0, 50:50 + count]
+            raw = predict(x[None]) if predict else session.run(None, {"input_values": x[None]})[0]
+            logits = raw[0, 50:50 + count]
             if logits.shape != (count, len(vocab)) or not np.isfinite(logits).all():
                 return None
             logits = logits - logits.max(axis=1, keepdims=True)
@@ -198,7 +199,7 @@ def recover_shift(track, rows, traces, session, active):
 
 
 def recognize(folder, key, pack, track, rows, english, offset, active, progress, base, *,
-              session=None, check_shift=False):
+              session=None, check_shift=False, gpu=None):
     duration = track["duration"]
     if not 0 < duration <= 1200:
         return base
@@ -241,7 +242,15 @@ def recognize(folder, key, pack, track, rows, english, offset, active, progress,
             return base
         progress("english")
         missing = windows - saved[0] if saved else windows
-        scores = infer(files, track["path"], duration, active, progress, missing)
+        args = files, track["path"], duration, active, progress, missing
+        scores = None
+        if gpu:
+            scores = gpu.try_infer(lambda predict, isolate: infer(*args, predict=predict, isolate=isolate),
+                                   active, separator=files[2])
+        if scores is None and active():
+            if gpu and session is not None:
+                session["gpu_fallback"] = True
+            scores = infer(*args)
         if scores is None or not active():
             if session is not None:
                 session["failed"] = True
@@ -259,5 +268,6 @@ def recognize(folder, key, pack, track, rows, english, offset, active, progress,
         return base
     if session is not None:
         session["completed"] = True
-    ctc.save_traces(file, starts, traces)
+    if not (session and session.get("gpu_fallback")):
+        ctc.save_traces(file, starts, traces)
     return starts, Traces(base[1], traces)

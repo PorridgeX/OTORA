@@ -27,6 +27,19 @@ async function fetchLyrics(p = {}) {
   scheduleLyricAlignment();
   scheduleOnlineLyrics();
 }
+function resumeDeferredLyrics(id) {
+  if (cfg.pureListening || track?.id !== id) return;
+  // Never close a picker or replace the editor's working copy on recovery.
+  if (analysisPaused() || lyricPickerOpen() || $('#mask:not([hidden]) .lyricEditor') ||
+      ['loading', 'reading'].includes(lyrics.status)) {
+    later('resumeLyrics', () => resumeDeferredLyrics(id), 500);
+    return;
+  }
+  if (!localRequest?.cloud) localRequest = null;
+  readingRequest = null;
+  if (lyrics.lines?.length) refreshAutomaticLyrics();
+  else fetchLyrics();
+}
 async function refreshAutomaticLyrics() {
   if (!track || !lyrics.lines?.length) return;
   if (lyrics.cached === false) {
@@ -156,6 +169,7 @@ function scheduleOnlineLyrics() {
 }
 const onlineHints = {
   reading: '正在读取本机歌词…',
+  deferred: 'GPU 负载较高，稍后自动匹配歌词',
   loading: '正在查找同步歌词和纯文本…',
   none: '没有找到匹配的歌词',
   offline: '暂时无法连接歌词服务',
@@ -390,10 +404,10 @@ function scheduleLyricPrep() {
   if (!track || lyricActivityLevel !== 'active' || lyricRetired ||
       visual.warming != null || document.hidden || !window.requestIdleCallback) return;
   scheduleLyricRetirement();
-  if (reduceGraphics()) return;
+  if (reduceGraphics() || visualsPaused()) return;
   visual.warming = requestIdleCallback(() => {
     visual.warming = null;
-    if (!track || document.hidden || lyricActivityLevel !== 'active' || reduceGraphics()) return;
+    if (!track || document.hidden || lyricActivityLevel !== 'active' || reduceGraphics() || visualsPaused()) return;
     if (lyrics.lines?.length && renderedLyrics !== lyrics) prepareLyricRows(lyrics);
     Artwork.backdrop();
     if (cfg.spectrum && !visual.fault && !(view === 'immersive' && cfg.lyricStyle === 'ambient')) {

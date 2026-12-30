@@ -9,7 +9,7 @@
 <p align="center">
   <strong><a href="https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe">下载 Windows x64 单文件版</a></strong>
   &nbsp;·&nbsp; <a href="docs/models.md">离线模型包</a>
-  &nbsp;·&nbsp; <a href="CHANGELOG.md">v0.5.1 更新说明</a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md">v0.6.0 更新说明</a>
   &nbsp;·&nbsp; <a href="docs/guide.md">使用指南</a>
   &nbsp;·&nbsp; <a href="docs/story.md">从 SONORA 到 OTORA</a>
 </p>
@@ -18,7 +18,15 @@
 
 把音乐文件夹拖进 **OTORA**，就能离线听歌，无需注册。在「随心听」里挑一张熟悉的封面，右侧的点阵随音乐跳动，底部的波形显示整首歌的起伏。想重听那段安静的间奏？试着把进度拖到波形变细的地方。
 
-## v0.5.1 · 纯净听歌模式
+## v0.6.0 · 让显卡帮忙对歌词
+
+第一次听一首英文歌，OTORA 可以用显卡分离人声，再听清每个词从哪里开始。日语歌也能加速，碰到漏掉的句子，还会用原来的模型再听一遍。点歌词页的魔棒，在 **「歌词调整 → GPU 加速」** 里按需[安装并开启](docs/models.md#日语和英语-gpu-加速)。
+
+在一台 RTX 5060 Ti 上，九首歌首次对齐的总用时从 **4 分 26 秒缩短到 1 分 9 秒**。[查看实测结果](docs/gpu-performance.md)
+
+打游戏时把歌词留在副屏，显卡忙起来，OTORA 会暂停自动分析、动态背景和频谱，歌词照常滚动。回到桌面，负载降下来就会自动恢复。可以在 **「偏好设置 → 常规 → 性能」** 分别调整。
+
+## 纯净听歌模式
 
 写东西或玩游戏时，只想在后台放歌？打开 **「偏好设置 → 常规 → 播放模式」** 里的[纯净听歌模式](docs/guide.md#渲染与内存)。动效和频谱停下来，波形换成直线进度条，自动搜词、对齐和翻译也会暂停。
 
@@ -156,7 +164,7 @@
 
 最早的 SONORA 装在另一台电脑上。后来，一个源码压缩包把它带了过来。一首《世末歌者》、一份不会滚动的歌词，又让我们开始研究歌手究竟在哪儿换气。
 
-**[从头读《等下一句滚上来》](docs/story.md)**　·　**[接着读 0.5.1 的故事](docs/story.md#把灯关了歌还在唱)**　·　[一整桶月光](docs/story.md#一整桶月光)
+**[从头读《等下一句滚上来》](docs/story.md)**　·　**[接着读 0.6.0 的故事](docs/story.md#副屏上的那首歌)**　·　[一整桶月光](docs/story.md#一整桶月光)
 
 ## 开始使用
 

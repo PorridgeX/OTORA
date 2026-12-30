@@ -7,6 +7,8 @@
 | CPython 3.11.0 | Python 运行时，见 `Python-3.11.0-LICENSE.txt`。内置 SQLite 采用[公有领域声明](https://sqlite.org/copyright.html)。 |
 | NumPy | 数值运算和频谱分析。BSD 等多种许可，OpenBLAS 及相关运行库声明见 `numpy/LICENSE.txt`。 |
 | ONNX Runtime 1.32.0 | 本机 CPU 推理，MIT。原始许可、第三方声明及隐私说明见 `onnxruntime/`。 |
+| [ONNX Runtime DirectML 1.24.4](https://pypi.org/project/onnxruntime-directml/1.24.4/) | 可选的 Windows x64 GPU 运行库。安装时从原始 wheel 一并提取 LICENSE 和 ThirdPartyNotices.txt，随运行库保存在 `models/directml-v1.24.4/`。 |
+| 日语和英语 GPU 加速包 | 使用 [Japanese HuBERT](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc/tree/1ec4eb3c45b2a1cafb7c477d447df34ca03070f2) 和 [Wav2Vec2](https://huggingface.co/facebook/wav2vec2-base-960h/tree/22aad52d435eb6dbaf354bdad9b0da84ce7d6156) 的原始 FP32 权重。OTORA 生成固定窗口的 ONNX 图，权重按需下载。Apache-2.0 许可全文见 `packaging/LICENSE.APACHE`。 |
 | FlatBuffers 26.12.11、Protobuf 7.37.1 | ONNX Runtime 的 Python 环境依赖。许可分别见 `flatbuffers/LICENSE`（Apache-2.0）和 `protobuf/LICENSE`（BSD-3-Clause）。 |
 | [URKTV 普通话演唱对齐模型](https://huggingface.co/urktv/urktv-align-cmn/tree/ee05aaa53f0c1991adf97294d6ca0dd535539dd4) | 按需下载的小型 int8 模型及词表，用于普通话歌词对齐。Apache-2.0 许可和上游改动说明见 `urktv-align-cmn/LICENSE`、`urktv-align-cmn/NOTICE`。 |
 | [Japanese HuBERT phoneme CTC](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc) | 日语包按需下载 [charsiu-js 的 INT8 ONNX 转换版](https://huggingface.co/mnaoizyyy/charsiu-js-models/tree/d22b7e9b99d5fb2bed3e10fa8014917c2a4403dd/japanese-hubert-base-phoneme-ctc)，该权重及音素表采用 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)，许可全文见 `packaging/LICENSE.APACHE`。 |

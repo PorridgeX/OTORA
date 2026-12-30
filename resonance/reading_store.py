@@ -79,9 +79,9 @@ def _write(path, rows):
 
 
 class ReadingStore:
-    def __init__(self, home):
+    def __init__(self, home, *, cache=None):
         self.folder = Path(home) / "lyric-readings"
-        self.cache = Path(home) / "cache" / "japanese-readings"
+        self.cache = (cache or Path(home) / "cache") / "japanese-readings"
 
     def manual(self, key):
         try:

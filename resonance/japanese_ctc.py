@@ -16,18 +16,34 @@ _PHONES = ("PAD", "UNK", "SOS", "EOS", "a", "i", "u", "e", "o", "I", "U", "k", "
 _ID = {symbol: i for i, symbol in enumerate(_PHONES)}
 
 
-def infer(file, path, duration, active=lambda: True, progress=lambda _: None):
+def acoustic_scores(file, track, active, progress=lambda _: None, *, gpu=None, session=None):
+    args = file, track["path"], track["duration"], active, progress
+    if gpu:
+        scores = gpu.try_infer(lambda predict, _: infer(*args, predict=predict), active)
+        if scores is not None:
+            return scores
+        if session is not None:
+            session["gpu_fallback"] = True
+    return infer(*args) if active() else None
+
+
+def infer(file, path, duration, active=lambda: True, progress=lambda _: None, *, predict=None, windows=None):
     """16 kHz mono, original amplitude. Discard one second of context on each side."""
     if not 0 < duration <= 1200 or not active():
         return None
-    session = ctc._session(file)
+    session = None if predict else ctc._session(file)
     tolerance = max(.5, .02 * duration)
     scores = np.empty((round((duration + tolerance) / _STEP) + 1, len(_ID)), np.float32)
     written = 0
-    for wave, count in ctc.audio_windows(path, active, hop=320):
+    for index, (wave, count) in enumerate(ctc.audio_windows(path, active, hop=320)):
         if written + count > len(scores):
             return None
-        logits = session.run(["logits"], {"input_values": wave[None]})[0][0, 50:50 + count]
+        if windows is not None and index not in windows:
+            scores[written:written + count] = 0
+            written += count
+            continue
+        raw = predict(wave[None]) if predict else session.run(["logits"], {"input_values": wave[None]})[0]
+        logits = raw[0, 50:50 + count]
         if logits.shape != (count, len(_ID)) or not np.isfinite(logits).all():
             return None
         logits = logits - logits.max(axis=1, keepdims=True)
@@ -136,3 +152,29 @@ def locate(scores, dictionary, lines, duration, *, offset=None, skip=(), active=
         if aligned is not None:
             traces[i] = _units(target, *aligned, a * _STEP + .0125 + offset)
     return None, ctc._calibrate(lines, traces)
+
+
+def recover_missing(pack, track, lines, traces, words, offset, bands, active):
+    """Recheck only credible Japanese cues that ended up with no word timing."""
+    targets = {i for i, (times, quality) in traces.items()
+               if not words[i] and not lines[i].get("words") and i not in getattr(traces, "english", ())
+               and len(times) >= 2 and ctc._credible(quality)}
+    if not targets or not active():
+        return words, 0
+    duration = track["duration"]
+    windows = set()
+    for i in targets:
+        start = lines[i]["start"] - offset
+        end = min(duration, lines[i]["end"] - offset, start + 30)
+        if i + 1 < len(lines):
+            end = min(end, lines[i + 1]["start"] - offset)
+        windows.update(range(max(0, int((start - .24) // 5)), int(np.ceil(end / 5))))
+    files = pack.files()
+    if not files or not windows or not active():
+        return words, 0
+    scores = infer(files[0], track["path"], duration, active, windows=windows)
+    if scores is None or not active():
+        return words, 0
+    _, retry = locate(scores, files[0].parent, lines, duration, offset=offset,
+                      skip=set(range(len(lines))) - targets, active=active)
+    return ctc.overlay(lines, retry, words, duration, offset, bands=bands)

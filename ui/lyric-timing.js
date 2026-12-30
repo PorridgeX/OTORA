@@ -77,13 +77,14 @@ function cueSwitch(name, label, note) {
   return toggle(name, `<span><strong>${label}</strong><small>${pureLocked(name) ? pureHint : note}</small></span>`);
 }
 // Downloads outlive the dialog. Each language has its own timer and switch.
-function lyricPack(language, size, detail, translation = false) {
+function lyricPack(language, size, detail, type = 'speech') {
+  const translation = type === 'translation', gpu = type === 'gpu';
   let pack, pending = false;
-  const name = translation ? (language === 'japanese' ? '日译中' : '英译中') : recognitionLanguages[language] + '歌声识别';
-  const key = language + (translation ? 'Translation' : '');
+  const name = translation ? (language === 'japanese' ? '日译中' : '英译中') : recognitionLanguages[language] + (gpu ? ' GPU 加速' : '歌声识别');
+  const key = language + (translation ? 'Translation' : gpu ? 'Gpu' : '');
   const suffix = key[0].toUpperCase() + key.slice(1);
   const id = 'cue' + suffix, download = 'download' + suffix;
-  const field = translation ? key : language + 'Timing', op = key + 'Pack';
+  const field = translation || gpu ? key : language + 'Timing', op = key + 'Pack';
   const supported = () => typeof cfg[field] === 'boolean';
   // The final verification can take a moment after all bytes arrive.
   const percent = () => Math.min(99, Math.round(clamp(pack?.progress || 0) * 100));
@@ -92,7 +93,7 @@ function lyricPack(language, size, detail, translation = false) {
     : `${detail}下载约 ${size}。${pack?.error || ''}`;
   function setting(checking = false) {
     if (pureLocked(field)) return cueSwitch(field, name, pureHint);
-    if (pack?.installed) return cueSwitch(field, name, detail);
+    if (pack?.installed) return cueSwitch(field, name, pack.fallback ? '此次启动中 GPU 不可用，已自动改用 CPU。' : detail);
     const disabled = checking || pack?.busy || !pack;
     return `<div class="switch cuePack">
       <span><strong>${name}</strong><small id="${id}Info">${esc(hint())}</small></span>
@@ -129,7 +130,7 @@ function lyricPack(language, size, detail, translation = false) {
     if (pack?.busy) later(op, () => read(), 650);
     else if (downloading && pack?.installed) {
       if (translation) return refreshLocalTranslations();
-      if (language === 'japanese') readingPackInstalled();
+      if (field === 'japaneseTiming') readingPackInstalled();
       if (cfg[field] && !lyricPickerOpen() && !$('#mask:not([hidden]) .lyricEditor'))
         await refreshAutomaticLyrics();
     }
@@ -149,9 +150,13 @@ const recognitionPacks = [
   lyricPack('japanese', '130 MiB', '对照人声逐行逐字对齐，并判断多音词的读法。关闭识别后仍可用词典显示平假名和罗马音。'),
   lyricPack('english', '139 MiB', '分离人声后对齐英文歌词。中文和日语歌中的英文句子也会自动使用英语包。未安装或关闭时使用基础对齐。'),
 ];
+const gpuPacks = [
+  lyricPack('japanese', '360 MiB', '配合日语歌声识别包，使用显卡对齐日语歌词。', 'gpu'),
+  lyricPack('english', '360 MiB', '配合英语歌声识别包，使用显卡分离人声并对齐英文歌词。', 'gpu'),
+];
 const translationPacks = [
-  lyricPack('japanese', '80 MiB', '把日语歌词翻译为中文。', true),
-  lyricPack('english', '79 MiB', '把英语歌词翻译为中文。', true),
+  lyricPack('japanese', '80 MiB', '把日语歌词翻译为中文。', 'translation'),
+  lyricPack('english', '79 MiB', '把英语歌词翻译为中文。', 'translation'),
 ];
 function translationSettings() {
   const packs = translationPacks.map(pack => pack.row()).join('');
@@ -379,6 +384,7 @@ actions.alignLyrics = opener => {
       ${cueLink('cueSources', 'file-music', '歌词来源')}
     </section>` : '';
   const packs = recognitionPacks.map(pack => pack.row()).join('');
+  const acceleration = gpuPacks.map(pack => pack.row()).join('');
   cuePage('歌词调整', `
     ${song}
     <section aria-label="全部歌曲">
@@ -396,6 +402,12 @@ actions.alignLyrics = opener => {
       <p class="cuePackNote">下载后默认启用，可单独关闭。播放器根据歌词原文选择语言，在本机对齐，不上传音频或歌词。</p>
       ${packs}
     </section>` : ''}
+    ${acceleration ? `<section aria-label="GPU 加速">
+      <h3>GPU 加速</h3>
+      <p class="cuePackNote">可选，下载后手动开启。首次额外下载约 24 MiB 的共享 DirectML 运行库。显卡不可用时自动切回 CPU。</p>
+      <p class="cuePackNote">仅影响新分析的歌曲，保留已有缓存和手动校正。使用全精度模型，个别字的时间可能与原模型不同。</p>
+      ${acceleration}
+    </section>` : ''}
     ${translationSettings()}`, 'cueSettings');
   const form = $('#form');
   form.opener = opener;
@@ -403,7 +415,7 @@ actions.alignLyrics = opener => {
   bindDeepseek();
   syncCreditSwitch();
   if (cfg.pureListening) lockListeningSettings(form);
-  else for (const pack of [...recognitionPacks, ...translationPacks]) pack.read();
+  else for (const pack of [...recognitionPacks, ...gpuPacks, ...translationPacks]) pack.read();
   syncCueSettings();
   if (opener?.fromLyrics !== undefined) {
     cuePageBack('歌词设置', () => {

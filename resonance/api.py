@@ -30,7 +30,8 @@ from .windows_gpu import GpuMonitor
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ROOT / "assets" / "scenes"
-_RECOGNITION_PACKS = {"mandarinPack": "pack", "japanesePack": "japanese_pack", "englishPack": "english_pack"}
+_RECOGNITION_PACKS = {"mandarinPack": "pack", "japanesePack": "japanese_pack", "englishPack": "english_pack",
+                      "japaneseGpuPack": "japanese_gpu", "englishGpuPack": "english_gpu"}
 _TRANSLATION_FIELDS = {"japaneseTranslation": "ja_pack", "englishTranslation": "en_pack"}
 _TRANSLATION_PACKS = {field + "Pack": name for field, name in _TRANSLATION_FIELDS.items()}
 
@@ -48,7 +49,7 @@ class DesktopAPI:
         self._lib = Library(str(home))
         self._online = OnlineLyrics(self._home)
         self._timing = LyricTiming(self._home)
-        self._translation = LyricTranslation(self._home)
+        self._translation = LyricTranslation(self._home, defer=self._analysis_deferred)
         self._cloud = CloudLyrics(self._home)
         self._credits = CreditReview(self._home)
         self._window = None
@@ -75,7 +76,10 @@ class DesktopAPI:
         if not self._cloud.secret.exists():
             self._player.settings["deepseekTranslation"] = False
         self._gpu = GpuMonitor(self._player.dead)
-        self._prefetch = LyricPrefetch(self._player, self._timing, self._online, self._scenes)
+        self._analysis_waiting = threading.Event()
+        self._analysis_revision = 0
+        self._prefetch = LyricPrefetch(self._player, self._timing, self._online, self._scenes,
+                                       defer=self._hold_analysis)
         self._bili = BiliOnline(self._home, self._lib, self._player, self._index_download)
         self._portraits = ArtistPortraits(self._home, effective(self._player.settings).get("artistPhotos", False))
 
@@ -236,11 +240,28 @@ class DesktopAPI:
             return self._placement.action(action)
         return self._window_state()
 
+    def _hold_analysis(self):
+        # The prefetch thread and long decodes renew the monitor even if
+        # WebView2 stops polling in the tray. status() only reads a sample.
+        return bool(self._placement and not self._pure and self._player.settings.get("deferAnalysis")
+                    and self._gpu.status(True))
+
+    def _analysis_deferred(self):
+        if not self._hold_analysis():
+            return False
+        # The renderer may miss BOTH pressure edges while minimized. Notify
+        # it once on recovery, and only when actual foreground work was held.
+        self._analysis_waiting.set()
+        return True
+
     def _window_state(self):
         if self._placement:
             mode = self._placement.status()
             visible = not (mode.get("hidden") or mode.get("minimized"))
-            watch = visible and not self._pure and self._player.settings.get("adaptiveGpu", True)
+            options = self._player.settings
+            render = visible and (options.get("adaptiveGpu", True) or options.get("pauseVisuals"))
+            analysis = options.get("deferAnalysis", False) and (visible or self._player._wanted or self._lyric_job)
+            watch = not self._pure and bool(render or analysis)
             return dict(mode, gpuBusy=self._gpu.status(watch))
         return {"maximized": False, "fullscreen": False, "gpuBusy": False}
 
@@ -260,10 +281,21 @@ class DesktopAPI:
         return self._player.settings.get("pureListening") is True
 
     def _status(self, *, meters=True):
-        state = dict(self._player.status(meters=meters and not self._pure), scan=self._task, masterVolume=self._player.settings.get("volume"),
-                     mini=self._mini.status() if self._mini else None, **self._window_state())
+        mode = self._window_state()
+        options = self._player.settings
+        busy = mode.get("gpuBusy", False)
+        frozen = busy and options.get("pauseVisuals")
+        held = busy and options.get("deferAnalysis")
+        if self._analysis_waiting.is_set() and not held:
+            self._analysis_waiting.clear()
+            self._analysis_revision += 1
+            self._lyric_revision += 1
+        state = dict(self._player.status(meters=meters and not self._pure and not frozen),
+                     scan=self._task, masterVolume=options.get("volume"), analysisRevision=self._analysis_revision,
+                     mini=self._mini.status() if self._mini else None, **mode)
         job = self._lyric_job
-        if not self._pure and job and job["phase"] and state["track"] and state["track"]["id"] == job["id"]:
+        if (not self._pure and not held and job and job["phase"]
+                and state["track"] and state["track"]["id"] == job["id"]):
             state["lyricJob"] = job.copy()
         return state
 
@@ -346,13 +378,13 @@ class DesktopAPI:
 
         if op == "japaneseVoices":
             def listening():
-                return (current() and player.settings["japaneseTiming"]
+                return (current() and not self._analysis_deferred() and player.settings["japaneseTiming"]
                         and player.settings["japaneseReading"] != "off")
 
             if not listening() or doc.get("analysisKey"):
                 return None
             with self._prefetch.foreground():
-                return self._timing.check_voices(lib.get(id), doc, listening)
+                return self._timing.check_voices(lib.get(id), doc, listening, settings=player.settings)
         guide = self._timing.readings(doc)
         if op == "saveJapaneseReadings":
             if not current() or not guide["installed"] or not guide["japanese"]:
@@ -370,7 +402,7 @@ class DesktopAPI:
         track = lib.get(id) if type(id) is int else None
         retry = p.get("action") == "rematch"
         automatic = p.get("action") == "auto" or retry
-        if self._pure and automatic:
+        if automatic and (self._pure or self._analysis_deferred()):
             return None
         if self._pure and p.get("action") in ("estimate", "words"):
             raise ValueError(LOCK_MESSAGE)
@@ -394,6 +426,7 @@ class DesktopAPI:
                 current = player.notes.get(str(id), {})
                 return ((not self._pure or p.get("action") in ("save", "reset"))
                         and not player.dead.is_set() and player.cur and player.cur["id"] == id
+                        and (not automatic or not self._analysis_deferred())
                         and same_source(current)
                         and (current.get("offset") or 0) == (offset or 0)
                         and (not retry or (player.settings["onlineLyrics"] and not override
@@ -469,14 +502,19 @@ class DesktopAPI:
             with player.lock:
                 current = player.notes.get(str(id), {})
                 return (not self._pure and player.cur and player.cur["id"] == id
+                        and (manual or not self._analysis_deferred())
                         and current.get("file") == override
                         and (current.get("preferOnline") is True) == preferred
                         and (refresh or choice is not None or player.settings["onlineLyrics"]))
 
+        if not manual and self._analysis_deferred():
+            return {"status": "deferred"}
         with self._prefetch.foreground(), self._lyric_progress(id) as progress:
             result = self._online.lookup(track, refresh=refresh, choice=choice,
                                          plain=p.get("plain") is True, query=p.get("query") if refresh else None,
                                          active=active, progress=progress)
+        if not manual and not result.get("lyrics") and self._analysis_deferred():
+            return {"status": "deferred"}
         if result.get("lyrics"):
             if manual and choice is not None and result.get("cached") is not False:
                 with player.lock:
@@ -530,6 +568,9 @@ class DesktopAPI:
         doc = self._timing.apply(track, source, settings.get("file"), options)
         if not self._pure:
             self._timing.reading_revision(track, doc, settings.get("offset"))
+        if (doc.get("analysisKey") or doc.get("rematchKey")) and self._analysis_deferred():
+            doc.pop("analysisKey", None)
+            doc.pop("rematchKey", None)
         if doc.get("analysisKey") and doc["analysisKey"] == self._prefetch.analyzing_key:
             doc["prefetching"] = True
         can_search = can_search and not self._pure
@@ -550,6 +591,7 @@ class DesktopAPI:
             player.update(p)
             if "pureListening" in p:
                 self._prefetch.invalidate()
+                self._analysis_waiting.clear()
             if "pureListening" in p or p.get("translations") is False:
                 self._cloud.revision += 1
             if {"pureListening", *TIMING_OPTIONS, "hideLyricCredits", "deepseekCredits",
@@ -579,8 +621,10 @@ class DesktopAPI:
                 if track.get("online"):
                     if is_buffering(Path(track["path"])):
                         return []
-                    return waveform(track["path"], str(Path(track["path"]).parent / "wave"), rms=True, active=active)
-                samples, bpm = waveform_with_bpm(track["path"], str(self._home / "wave"), active=active)
+                    return waveform(track["path"], str(Path(track["path"]).parent / "wave"), rms=True, active=active,
+                                    defer=self._analysis_deferred)
+                samples, bpm = waveform_with_bpm(track["path"], str(self._home / "wave"), active=active,
+                                                 defer=self._analysis_deferred)
                 return {"samples": samples, "bpm": bpm} if p.get("withTempo") else samples
             return []
 

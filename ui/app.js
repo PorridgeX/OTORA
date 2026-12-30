@@ -83,6 +83,8 @@ const trackDuration = () => track?.duration || state?.duration || 0;
 const playRequested = s => s?.playRequested ?? !!s?.playing;
 const clockRunning = s => !!(s?.playing || s?.fadingOut);
 const reduceGraphics = () => cfg.adaptiveGpu !== false && !!state?.gpuBusy;
+const visualsPaused = () => !!cfg.pauseVisuals && !!state?.gpuBusy;
+const analysisPaused = () => !!cfg.deferAnalysis && !!state?.gpuBusy;
 const playbackTime = (now) =>
   Math.min(
     trackDuration() || 1e9,
@@ -665,7 +667,7 @@ function syncTheme() {
 async function configure(p) {
   if (Object.keys(p).some(pureLocked)) return;
   Object.assign(cfg, p);
-  if ('adaptiveGpu' in p || 'adaptiveFps' in p || 'pureListening' in p) syncRenderBudget();
+  if (['adaptiveGpu','adaptiveFps','pauseVisuals','deferAnalysis','pureListening'].some(k => k in p)) syncRenderBudget();
   syncTheme();
   await api('config', p);
   if ('shuffle' in p) {
@@ -1985,7 +1987,7 @@ async function boot() {
   cfg.hideLyricCredits ??= true;
   summary = init.summary;
   state = init.state;
-  if (cfg.pureListening || reduceGraphics()) syncRenderBudget();
+  if (cfg.pureListening || state.gpuBusy) syncRenderBudget();
   buildChrome();
   syncTheme();
   applyStatus(init.state);
@@ -2014,7 +2016,12 @@ function paintLight(now) {
   const strength = cfg.motion ? cfg.ambientPulse / 100 : 0;
   const richness = cfg.ambientRichness / 100;
   // A seek can temporarily stop the decoder without a pause request.
-  const reduced = reduceGraphics(), live = !!cfg.motion && playRequested(state);
+  const frozen = visualsPaused();
+  // Leave the last complete image on screen. A cover swap still gets one
+  // frame of its own, even if the game outlasts the entire album.
+  if (frozen && !visual.primeLight && visual.light.samples === Artwork.pixels &&
+      visual.lastRichness === richness && lightCanvas.style.opacity === '0.9') return true;
+  const reduced = reduceGraphics(), live = !frozen && !!cfg.motion && playRequested(state);
   if (!visual.primeLight && !canvasDirty && visual.settled &&
       ambientAtRest(visual.light, live, strength)) return true;
   // Opening primes the light synchronously. The following animation frame
@@ -2033,7 +2040,7 @@ function paintLight(now) {
   visual.lastRichness = richness;
   visual.lastReduced = reduced;
   try {
-    const settled = visual.light.render(cfg.motion ? now / 1000 : 0,
+    const settled = visual.light.render(cfg.motion && !frozen ? now / 1000 : 0,
       live ? state.spectrum : null, live ? state.peak : 0, Artwork.pixels, visual.primeLight, strength, richness, reduced);
     syncAmbientShade(lightCanvas, visual.light.rest);
     visual.lightPrimed = visual.primeLight && { motion: cfg.motion, live, pixels: Artwork.pixels, settled };
@@ -2090,12 +2097,16 @@ function paintMeter(ctx, w, h, levels, color) {
 function audioPaint(now, position) {
   const full = view === 'immersive';
   if (full && cfg.lyricStyle === 'ambient') {
-    visual.settled = paintLight(now);
+    visual.settled = paintLight(now) || visualsPaused();
     return;
   }
   // Spectrum samples arrive every 75 ms. Smooth between them at ~30 fps,
   // even on high-refresh monitors, and leave static canvases untouched.
   const reduced = reduceGraphics();
+  if (visualsPaused() && cfg.spectrum) {
+    visual.settled = true;
+    return;
+  }
   if (!canvasDirty && (!cfg.spectrum || !cfg.motion || now - visual.last < effectInterval())) return;
   const el = full ? $('#field') : $('#meter');
   if (!el) return;
@@ -2132,7 +2143,7 @@ function audioPaint(now, position) {
   let settled = true;
   for (let k = 0; k < 64; k++) {
     const target = live
-      ? Math.min(1, (state.spectrum[k] || 0) * 1.35)
+      ? Math.min(1, (state.spectrum?.[k] || 0) * 1.35)
       : samples.length
         ? Math.pow(samples[(k * 7 + 13) % samples.length], 2.5) * 0.8
         : 0.13;

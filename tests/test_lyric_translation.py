@@ -42,6 +42,17 @@ class LyricTranslationTests(unittest.TestCase):
     def apply(self, doc, **settings):
         return self.worker.apply(doc, settings, self.active)["translations"]
 
+    def test_high_load_reads_cache_but_does_not_run_missing_lines(self):
+        self.assertEqual(self.apply(_doc("The first light")), ["英0"])
+        self.translate.reset_mock()
+        self.worker._defer = lambda: True
+        doc = _doc("The first light", "Another day")
+        self.assertEqual(self.apply(doc), ["英0", ""])
+        self.translate.assert_not_called()
+        self.worker._defer = lambda: False
+        self.assertEqual(self.apply(doc), ["英0", "英0"])
+        self.translate.assert_called_once()
+
     def test_mixed_song_preserves_indices_translations_credits_and_source_text(self):
         doc = _doc("Live with us", "  雲の向こう  ", "云后有光", "", "Oh, yeah!", "雲の向こう",
                    "I see the rain", "青い空", "Oh, yeah!", "kimi no na wa", "あ" * 241)

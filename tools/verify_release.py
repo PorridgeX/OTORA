@@ -77,8 +77,16 @@ def verify(exe: Path):
     ]
     if missing:
         raise ValueError("Missing bundled runtime files: " + ", ".join(missing))
-    forbidden = {"model.bin", "shared_vocabulary.json", "onnxruntime.dll"}
-    if any(path.endswith((".onnx", ".spm")) or path.rsplit("/", 1)[-1] in forbidden for path in paths):
+    forbidden = {"model.bin", "shared_vocabulary.json", "onnxruntime.dll", "directml.dll"}
+    # The two small topology files have external, separately downloaded FP32
+    # weights. Never allow arbitrary models or optional native libraries here.
+    graphs = {"assets/gpu/ja.onnx", "assets/gpu/en.onnx"}
+    for name in graphs:
+        expected = (Path(__file__).resolve().parents[1] / name).read_bytes()
+        if len(expected) > 65536 or name not in paths or archive.extract(paths[name]) != expected:
+            raise ValueError("Missing or mismatched GPU graph: " + name)
+    if any(path.endswith((".onnx", ".safetensors", ".spm")) or path.rsplit("/", 1)[-1] in forbidden
+           for path in paths.keys() - graphs):
         raise ValueError("Unexpected model weights or duplicate ONNX Runtime engine")
     if "otoraw" not in archive.toc or archive.toc["otoraw"][-1] != PKG_ITEM_PYSOURCE:
         raise ValueError("Missing OTORA entry point")

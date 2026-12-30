@@ -50,7 +50,7 @@ async function changeLyricPreference({name, checked}) {
     if (cfg[name] === checked) await refreshLocalTranslations();
     return;
   }
-  if (name === 'autoAlignLyrics' || name === 'audioWordTiming' || recognitionPacks.some(p => p.field === name)) {
+  if (name === 'autoAlignLyrics' || name === 'audioWordTiming' || [...recognitionPacks, ...gpuPacks].some(p => p.field === name)) {
     await configure({[name]: checked});
     if (cfg[name] === checked) await refreshAutomaticLyrics();
   }
@@ -147,11 +147,16 @@ function generalPreferences() {
   ${toggle('tray', '点击关闭时收起到系统托盘')}
   ${miniSettings()}
   <div class="subhead">性能</div>
-  ${toggle('adaptiveGpu', '其他应用占用大量 GPU 时降低渲染负载')}
+  ${toggle('adaptiveGpu', '高负载时限制帧率')}
   <div class="lyricInkChoice">
     ${select('adaptiveFps', '高负载时帧率上限', {30:'30 FPS',45:'45 FPS',60:'60 FPS'}, cfg.adaptiveFps)}
   </div>
-  <small class="lyricPolicy">游戏等应用持续占用 GPU 时，即使播放器在前台也会限帧。歌词优先刷新，背景和频谱降低帧率。负载回落后自动解除限制。</small>
+  <small class="lyricPolicy">游戏等应用持续占用 GPU 时生效，播放器在前台或副屏也适用。负载回落后自动恢复。</small>
+  ${toggle('deferAnalysis', '高负载时暂停自动分析')}
+  <small class="lyricPolicy">暂缓歌词匹配、CPU 和 GPU 对齐、离线翻译、波形与节拍分析，以及接下来几首歌的预处理。已有歌词和缓存照常使用。</small>
+  ${toggle('pauseVisuals', '高负载时暂停动态背景和频谱')}
+  <small class="lyricPolicy">保留封面和静态背景，歌词与播放进度继续同步。</small>
+  <small class="lyricPolicy" id="gpuPolicy" role="status" hidden></small>
   <div class="subhead">文件关联<span class="spacer"></span>${label('defaultPlayer', 'file-audio', '设为默认播放器')}</div>
   <small class="lyricPolicy">在 Windows「默认应用」中选择用 OTORA 打开 MP3、FLAC、WAV 等格式。双击歌曲即可插播，播完接回原队列。</small>
   <div class="subhead">音乐库<span class="spacer"></span>${label('import', 'folder', '曲库管理')}</div>
@@ -160,7 +165,7 @@ function generalPreferences() {
   <details><summary>${icon('keyboard', 17)}快捷键</summary>
     <p>空格 播放或暂停　 ← / → 快进退 5 秒　 Ctrl + ← / → 切歌<br>Ctrl + K 搜索　Ctrl + O 导入　L / F 展开或收起歌词　Q 队列<br>A 选段循环　M 静音　F11 切换全屏　Esc 退出全屏或返回</p>
   </details>
-  <small class="version">OTORA　/　0.5.1　 ·　 音乐播放器</small>`;
+  <small class="version">OTORA　/　0.6.0　 ·　 音乐播放器</small>`;
 }
 
 function playbackPreferences() {
@@ -245,11 +250,11 @@ function previewAmbient(panel, restoring = false) {
     if (!visible || (last && !renderDue(now))) return;
     const pixels = Artwork.pixels || sample;
     const pulse = cfg.motion && cfg.spectrum ? cfg.ambientPulse / 100 : 0;
-    const live = !!cfg.motion && !!cfg.spectrum && playRequested(state);
+    const live = !visualsPaused() && !!cfg.motion && !!cfg.spectrum && playRequested(state);
     const limited = reduceGraphics();
     if (pixels === light.samples && richness === cfg.ambientRichness && strength === pulse &&
         reduced === limited && wasLive === live &&
-        ((settled && ambientAtRest(light, live, pulse)) || now - last < (limited ? 125 : 45))) return;
+        (visualsPaused() || (settled && ambientAtRest(light, live, pulse)) || now - last < (limited ? 125 : 45))) return;
     if (!last || pixels !== light.samples) caption.textContent = Artwork.pixels ? '封面预览' : '示例配色';
     strength = pulse;
     reduced = limited;
@@ -404,6 +409,7 @@ function preferences(initial = 'general', popover = initial === 'lyrics' && view
   };
   const cap = $('#pref-general [name="adaptiveFps"]');
   cap.disabled = !cfg.adaptiveGpu;
+  syncGpuPolicy();
   lockListeningSettings($('#form'));
   $('#pref-general').onchange = ({target: el}) => {
     if (el.name === 'pureListening') return setPureListening(el);

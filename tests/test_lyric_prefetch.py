@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from resonance.api import DesktopAPI
 from resonance.library import Library
@@ -54,6 +54,77 @@ class PrefetchTests(unittest.TestCase):
     def run_steps(self, n=5):
         for _ in range(n):
             self.warm.step()
+
+    def test_gpu_pressure_holds_only_uncached_work_and_resumes_while_minimized(self):
+        self.api._placement = Mock()
+        self.api._placement.status.return_value = {"minimized": True}
+        call = self.api._call
+        call("config", {"adaptiveGpu": False, "pauseVisuals": False, "deferAnalysis": True})
+        self.api._gpu.status = Mock(return_value=False)
+        key = self.read(self.a)["analysisKey"]
+        cached = call("wave", {"id": self.a})
+        self.assertTrue(cached)
+        self.api._gpu.status.side_effect = bool
+        self.assertTrue(self.api._window_state()["gpuBusy"])
+        with (patch.object(self.api._timing, "analyze", side_effect=AssertionError),
+              patch("resonance.waveform._overview", side_effect=AssertionError)):
+            self.run_steps()
+            doc = self.read(self.a)
+            self.assertTrue(doc["synced"] and doc["lines"])
+            self.assertNotIn("analysisKey", doc)
+            self.assertIsNone(call("lyricTiming", {"id": self.a, "action": "auto", "key": key}))
+            self.assertEqual(call("wave", {"id": self.a}), cached)
+            self.assertEqual(call("status", {})["analysisRevision"], 0)
+        self.api._gpu.status.side_effect = None
+        self.assertEqual(call("status", {})["analysisRevision"], 1)
+        self.assertEqual(call("status", {})["analysisRevision"], 1)
+        self.assertEqual(self.read(self.a)["analysisKey"], key)
+        self.run_steps()
+        self.assertEqual(self.align.call_count, 3)
+
+    def test_pressure_cancels_an_active_prefetch_and_can_be_overridden(self):
+        self.api._placement = Mock()
+        self.api._placement.status.return_value = {"foreground": True}
+        self.api._gpu.status = Mock(return_value=False)
+
+        def interrupt(track_id, note, options, active):
+            self.assertTrue(active())
+            self.api._gpu.status.return_value = True
+            self.assertFalse(active())
+
+        with patch.object(self.warm, "_prepare", side_effect=interrupt) as work:
+            self.run_steps()
+            work.assert_called_once()
+        self.assertFalse(self.warm._pending)
+        self.api._call("config", {"deferAnalysis": False})
+        self.run_steps()
+        self.assertEqual(self.align.call_count, 3)
+        with patch.object(self.player, "status", wraps=self.player.status) as status:
+            self.api._status()
+            status.assert_called_with(meters=False)
+            self.api._call("config", {"pauseVisuals": False})
+            self.api._status()
+            status.assert_called_with(meters=True)
+
+    def test_pressure_prevents_uncached_wave_and_suspends_foreground_worker(self):
+        self.api._placement = Mock()
+        self.api._placement.status.return_value = {"foreground": True}
+        self.api._gpu.status = Mock(return_value=False)
+        key = self.read(self.a)["analysisKey"]
+
+        def interrupt(track, override, online, key, settings, active, **kwargs):
+            self.assertTrue(active())
+            self.api._gpu.status.return_value = True
+            self.assertFalse(active())
+
+        with patch.object(self.api._timing, "analyze", side_effect=interrupt) as work:
+            self.api._call("lyricTiming", {"id": self.a, "action": "auto", "key": key})
+            work.assert_called_once()
+        with patch("resonance.waveform._overview", side_effect=AssertionError):
+            self.assertEqual(self.api._call("wave", {"id": self.a}), [])
+        self.api._call("config", {"deferAnalysis": False})
+        self.assertEqual(self.api._status()["analysisRevision"], 1)
+        self.assertEqual(self.read(self.a)["analysisKey"], key)
 
     def test_pure_listening_disables_expensive_work_without_overwriting_preferences(self):
         call = self.api._call

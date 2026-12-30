@@ -9,6 +9,7 @@ import random
 import threading
 import time
 
+from . import development_timing_cache
 from .engine import Engine, migrate_device
 from .media import MediaControls
 from .playback_session import DEFAULTS as DEFAULTS
@@ -44,6 +45,12 @@ class Player:
         self._session = SessionStore(self.config)
         saved = self._session.load()
         self.settings = restore_settings(saved.get("settings"))
+        # A GPU test on an older profile starts accelerated. Respect later opt-outs.
+        if development_timing_cache(self.data) is not None:
+            previous = saved.get("settings")
+            for key in ("japaneseGpu", "englishGpu"):
+                if not isinstance(previous, dict) or key not in previous:
+                    self.settings[key] = True
         self.notes = saved["notes"] if isinstance(saved.get("notes"), dict) else {}
         self.engine = engine or Engine()
         if engine is None:

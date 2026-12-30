@@ -9,7 +9,9 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
+from . import development_timing_cache
 from .english_pack import EnglishPack
+from .gpu_pack import DirectMLPack, GpuPack
 from .japanese_pack import JapanesePack
 from .japanese_text import is_japanese
 from .lyric_cache import read_timings, write_timings
@@ -161,11 +163,15 @@ class LyricTiming:
         self.pack = MandarinPack(home)
         self.japanese_pack = JapanesePack(home)
         self.english_pack = EnglishPack(home)
-        self.reading_store = ReadingStore(home)
-        self._cache = Path(home) / "cache" / "mandarin-timing"
-        self._ja_cache = Path(home) / "cache" / "japanese-timing"
-        self._en_cache = Path(home) / "cache" / "english-timing"
-        self._overlays = Path(home) / "cache" / "lyric-timing"
+        runtime = DirectMLPack(home)
+        self.japanese_gpu = GpuPack(home, "ja", runtime)
+        self.english_gpu = GpuPack(home, "en", runtime)
+        cache = development_timing_cache(home) or Path(home) / "cache"
+        self.reading_store = ReadingStore(home, cache=cache)
+        self._cache = cache / "mandarin-timing"
+        self._ja_cache = cache / "japanese-timing"
+        self._en_cache = cache / "english-timing"
+        self._overlays = cache / "lyric-timing"
         self.writing = Lock()
         self.analyzing = Lock()
         # Hot overlays include the text. The disk cache keeps only timings.
@@ -191,7 +197,7 @@ class LyricTiming:
             if self.reading_store.auto(key) is not None:
                 doc["readingRevision"] = key
 
-    def check_voices(self, track, doc, active):
+    def check_voices(self, track, doc, active, *, settings=None):
         """Native karaoke timestamps skip the timing worker. Only infer on demand."""
         from . import japanese_ctc, japanese_voice
         from .japanese_text import open_dictionary, pronunciation_options
@@ -213,7 +219,8 @@ class LyricTiming:
                     ambiguous = any(0 < len(pronunciation_options(row["text"], lexicon)) <= 24
                                     for i, row in enumerate(doc["lines"]) if i not in skip and active())
                 if ambiguous and active():
-                    scores = japanese_ctc.infer(files[0], track["path"], track["duration"], active)
+                    scores = japanese_ctc.acoustic_scores(files[0], track, active,
+                                                         gpu=self._accelerator("japanese", settings or {}))
                     if scores is None or not active():
                         return None
                     guesses = japanese_voice.review(scores, files[0].parent, doc["lines"], track["duration"],
@@ -293,6 +300,30 @@ class LyricTiming:
             return "english"
         return primary
 
+    def _accelerator(self, language, settings):
+        if settings.get("pureListening") or not settings.get(language + "Gpu"):
+            return None
+        pack = self.japanese_gpu if language == "japanese" else self.english_gpu
+        state = pack.status()
+        return pack if state["installed"] and not state.get("fallback") else None
+
+    def _model_key(self, track, doc, offset, model, settings, *, repair=None):
+        # A different acoustic model must never replace a CPU trace or a manual edit.
+        key = _analysis_key(track, doc, offset, model, repair=repair)
+        return self._accelerated_key(key, model, settings)
+
+    def _accelerated_key(self, key, model, settings):
+        if not isinstance(model, str):
+            return key
+        # Pure mode can still read existing phrase starts. Never initialize
+        # a provider or hash a checkpoint just to look up an overlay.
+        pure = settings.get("pureListening")
+        accelerated = [lang for lang in ("japanese", "english")
+                       if lang in model and settings.get(lang + "Gpu") and (pure or self._accelerator(lang, settings))]
+        if not accelerated:
+            return key
+        return sha256((key + ":fp32-v1:" + "+".join(accelerated)).encode()).hexdigest()
+
     def _recognize(self, track, doc, settings, active=lambda: True, progress=lambda _: None, *, session=None):
         if settings.get("pureListening") or not active():
             return None, {}
@@ -316,19 +347,21 @@ class LyricTiming:
                 # The existing CJK recognizers already skip purely Latin text.
                 # A mixed line that also contains Han must go to only one model.
                 mixed = {i for i in english if not rows[i]["text"].isascii()}
-                key = _analysis_key(track, doc, offset, model if mixed else primary)
+                key = self._model_key(track, doc, offset, model if mixed else primary, settings)
                 guides = (self.reading_store, self._reading_key(track, doc, offset)) if japanese else None
                 base = recognize(folder, key, pack, track, rows, offset, active, progress,
-                                 session=session, japanese=japanese, exclude=mixed, guides=guides)
+                                 session=session, japanese=japanese, exclude=mixed, guides=guides,
+                                 gpu=self._accelerator("japanese", settings) if japanese else None)
             if use_english and active():
                 from .english_ctc import recognize as recognize_english
 
                 if primary != "english" and offset is None and base[0] is None:
                     # First let the basic estimator find the language boundaries.
                     return base
-                key = _analysis_key(track, doc, offset, model)
+                key = self._model_key(track, doc, offset, model, settings)
                 return recognize_english(self._en_cache, key, self.english_pack, track, rows, english,
                                          offset, active, progress, base, session=session,
+                                         gpu=self._accelerator("english", settings),
                                          check_shift=(session is not None and not offset and _movable(doc)
                                                       and settings.get("autoAlignLyrics", True)))
             return base
@@ -343,7 +376,7 @@ class LyricTiming:
     def _file(self, track, key):
         return self.folder / f"{track['id']}-{key}.json"
 
-    def _cache_phrase_anchors(self, track, doc, model, traces):
+    def _cache_phrase_anchors(self, track, doc, model, traces, settings):
         # A whole-song search just established a new clock. Keep its numeric
         # anchors addressable by that clock if word display is enabled later.
         # Mixed-language traces belong to separate models and tokenizations.
@@ -351,7 +384,7 @@ class LyricTiming:
         if folder is not None:
             from .mandarin_ctc import save_traces
 
-            key = _analysis_key(track, doc, 0, model)
+            key = self._model_key(track, doc, 0, model, settings)
             save_traces(folder / f"{key}.json", None, traces)
 
     def _manual(self, track, doc, key):
@@ -430,6 +463,17 @@ class LyricTiming:
         manual = self._manual(track, dict(doc, timingKey=key, sourceSynced=doc["synced"]), key)
         return self._automatic(track, manual, settings)
 
+    def _cached_analysis(self, track, doc, offset, model, settings, *, repair, lines_only):
+        # Prefer completed CPU work, including corrected clocks used by a manual offset.
+        key = _analysis_key(track, doc, offset, model, repair=repair)
+        result = self._cached(key, doc, track["duration"], lines_only=lines_only)
+        if result is None:
+            accelerated = self._accelerated_key(key, model, settings)
+            if accelerated != key:
+                key = accelerated
+                result = self._cached(key, doc, track["duration"], lines_only=lines_only)
+        return key, result
+
     def _automatic(self, track, doc, settings):
         pure = settings.get("pureListening")
         words = not pure and (doc.get("forceWords") or settings.get("audioWordTiming", True))
@@ -446,13 +490,11 @@ class LyricTiming:
         enhanced = self._enhanced(doc, settings)
         if doc["synced"] and not words and not check and not enhanced:
             return doc
-        key = _analysis_key(track, doc, offset, enhanced, repair=repair)
-        result = self._cached(key, doc, track["duration"], lines_only=pure)
+        key, result = self._cached_analysis(track, doc, offset, enhanced, settings, repair=repair, lines_only=pure)
         if result is None:
             # Nudging a repaired timeline must not snap back to the bad source.
             if offset and enhanced and repair and doc["synced"] and not doc.get("timedLocally"):
-                base = self._cached(_analysis_key(track, doc, 0, enhanced, repair=True), doc, track["duration"],
-                                    lines_only=True)
+                _, base = self._cached_analysis(track, doc, 0, enhanced, settings, repair=True, lines_only=True)
                 if base and base.get("repaired"):
                     doc = _repaired(doc, base["starts"], track["duration"])
                 if not words:
@@ -562,15 +604,13 @@ class LyricTiming:
                         result["words"] = align_words(doc["lines"], features(), duration,
                                                       offset=result["offset"], active=active)
                         if traces and active():
-                            from .mandarin_ctc import overlay
-
-                            result["words"], result["matched"] = overlay(
-                                doc["lines"], traces, result["words"], duration, result["offset"], bands=features()
-                            )
+                            result["words"], result["matched"] = self._overlay(
+                                track, doc["lines"], traces, result["words"], features(), result["offset"],
+                                enhanced, settings, active)
                     else:
                         result["lineCount"] = len(doc["lines"])
                         if result.get("starts") and traces and not result["offset"] and active():
-                            self._cache_phrase_anchors(track, doc, enhanced, traces)
+                            self._cache_phrase_anchors(track, doc, enhanced, traces, settings)
                     # A temporary model failure must not turn lightweight
                     # fallback timings into a permanent enhanced result.
                     persist = not session.get("failed") and (
@@ -584,6 +624,12 @@ class LyricTiming:
                         return
                     result["words"] = []  # No usable signal. Keep the line timing.
             if active():
+                # If a device/driver failed, the CPU retry already completed.
+                # Return that result without another decode or a stale GPU cache.
+                if session.get("gpu_fallback"):
+                    key = self.apply(track, source, override, settings).get("analysisKey")
+                    if not key:
+                        return
                 self._remember(key, result, persist=persist)
 
     def _verify_lines(self, track, doc, traces, bands, result, settings, session, active, progress):
@@ -661,6 +707,20 @@ class LyricTiming:
                     self.results[key]["retryAfter"] = monotonic() + 15 * 60
         return bool(matched)
 
+    def _overlay(self, track, rows, traces, fallback, bands, offset, model, settings, active):
+        from .mandarin_ctc import overlay
+
+        words, matched = overlay(rows, traces, fallback, track["duration"], offset, bands=bands)
+        if model in ("japanese", "japanese+english") and active() and self._accelerator("japanese", settings):
+            from .japanese_ctc import recover_missing
+
+            try:
+                words, extra = recover_missing(self.japanese_pack, track, rows, traces, words, offset, bands, active)
+                matched += extra
+            except (ValueError, RuntimeError, OSError, ImportError):
+                logger.warning("Japanese CPU recheck unavailable", exc_info=True)
+        return words, matched
+
     def _preview_words(self, track, doc, times, settings, active):
         """Preview exactly the absolute song times a save would apply."""
         from .lyric_alignment import audio_features
@@ -674,7 +734,6 @@ class LyricTiming:
         # If accepted, this exact draft will be read back with zero offset.
         # Never take token text or timestamps from the UI as native words.
         enhanced = self._enhanced(draft, settings)
-        key = _analysis_key(track, draft, 0, enhanced)
         persist = False
         try:
             bands = audio_features(track["path"], duration, active=active)
@@ -682,13 +741,12 @@ class LyricTiming:
             session = {}
             _, traces = self._recognize(track, draft, dict(settings, offset=0), active, session=session)
             if traces:
-                from .mandarin_ctc import overlay as apply_traces
-
-                overlay, _ = apply_traces(rows, traces, overlay, duration, bands=bands)
+                overlay, _ = self._overlay(track, rows, traces, overlay, bands, 0, enhanced, settings, active)
             persist = not session.get("failed") and (bool(traces) or not enhanced)
         except ValueError:
             overlay = [[] for _ in rows]
         if active():
+            key = self._model_key(track, draft, 0, enhanced, settings)
             self._remember(key, {"words": overlay, "offset": 0}, persist=persist)
         return {"words": [words or row.get("words") or [] for row, words in zip(rows, overlay)]}
 

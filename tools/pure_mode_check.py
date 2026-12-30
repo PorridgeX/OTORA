@@ -2,7 +2,7 @@
 
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,11 +47,29 @@ def verify(browser, case):
     issues, calls = [], []
     settings = '#tools [data-act=settings]'
     switch = '#pref-general label:has([name=pureListening])'
-    page = open_player(browser, case.api, issues, calls)
+    # Drive only the external counter. Use the actual bridge, playback clock,
+    # waveform cache and automatic scheduling, including one skip under load.
+    placement = Mock()
+    placement.status.return_value = {"foreground": True}
+    with (patch.object(case.api, "_placement", placement),
+          patch.object(case.api._gpu, "status", return_value=True) as pressure):
+        page = open_player(browser, case.api, issues, calls)
+        page.wait_for_function("visualsPaused() && analysisPaused() && renderInterval === 1000/45")
+        page.locator('#deck [data-act=next]').click()
+        page.wait_for_function("id=>track.id===id && lyrics.synced && !lyrics.analysisKey", arg=case.b)
+        assert not case.align.called and "lyricTiming" not in calls
+        pressure.return_value = False
+        page.wait_for_function("!visualsPaused() && !analysisPaused() && visual.buffered === track.id && "
+                               "lyrics.lines.some(row => row.estimatedWords?.length)")
+        assert case.align.call_count == 1
+        page.locator('#deck [data-act=previous]').click()
+        page.wait_for_function("id=>track.id===id && lyrics.synced", arg=case.a)
     page.locator(settings).click()
     page.locator(switch).click()
     page.wait_for_function("cfg.pureListening && $('#pref-general [name=pureListening]').checked")
     assert page.locator("#pref-visual [name=ambientPulse]").is_disabled()
+    for option in ("deferAnalysis", "pauseVisuals"):
+        assert page.locator(f"#pref-general [name={option}]").is_disabled()
     assert not case.api.invoke("init")["data"]["settings"]["motion"]
     page.keyboard.press("Escape")
     calls.clear()

@@ -8,7 +8,8 @@ from typing import NamedTuple
 
 from .lyric_timing import resolve_source
 
-TIMING_OPTIONS = ("autoAlignLyrics", "audioWordTiming", "mandarinTiming", "japaneseTiming", "englishTiming")
+TIMING_OPTIONS = ("autoAlignLyrics", "audioWordTiming", "mandarinTiming", "japaneseTiming", "englishTiming",
+                  "japaneseGpu", "englishGpu")
 _OPTIONS = (*TIMING_OPTIONS, "onlineLyrics")
 logger = logging.getLogger(__name__)
 
@@ -20,7 +21,8 @@ class _Plan(NamedTuple):
 
 
 class LyricPrefetch:
-    def __init__(self, player, timing, online, scenes):
+    def __init__(self, player, timing, online, scenes, *, defer=lambda: False):
+        self.defer = defer
         self.player = player
         self.timing = timing
         self.online = online
@@ -57,11 +59,12 @@ class LyricPrefetch:
     def pack_revision(self):
         # These counters only increase when an installation succeeds.
         t = self.timing
-        return t.pack.revision + t.japanese_pack.revision + t.english_pack.revision
+        return (t.pack.revision + t.japanese_pack.revision + t.english_pack.revision
+                + t.japanese_gpu.revision + t.english_gpu.revision)
 
     def _state(self):
         p = self.player
-        if not p.cur or not p._wanted or p.dead.is_set() or p.loop or p.settings.get("pureListening"):
+        if not p.cur or not p._wanted or p.dead.is_set() or p.loop or p.settings.get("pureListening") or self.defer():
             return None
         # Don't use player.revision: volume adjustments and seeks don't change
         # upcoming songs. No database or file access while holding the lock.

@@ -380,7 +380,7 @@ def verify_progress_glow(page):
 def verify_gpu_budget(page):
     wait, evaluate = page.wait_for_function, page.evaluate
     normal = evaluate("lightCanvas.width * lightCanvas.height")
-    evaluate("driveGpu(true)")
+    evaluate("cfg.pauseVisuals = false; cfg.deferAnalysis = true; driveGpu(true)")
     wait("state.foreground && visual.lastReduced && renderInterval === 1000/60")
     assert evaluate("lightCanvas.width * lightCanvas.height") < normal * .6
     evaluate("preferences()")
@@ -405,7 +405,7 @@ def verify_gpu_budget(page):
         })""")
         assert counts == [fps * 2] * 5, (fps, counts)
     # Inspect actual lyric and light updates on the live player clock.
-    counts = evaluate("""async () => {
+    activity = """async () => {
       const original = syncLines, light = visual.light, draw = light.render;
       let updates = 0, paints = 0;
       syncLines = (...args) => { updates++; return original(...args); };
@@ -418,14 +418,23 @@ def verify_gpu_budget(page):
         syncLines = original;
         light.render = draw;
       }
-    }""")
+    }"""
+    counts = evaluate(activity)
     assert 0 < counts["paints"] <= counts["updates"] and counts["elapsed"] > .4, counts
     switch.evaluate("el => el.click()")
     wait("state.gpuBusy && !visual.lastReduced && !renderInterval")
     assert cap.is_disabled() and evaluate("lightCanvas.width * lightCanvas.height") == normal
     switch.evaluate("el => el.click()")
     wait("visual.lastReduced && renderInterval === 1000/30")
+    freeze = page.locator("#pref-general [name=pauseVisuals]")
+    freeze.evaluate("el => el.click()")
+    switch.evaluate("el => el.click()")
+    wait("visualsPaused() && analysisPaused() && !renderInterval && !$('#gpuPolicy').hidden")
+    counts = evaluate(activity)
+    assert counts["paints"] == 0 and counts["updates"] and counts["elapsed"] > .4, counts
+    switch.evaluate("el => el.click()")
     evaluate("driveGpu(false)")
+    wait("!analysisPaused() && !visualsPaused() && $('#gpuPolicy').hidden")
     wait("!state.gpuBusy && !visual.lastReduced && !renderInterval")
     assert evaluate("lightCanvas.width * lightCanvas.height") == normal
     cap.select_option("60")
