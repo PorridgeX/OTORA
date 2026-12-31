@@ -2,7 +2,7 @@
 
 Keep the regular Python ONNX Runtime and its CPU kernels unchanged. The
 optional DLL has its own OrtApi table, no shared Python modules or handles.
-Only the three fixed-shape, single-input/single-output models are supported.
+Only the fixed-shape, single-input/single-output models below are supported.
 """
 
 import ctypes as c
@@ -73,6 +73,7 @@ def _runtime(directml, onnx):
 
 
 _SHAPES = {
+    "zh": ("x", "log_probs", (1, 700, 80), (1, 173, 1000)),
     "ja": ("input_values", "logits", (1, 112000), (1, 349, 47)),
     "en": ("input_values", "logits", (1, 112000), (1, 349, 32)),
     "vocals": ("input", "output", (1, 4, 2048, 256), (1, 4, 2048, 256)),
@@ -81,7 +82,7 @@ _SHAPES = {
 
 @contextmanager
 def inference(libs, model, kind):
-    """Yield one serial callable. Never keep a session alive between songs."""
+    """Yield one serial callable. The Mandarin worker can reuse it for a short burst."""
     name, output, shape, result_shape = _SHAPES[kind]
     rt = _runtime(*libs)
     with ExitStack() as scope:

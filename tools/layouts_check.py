@@ -56,7 +56,12 @@ LIBRARY = """() => {
     }
     if (op === 'groups') return {data:Array.from({length:p.kind==='album' && window.emptyAlbums ? 0 : 2500}, (_,i) =>
       ({name:p.kind+' '+(i+1), releaseKey:'release-'+i, artist:'午后',count:i+(p.kind==='album'?2:1),coverId:(i%9)+1,initial:i<1555?'A':'Z'}))};
-    if (op === 'start') { starts.push(p); return api.invoke('status',{}); }
+    if (op === 'start') {
+      starts.push(p);
+      const result = await api.invoke('status', {});
+      result.data.shuffle = p.ordered ? false : p.random || cfg.shuffle;
+      return result;
+    }
     if (op === 'favoriteArtist') return {data:p.value};
     if (op === 'favorite') return {data:{...track(p.id-1),favorite:p.value}};
     return invoke(op,p);

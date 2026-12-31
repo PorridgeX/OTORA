@@ -941,6 +941,9 @@ class Library:
             # A collaborator's detail page can intersect the current scope on a duet.
             where.append("t.id IN (SELECT trackId FROM track_artists WHERE name=?)")
             values.append(str(opts["artist"]))
+            if opts.get("albumGroups"):
+                # The artist header counts all named releases, including singles.
+                where.append("t.releaseKey<>''")
         artists = opts.get("artists")
         if artists == "liked":
             artist_conditions.append("a.name IN (SELECT name FROM favorite_artists)")
@@ -1057,7 +1060,7 @@ class Library:
 
     def query_ids(self, opts=None):
         with self._db() as db:
-            if opts and opts.get("albumGroups"):
+            if opts and opts.get("albumGroups") and not opts.get("artist"):
                 # Match the album browser before omitting missing files for
                 # playback. Only IDs and album names go through the window.
                 scope = {key: opts.get(key) for key in ("search", "artists", "lossless", "sort", "desc")}
@@ -1074,15 +1077,18 @@ class Library:
                 source, args, order = self._select(db, opts)
             return [r[0] for r in db.execute("SELECT t.id" + source + order, args)]
 
-    def groups(self, kind: str, search="", *, artists=None, lossless=None, alpha=False, include_release=False):
+    def groups(self, kind: str, search="", *, artist=None, artists=None, lossless=None, alpha=False,
+               include_release=False):
         if kind not in ("artist", "album", "folder"):
             raise ValueError("仅支持按专辑、艺术家或文件夹分组")
         with self._db() as db:
             opts = dict(search=search, artists=artists, lossless=lossless)
+            if kind == "album" and artist:
+                opts.update(artist=artist, albumGroups=True)
             source, args, _ = self._select(db, opts, folder_search=kind == "folder", artist_groups=kind == "artist")
             key = "a.name" if kind == "artist" else f"t.{kind}"
             group = "t.releaseKey" if kind == "album" else f"{key} COLLATE NOCASE"
-            artist = "a.name" if kind == "artist" else _ALBUM_CREDIT
+            credit = "a.name" if kind == "artist" else _ALBUM_CREDIT
             flags = (
                 ", a.name IN (SELECT name FROM favorite_artists) AS liked, "
                 "max(t.favorite) AS fromFavorites, "
@@ -1090,13 +1096,13 @@ class Library:
                 if kind == "artist" else ""
             )
             sql = (
-                f"SELECT {key} AS name, {artist} AS artist, COUNT(*) AS count, "
+                f"SELECT {key} AS name, {credit} AS artist, COUNT(*) AS count, "
                 f"{_COVER_ID}, max(t.year) AS year"
                 + flags
                 + (", t.releaseKey" if kind == "album" and include_release else "")
                 + source
                 + f" GROUP BY {group}"
-                + (" HAVING t.releaseKey<>'' AND count(*) >= 2" if kind == "album" else "")
+                + (" HAVING t.releaseKey<>'' AND count(*) >= 2" if kind == "album" and not artist else "")
                 + (f" ORDER BY {_RELEASE_TITLE}, t.releaseKey" if kind == "album" else " ORDER BY name COLLATE NOCASE")
             )
             rows = [dict(row) for row in db.execute(sql, args)]
@@ -1410,13 +1416,15 @@ class Library:
             return db.executemany("DELETE FROM entries WHERE listId=? AND trackId=?",
                                   ((pid, int(i)) for i in track_ids)).rowcount
 
-    def cover(self, id, size=512):
+    def cover(self, id, size=512, *, poster=False):
         """Create a disk thumbnail lazily. Never accept arbitrary paths from the UI."""
         if int(id) < 0:
             with self._preview_lock:
                 preview = self._previews.get(int(id))
             return preview[1] if preview else None
-        size = max(32, min(2048, int(size)))
+        # A square cover fills about 1.15 screen heights on the glass layer.
+        # Keep a separate, lossless rendition for that layer only.
+        size = 3072 if poster else max(32, min(2048, int(size)))
         with self._db() as db:
             row = db.execute("SELECT path,mtime,size FROM tracks WHERE id=?", (int(id),)).fetchone()
         if not row:
@@ -1448,7 +1456,10 @@ class Library:
                 except OSError:
                     pass
             digest = hashlib.blake2s(repr(stamp).encode(), digest_size=10).hexdigest()
-            dest = self.covers / f"{int(id)}-{digest}-{size}.jpg"
+            if poster:
+                dest = self.covers / "liquid" / f"{int(id)}-{digest}-{size}.png"
+            else:
+                dest = self.covers / f"{int(id)}-{digest}-{size}.jpg"
             if dest.is_file():
                 return str(dest)
             # Never store a negative cache if the underlying media is unavailable.
@@ -1469,19 +1480,42 @@ class Library:
                         image.draft("RGB", (size, size))
                         image.thumbnail((size, size), Image.Resampling.LANCZOS, reducing_gap=2)
                         rgb = ImageOps.exif_transpose(image).convert("RGB")
-                    with tempfile.NamedTemporaryFile(dir=self.covers, delete=False) as tmp:
+                    if poster:
+                        dest.parent.mkdir(exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
                         temp_path = Path(tmp.name)
                     try:
-                        rgb.save(temp_path, "JPEG", quality=90)
+                        if poster:
+                            rgb.info.clear()
+                            rgb.save(temp_path, "PNG", compress_level=1)
+                        else:
+                            rgb.save(temp_path, "JPEG", quality=90)
                         os.replace(temp_path, dest)
                     finally:
                         temp_path.unlink(missing_ok=True)
+                    if poster:
+                        _trim_posters(dest)
                     return str(dest)
                 except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
                     continue
             if not artwork and path.is_file():
                 empty.touch(exist_ok=True)
             return None
+
+
+def _trim_posters(current):
+    """Bound the disposable full-screen cache independently of library thumbnails."""
+    try:
+        budget = 128 * 1024 * 1024 - current.stat().st_size
+        others = (p for p in current.parent.iterdir()
+                  if p != current and re.fullmatch(r"\d+-[0-9a-f]{20}-3072\.png", p.name))
+        for path in sorted(others, key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            budget -= path.stat().st_size
+            if budget < 0:
+                path.unlink(missing_ok=True)
+    except OSError:
+        # Another request may have pruned a file or WebView may still be reading it.
+        pass
 
 
 def _is_link(path):

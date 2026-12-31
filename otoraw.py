@@ -4,6 +4,7 @@ import ctypes
 import logging
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -170,10 +171,10 @@ def launch(profile=None, paths=(), hook=None, *, render_cache=None, open_files=(
                       icon=str(ROOT / "ui" / "app.ico"))
     finally:
         api._bili.stop()
-        try:
+        with ExitStack() as shutdown:
+            shutdown.callback(api._bili.close)
+            shutdown.callback(api._timing.mandarin_sessions.clear, wait=True)
             api._player.close()
-        finally:
-            api._bili.close()
 
 
 def verify_translation_runtime():

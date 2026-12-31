@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -76,11 +77,20 @@ def _session(file):
     return ort.InferenceSession(str(file), sess_options=options, providers=["CPUExecutionProvider"])
 
 
-def infer(file, path, duration, active=lambda: True, progress=lambda _: None):
-    """Drop the ONNX session as soon as the song ends or the selection changes."""
+def infer(file, path, duration, active=lambda: True, progress=lambda _: None, *, sessions=None, predict=None):
+    """Both providers use the same 7-second windows and 5-second center crop."""
     if not 0 < duration <= 1200 or not active():
         return None
-    session = _session(file)
+    if predict is not None:
+        return _scores(path, duration, active, progress, predict)
+    with (sessions.acquire(file, _session, active) if sessions else nullcontext(_session(file))) as cpu:
+        def run(x):
+            return cpu.run(None, {"x": x, "x_lens": np.array([x.shape[1]], dtype=np.int64)})[0]
+
+        return _scores(path, duration, active, progress, run) if active() else None
+
+
+def _scores(path, duration, active, progress, predict):
     tolerance = max(0.5, 0.02 * duration)
     # Keep one bounded buffer. The full 1000-bin output is needed only
     # until the word anchors have been selected.
@@ -90,7 +100,7 @@ def infer(file, path, duration, active=lambda: True, progress=lambda _: None):
         if written + size > len(scores):
             return None
         x = _features(wave * 32768)
-        probs, _ = session.run(None, {"x": x[None], "x_lens": np.array([len(x)], dtype=np.int64)})
+        probs = predict(x[None])
         part = probs[0, 25:25 + size]
         if not np.isfinite(part).all():
             return None
@@ -466,6 +476,80 @@ def locate(scores, vocab, lines, duration, *, offset=None, skip=(), active=lambd
     return None, _calibrate(lines, traces)
 
 
+def recheck(gpu, pack, track, lines, traces, offset, active):
+    """Give uncertain Mandarin cues a second context without relaxing the threshold."""
+    if not active():
+        return {}
+    pending = []
+    for i, (times, q) in traces.items():
+        if (i in getattr(traces, "english", ()) or lines[i].get("words") or len(q) < 2
+                or len(times) != len(q) or _credible(q)):
+            continue
+        chars = _HAN.findall(lines[i]["text"])
+        start = lines[i]["start"] - offset
+        end = min(track["duration"], lines[i]["end"] - offset)
+        if i + 1 < len(lines):
+            end = min(end, lines[i + 1]["start"] - offset)
+        if len(chars) != len(q) or not 0 < end - start <= 6.4 or round((end - start) / _STEP) < len(q):
+            continue
+        # Reframe a whole phrase, leaving context on both sides. Keep the
+        # 4-frame subsampling phase of the original 5 s tile at its onset.
+        origin = 125 * int(start // 5) - 25
+        begin = max(round((start - 1) / _STEP), int(np.ceil((end - 6.68) / _STEP)))
+        begin = max(0, origin + 4 * round((begin - origin) / 4))
+        pending.append((begin, i, start, end, chars))
+    if not pending or not active():
+        return {}
+    files = pack.files()
+    if not files:
+        return {}
+    vocab = vocabulary(files[1])
+    groups = _homophones(vocab)
+    pending.sort(reverse=True)
+
+    def review(predict):
+        # Only retain two adjacent windows. Decode forward up to the last
+        # suspect line, and run the model solely on the requested windows.
+        improved = {}
+        windows = audio_windows(track["path"], active, hop=640)
+        previous = None
+        origin = -25
+        for item in chain(windows, (None,)):
+            if not active():
+                return {}
+            if previous is None:
+                if item is None:
+                    break
+                previous = item[0]
+                continue
+            following = item[0] if item is not None else np.zeros_like(previous)
+            while pending and pending[-1][0] < origin + 125:
+                if not active():
+                    return {}
+                begin, i, start, end, chars = pending.pop()
+                shift = (begin - origin) * 640
+                wave = np.concatenate((previous[shift:], following[2 * _RATE:2 * _RATE + shift]))
+                a = max(0, round((start - .24) / _STEP) - begin)
+                b = round(end / _STEP) - begin
+                scores = predict(_features(wave * 32768)[None])[0, a:b].astype(np.float16)
+                candidate = _trace(scores, chars, readings(chars), vocab, groups, active=active)
+                if candidate is None or not _credible(candidate[1]):
+                    continue
+                times, q = traces[i]
+                updated = (candidate[0] + a + begin) * _STEP + .08 + offset
+                diff = abs(updated - times)
+                if (np.mean(candidate[1]) > np.mean(q) and np.median(diff) <= .080001
+                        and np.max(diff) <= .240001):
+                    improved[i] = updated, candidate[1]
+            if not pending:
+                break
+            origin += 125
+            previous = following
+        return improved if active() else {}
+
+    return gpu.try_infer(review, active, optional=True) or {}
+
+
 def overlay(lines, traces, fallback, duration, offset=0, *, bands=None):
     """Keep confident attacks and infer releases independently of line changes."""
     from .lyric_words import _tokens, vowel_end
@@ -568,7 +652,7 @@ def _restore(file, rows, duration, *, by_token=False):
 
 
 def recognize(folder, key, pack, track, rows, offset, active, progress, *, session=None,
-              japanese=False, exclude=(), guides=None, gpu=None):
+              japanese=False, exclude=(), guides=None, gpu=None, sessions=None):
     """Cache just timings and confidence, never audio, text or model activations."""
     from .lyric_credits import credit_indices
 
@@ -598,7 +682,14 @@ def recognize(folder, key, pack, track, rows, offset, active, progress, *, sessi
         if japanese:
             scores = japanese_ctc.acoustic_scores(files[0], track, active, progress, gpu=gpu, session=session)
         else:
-            scores = infer(files[0], track["path"], track["duration"], active, progress)
+            args = files[0], track["path"], track["duration"], active, progress
+            scores = None
+            if gpu:
+                scores = gpu.try_infer(lambda predict: infer(*args, predict=predict), active)
+                if scores is None and session is not None:
+                    session["gpu_fallback"] = True
+            if scores is None and active():
+                scores = infer(*args, sessions=sessions)
         if scores is None or not active():
             if session is not None:
                 session["failed"] = True

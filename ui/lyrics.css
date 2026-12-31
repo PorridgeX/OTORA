@@ -138,9 +138,10 @@
   translate: 0 3px;
 }
 .lyricModes {
+  --mode-count: 2;
   position: relative;
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(var(--mode-count), 1fr);
   width: max-content;
   padding: 3px;
   height: 38px;
@@ -148,12 +149,14 @@
   border: 1px solid #ffffff40;
   color: #fffd;
 }
+.lyricModes:has(button:nth-child(3)) { --mode-count: 3; }
+.lyricModes:has(button:nth-child(4)) { --mode-count: 4; }
 .lyricModes::before {
   content: '';
   pointer-events: none;
   position: absolute;
   inset: 3px auto 3px 3px;
-  width: calc(50% - 3px);
+  width: calc((100% - 6px) / var(--mode-count));
   background: var(--signal);
 }
 .ambientLyrics .lyricModes::before { translate: 100% 0; border-radius: 6px; }
@@ -332,8 +335,14 @@
   transform-origin: left center;
   color: var(--ink);
 }
+@property --cue-alpha {
+  syntax: '<percentage>';
+  inherits: true;
+  initial-value: 100%;
+}
 #verses.timed > button {
   --dim: .32;
+  --cue-alpha: calc(var(--dim) * 100%);
   opacity: var(--dim);
   scale: .825;
   transform: none;
@@ -362,6 +371,7 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 #verses.timed.browsing > button { --dim: .59; }
 #verses.timed:is(.browsing, .calibrating) > button { transition-duration: .16s; }
 :where(body:not(.lyricsIdle)) #verses.timed > button:not(.at):is(:focus-visible, :hover) {
+  --cue-alpha: 81%;
   opacity: .81;
   scale: .9;
   filter: none;
@@ -371,6 +381,14 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 #verses.timed > button.at {
   scale: 1;
   opacity: 1;
+}
+/* On entry, fade unsung ink from the neighbouring row's brightness.
+   Fading the whole row too would multiply both alphas on the first frame.
+   A finished row, a line-only cue and the count-in still fade as a unit. */
+#verses.timed:not(.calibrating) > button.at:has(.word) {
+  --cue-alpha: var(--word-dim, 42%);
+  --unsung: color-mix(in srgb, var(--ink) var(--cue-alpha), transparent);
+  transition-property: --cue-alpha, scale, filter, text-shadow;
 }
 /* A silent line in the score. Inherit the same margins, tilt, focus and
    scroll transitions as the surrounding verses, in both skins. */
@@ -509,9 +527,8 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 }
 .at .wordTail {
   --word: var(--tail-fill);
-  color: color-mix(in srgb, var(--ink) var(--word), color-mix(in srgb, var(--ink) var(--word-dim, 42%), transparent));
+  color: color-mix(in srgb, var(--ink) var(--word), var(--unsung));
 }
-.ambientLyrics .at .wordTail { --word-dim: 58%; }
 /* The glyph can lift and glow without moving or brightening a segment of the line. */
 .at .wordSlot::after {
   content: '';
@@ -527,12 +544,12 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 }
 .ambientLyrics:not(.skinMotion) .wordSlot::after { content: none; }
 .at .word:not(.lit, .done), .at .lyricInk.unlit {
-  color: color-mix(in srgb, var(--ink) 42%, transparent);
+  color: var(--unsung);
 }
 .at :is(.word, .lyricInk).lit {
   color: transparent;
   background: linear-gradient(90deg, var(--ink) calc(var(--word) - 8px),
-    var(--mark) calc(var(--word) - 1px), color-mix(in srgb, var(--ink) 42%, transparent) calc(var(--word) + 3px));
+    var(--mark) calc(var(--word) - 1px), var(--unsung) calc(var(--word) + 3px));
   background-clip: text;
 }
 .at .word.lit {
@@ -579,7 +596,7 @@ body:has(#lyricBlur:focus) #verses.timed > button {
 }
 #verses.waitingLyrics { padding-block: 0; }
 /* Share the lyric baseline and ink, but stay outside the scrolling mask. */
-#lyricActivity {
+.lyricActivity {
   position: absolute;
   pointer-events: none;
   left: var(--page-x);
@@ -597,11 +614,17 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   text-wrap: balance;
   opacity: .84;
 }
-#lyricActivity[hidden] { display: none; }
-#verses.emptyLyrics + #lyricActivity {
+.lyricActivity[hidden] { display: none; }
+.lyricActivity .lyricPercent {
+  display: inline-block;
+  min-width: calc(3ch + 1em);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+#verses.emptyLyrics ~ .lyricActivity:not(.compact) {
   top: calc(50% + var(--head) * .32 - clamp(50px, 9cqh, 76px));
 }
-#lyricActivity.compact {
+.lyricActivity.compact {
   left: auto;
   top: calc(var(--head) * .5);
   max-width: 34vw;
@@ -609,22 +632,27 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   font-weight: 600;
   letter-spacing: .015em;
 }
-#lyricActivity.compact > span:nth-child(2) {
+.lyricActivity.compact > span:nth-child(2) {
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
 }
-#lyricActivity:is(.matched, .timingWarning) {
+.lyricActivity:is(.matched, .timingWarning) {
   z-index: 2;
   pointer-events: auto;
   max-width: min(48vw, 48em);
   opacity: 1;
 }
+.lyricActivity.lyricActivityOut {
+  pointer-events: none;
+  user-select: none;
+}
+:is(.gpuLimited, .still) .lyricActivityOut { display: none; }
 /* Keep the right-hand result action above the transparent hover target. */
 #lyricToolZone:has(+ .listenBody #lyricActivity:is(.matched, .timingWarning):not([hidden])) {
   right: 48%;
 }
-#lyricActivity button {
+.lyricActivity button {
   padding: 6px 10px;
   flex-shrink: 0;
   font-size: .94em;
@@ -632,46 +660,36 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   background: color-mix(in srgb, currentColor 9%, transparent);
   transition: background-color .18s;
 }
-#lyricActivity button:hover { background: color-mix(in srgb, currentColor 17%, transparent); }
-.ambientLyrics #lyricActivity button { border-radius: 7px; }
-#lyricActivity [data-act='reviewTiming'] {
+.lyricActivity button:hover { background: color-mix(in srgb, currentColor 17%, transparent); }
+.ambientLyrics .lyricActivity button { border-radius: 7px; }
+.lyricActivity .reviewTiming {
   gap: 5px;
   background: color-mix(in srgb, var(--signal) 32%, transparent);
 }
-#lyricActivity [data-act='reviewTiming']:hover { background: color-mix(in srgb, var(--signal) 52%, transparent); }
-#lyricActivity [data-act='dismissTiming'] { padding: 7px; }
-#lyricActivity [data-act='dismissTiming']:not(:hover,:focus-visible) { background: none; opacity: .72; }
-#lyricActivity > span:first-child {
+.lyricActivity .reviewTiming:hover { background: color-mix(in srgb, var(--signal) 52%, transparent); }
+.lyricActivity .dismissTiming { padding: 7px; }
+.lyricActivity .dismissTiming:not(:hover,:focus-visible) { background: none; opacity: .72; }
+.lyricActivity > span:first-child {
   display: flex;
   gap: .1em;
   color: var(--mark);
   transform: skewX(-13deg);
 }
-#lyricActivity i {
+.lyricActivity i {
   width: .14em;
   height: .94em;
   background: currentColor;
 }
-#lyricActivity i:first-child { transform: scaleY(.42); }
-#lyricActivity i:nth-child(2) { --phase: -.94s; }
-#lyricActivity i:nth-child(3) { --phase: -.75s; transform: scaleY(.7); }
-#lyricActivity i:nth-child(4) { --phase: -.52s; transform: scaleY(.32); }
-#lyricActivity:not(.busy) i:nth-child(n+3) { display: none; }
-#lyricActivity:not(.busy) i:first-child { transform: none; background: var(--signal); }
-.ambientLyrics #lyricActivity > span:first-child { color: inherit; transform: none; }
-.ambientLyrics #lyricActivity i { border-radius: 1em; }
+.lyricActivity i:first-child { transform: scaleY(.42); }
+.lyricActivity i:nth-child(2) { --phase: -.94s; }
+.lyricActivity i:nth-child(3) { --phase: -.75s; transform: scaleY(.7); }
+.lyricActivity i:nth-child(4) { --phase: -.52s; transform: scaleY(.32); }
+.lyricActivity:not(.busy) i:nth-child(n+3) { display: none; }
+.lyricActivity:not(.busy) i:first-child { transform: none; background: var(--signal); }
+.ambientLyrics .lyricActivity > span:first-child { color: inherit; transform: none; }
+.ambientLyrics .lyricActivity i { border-radius: 1em; }
 @media (prefers-reduced-motion: no-preference) {
-  :root:not(.still) #lyricActivity {
-    transition: opacity .2s ease, translate .32s var(--ease), color .26s ease;
-    @starting-style { opacity: 0; translate: 0 5px; }
-  }
   :root:not(.still) #listenTools [data-act='alignLyrics']::after { transition: opacity .3s ease; }
-  :root:not(.still) #lyricActivity:is(.matched, .timingWarning) {
-    transition: opacity .2s ease, translate .32s var(--ease), color .26s ease, display .2s allow-discrete;
-  }
-  :root:not(.still) #lyricActivity:is(.matched, .timingWarning)[hidden] {
-    opacity: 0; translate: 0 -3px; pointer-events: none;
-  }
   :root:not(.still, .gpuLimited) #listening:not([inert]) #lyricActivity.busy i {
     animation: lyricPulse 1.18s var(--phase, 0s) ease-in-out infinite;
   }
@@ -681,29 +699,29 @@ body:has(#lyricBlur:focus) #verses.timed > button {
   46% { transform: scaleY(1); opacity: 1; }
 }
 @media (aspect-ratio < 1/1) {
-  #lyricActivity:not(.compact) { justify-content: center; }
+  .lyricActivity:not(.compact) { justify-content: center; }
 }
 @media (width < 720px) {
   /* Fit beneath the controls in their existing header space. */
-  #lyricActivity.compact {
+  .lyricActivity.compact {
     top: calc(var(--head) * .5 + 30px);
     max-width: 48vw;
   }
 }
 @media (width < 960px) {
-  #lyricActivity:is(.matched, .timingWarning) {
+  .lyricActivity:is(.matched, .timingWarning) {
     top: calc(var(--head) * .5 + 34px);
     max-width: calc(100vw - 2 * var(--gutter));
   }
-  #lyricActivity.timingWarning { top: calc(var(--head) + 14px); }
+  .lyricActivity.timingWarning { top: calc(var(--head) + 14px); }
 }
 @media (width < 480px) {
-  #lyricActivity.timingWarning { gap: 4px; }
-  #lyricActivity.timingWarning button { padding-inline: 6px; }
-  #lyricActivity.timingWarning [data-act='reviewTiming'] svg { display: none; }
+  .lyricActivity.timingWarning { gap: 4px; }
+  .lyricActivity.timingWarning button { padding-inline: 6px; }
+  .lyricActivity.timingWarning .reviewTiming svg { display: none; }
 }
 @media (width < 720px) and (aspect-ratio < 1/1) {
-  #lyricActivity.compact {
+  .lyricActivity.compact {
     left: var(--gutter);
     max-width: none;
     justify-content: center;
@@ -1065,6 +1083,7 @@ body[data-view='immersive'] #modal.lyricSettings {
 .ambientLyrics #verses.timed > button {
   scale: .91;
   --dim: .4;
+  --word-dim: 58%;
 }
 .ambientLyrics #verses.timed > button.at { scale: 1; }
 .ambientLyrics #verses.timed > button.at + button,
@@ -1072,11 +1091,9 @@ body[data-view='immersive'] #modal.lyricSettings {
 .ambientLyrics #verses.timed.browsing > button { --dim: .7; }
 :where(body:not(.lyricsIdle)) .ambientLyrics #verses.timed > button:not(.at):is(:focus-visible, :hover) { scale: .95; }
 .ambientLyrics #verses .lyricExtra { --base-weight: 500; opacity: .74; }
-.ambientLyrics .at .word:not(.lit, .done),
-.ambientLyrics .at .lyricInk.unlit { color: color-mix(in srgb, var(--ink) 58%, transparent); }
 .ambientLyrics .at :is(.word, .lyricInk).lit {
   background-image: linear-gradient(90deg, var(--ink) calc(var(--word) - 5px),
-    color-mix(in srgb, var(--ink) 58%, transparent) calc(var(--word) + 6px));
+    var(--unsung) calc(var(--word) + 6px));
 }
 .ambientLyrics #verses.plain p { --base-weight: 600; padding-block: 1.25cqh; line-height: 1.35; }
 /* Any visible row can set the offset, regardless of the current playhead. */

@@ -3,10 +3,10 @@
 // Keep layout preferences separate from query options and playback order.
 function browseLayoutKey(tab, grouped) {
   if (page.playlist) return 'playlist';
+  if (grouped) return tab;
   if (page.opts?.artist) return 'artistDetail';
   if (page.opts?.album) return 'albumDetail';
   if (page.opts?.folder) return 'folderDetail';
-  if (grouped) return tab;
   if (page.search) return 'search';
   return view === 'library' ? 'songs' : view;
 }

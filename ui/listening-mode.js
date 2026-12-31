@@ -17,7 +17,9 @@ async function setPureListening(input) {
     return;
   }
   delete cfg.pureLocked;
+  const style = cfg.lyricStyle;
   Object.assign(cfg, settings);
+  cfg.lyricStyle = style;
   ++translationRevision;
   readingRequest = localRequest = null;
   if (enabled) {
@@ -26,6 +28,7 @@ async function setPureListening(input) {
     releaseLyricBuffers();
     discardStagedScore();
   }
+  refreshLyricLabs();
   syncTheme();
   syncRenderBudget();
   syncSpectrum();

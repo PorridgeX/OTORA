@@ -130,6 +130,8 @@ function lyricPack(language, size, detail, type = 'speech') {
     if (pack?.busy) later(op, () => read(), 650);
     else if (downloading && pack?.installed) {
       if (translation) return refreshLocalTranslations();
+      // Japanese and English also install the runtime used by Mandarin.
+      if (gpu && language !== 'mandarin' && !mandarinGpuPack.installed) mandarinGpuPack.read();
       if (field === 'japaneseTiming') readingPackInstalled();
       if (cfg[field] && !lyricPickerOpen() && !$('#mask:not([hidden]) .lyricEditor'))
         await refreshAutomaticLyrics();
@@ -150,7 +152,9 @@ const recognitionPacks = [
   lyricPack('japanese', '130 MiB', '对照人声逐行逐字对齐，并判断多音词的读法。关闭识别后仍可用词典显示平假名和罗马音。'),
   lyricPack('english', '139 MiB', '分离人声后对齐英文歌词。中文和日语歌中的英文句子也会自动使用英语包。未安装或关闭时使用基础对齐。'),
 ];
+const mandarinGpuPack = lyricPack('mandarin', '24 MiB', '复用普通话歌声识别包，在显卡上对齐中文歌词。只需安装共享运行库。', 'gpu');
 const gpuPacks = [
+  mandarinGpuPack,
   lyricPack('japanese', '360 MiB', '配合日语歌声识别包，使用显卡对齐日语歌词。', 'gpu'),
   lyricPack('english', '360 MiB', '配合英语歌声识别包，使用显卡分离人声并对齐英文歌词。', 'gpu'),
 ];
@@ -404,8 +408,8 @@ actions.alignLyrics = opener => {
     </section>` : ''}
     ${acceleration ? `<section aria-label="GPU 加速">
       <h3>GPU 加速</h3>
-      <p class="cuePackNote">可选，下载后手动开启。首次额外下载约 24 MiB 的共享 DirectML 运行库。显卡不可用时自动切回 CPU。</p>
-      <p class="cuePackNote">仅影响新分析的歌曲，保留已有缓存和手动校正。使用全精度模型，个别字的时间可能与原模型不同。</p>
+      <p class="cuePackNote">开启对应语言的歌声识别后生效。三个语言共用 DirectML 运行库，首次下载约 24 MiB。显卡不可用时自动切回 CPU。</p>
+      <p class="cuePackNote">仅影响新分析的歌曲，保留已有缓存和手动校正。个别字的时间可能与 CPU 结果略有不同。</p>
       ${acceleration}
     </section>` : ''}
     ${translationSettings()}`, 'cueSettings');

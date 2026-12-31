@@ -26,22 +26,23 @@ function control(action, value) {
 function playbackCollection(opts) {
   return opts?.artist ? 'artist' : opts?.album ? 'album' : '';
 }
-function play(id, opts = {}, random = false) {
+function play(id, opts = {}, random = false, ordered = false) {
   if (id && tracks.get(id)?.missing) return notify('文件不在原位置，请检查所在磁盘');
   const collection = playbackCollection(opts);
   if (collection) {
     const op = collection === 'artist' ? 'playArtist' : 'playAlbum';
     return command(op, random ? { id, opts, random } : { id, opts });
   }
-  if (random) cfg.shuffle = true;
-  return command('start', { id, opts, random });
+  // The backend knows how many results are actually playable. A single
+  // result keeps both the original queue and its shuffle setting.
+  return command('start', { id, opts, random, ordered });
 }
 let simplePlayback = false;
 function syncListeningMode() {
   if (simplePlayback === !!cfg.pureListening) return;
   simplePlayback = !!cfg.pureListening;
   if (simplePlayback) {
-    scrubTrail = hoverTrail = null;
+    scrubTrail = hoverTrail = seekGlow = paintedFill = hoverPreview = null;
     waveLights.clear();
     visual.waveFrom = samples = [];
     visual.buffered = null;
@@ -69,6 +70,75 @@ async function loadTrackWave(id, previousWave = samples) {
   visual.settled = false;
   visual.waveStart = performance.now();
 }
+
+// The queue and lyric clock still belong to the outgoing song. Stage a
+// single local cover without changing Artwork, selecting a row or seeking.
+async function stageMixCover(mix) {
+  try {
+    const url = await largeCoverURL(mix.to);
+    if (visual.mix !== mix) return;
+    const source = await Artwork.decode(url, summary.scenes.indexOf(mix.to));
+    if (visual.mix !== mix || !source) return;
+    mix.source = source;
+    syncSmartMix();
+  } catch { /* A missing cover must not interrupt playback. */ }
+}
+
+function mixLayer(holder, source, amount) {
+  if (!holder || !source) return;
+  let layer = $(':scope > .mixIncoming', holder);
+  if (!layer) {
+    layer = source.cloneNode();
+    if (source instanceof HTMLCanvasElement) layer.getContext('2d').drawImage(source, 0, 0);
+    layer.className = 'mixIncoming';
+    layer.setAttribute('aria-hidden', 'true');
+    layer.draggable = false;
+    holder.append(layer);
+  }
+  layer.style.setProperty('--mix-opacity', amount);
+}
+
+function syncSmartMix() {
+  const current = visual.mix, incoming = state?.mix;
+  if (!current && !incoming) return;
+  const to = cfg.smartMix && !cfg.pureListening && canMove() && !visualsPaused() && incoming?.next?.id;
+  if (current && (current.from !== track?.id || current.to !== to)) {
+    visual.mix = null;
+    visual.settled = false;
+    canvasDirty = true;
+    // A normal handoff replaces these nodes in changeTrack/deckTrack.
+    // Retain the final composite until that swap, avoiding a one-frame flash.
+    if (track?.id === current.to) return current;
+    $$('.mixIncoming').forEach(el => el.remove());
+    for (const el of $$('.mixOutgoing')) {
+      el.classList.remove('mixOutgoing');
+      el.style.removeProperty('--mix-opacity');
+    }
+  }
+  if (!to || !track || to === track.id) return;
+  if (!visual.mix) {
+    visual.mix = {from: track.id, to};
+    stageMixCover(visual.mix);
+  }
+  const mix = visual.mix;
+  const smooth = t => t * t * (3 - 2 * t);
+  mix.amount = smooth(clamp(incoming.progress));
+  const ink = 1 - .94 * smooth(clamp((incoming.progress - .36) / .64));
+  for (const el of $$('#focus h1, #focus .credit, #focus .format, #sleeve h1, #sleeve p, #deckTrack > span:last-child, #verses')) {
+    el.classList.add('mixOutgoing');
+    el.style.setProperty('--mix-opacity', ink);
+  }
+  if (!mix.source) return;
+  for (const holder of $$('.art.large, #deckTrack .art, #backprint, .scorePaper .printSource'))
+    mixLayer(holder, mix.source, mix.amount);
+  if (view === 'immersive' && cfg.lyricStyle !== 'classic') {
+    mix.sample ??= OtoraPalette.analyze(mix.source);
+    mix.palette ??= AmbientLight.palette(mix.sample?.pixels);
+    mixLayer($('.lightLayer .printSource'), Artwork.backdrop(mix), mix.amount);
+    visual.settled = false;
+  }
+}
+
 function applyStatus(s, revision = windowRevision, replaceQueue = false, activity = activityRevision) {
   if (!s) return;
   const prev = state;
@@ -84,7 +154,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
   }
   if (!sameTrack) {
     cancelScrub();
-    scrubTrail = hoverTrail = null;
+    scrubTrail = hoverTrail = seekGlow = paintedFill = hoverPreview = null;
     pendingSeek = null;
   }
   // A delayed poll can trail the animation clock by a few milliseconds. Hold
@@ -105,10 +175,12 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
     track?.artist !== s.track?.artist ||
     track?.album !== s.track?.album;
   const orderChanged = prev?.queueVersion !== s.queueVersion;
+  const shuffleChanged = typeof s.shuffle === 'boolean' && cfg.shuffle !== s.shuffle;
+  if (shuffleChanged) cfg.shuffle = s.shuffle;
   const volumeChanged = s.masterVolume != null && cfg.volume !== s.masterVolume && !volumePending;
   if (volumeChanged) cfg.volume = s.masterVolume;
   const switcher =
-    changed || orderChanged || volumeChanged ||
+    changed || orderChanged || shuffleChanged || volumeChanged ||
     playRequested(prev) !== playRequested(s) ||
     prev?.playing !== s.playing ||
     prev?.fadingOut !== s.fadingOut ||
@@ -120,11 +192,13 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
   playingTime = s.position;
   stamp = now;
   track = remember(s.track);
+  const handoff = syncSmartMix();
   if (s.lyricJob && !changed) showLyricProgress(s.lyricJob);
   if (heartChanged) showFavorite(track);
   if (!$('#mask').hidden) updateAudioRoute();
   if (changed) {
     discardStagedScore();
+    if (view !== 'immersive') matchLyricStyle();
     const previousWave = samples;
     if (!track || !canMove() || analysisPaused()) samples = [];
     localRequest = null;
@@ -138,7 +212,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
       loadTrackWave(track.id, previousWave);
       localLyrics = fetchLyrics();
     }
-    const ready = warmCover(track?.id);
+    const ready = warmCover(track?.id, handoff);
     if (!track && view === 'immersive') go('home');
     if (surface.childElementCount && ['home', 'immersive'].includes(view))
       changeTrack(track?.id, ready, localLyrics);

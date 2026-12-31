@@ -11,6 +11,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .backup import Backup
 from .bili_buffer import is_buffering
 from .bili_online import BiliOnline
 from .cloud_lyrics import CloudLyrics, translation_error
@@ -18,6 +19,7 @@ from .credit_review import CreditReview, enabled as review_enabled
 from .library import EXTENSIONS, Library
 from .listening_mode import LOCKED, LOCK_MESSAGE, effective
 from .lyric_credits import credit_indices
+from .lyric_pins import load_pins, save_pin
 from .lyric_prefetch import TIMING_OPTIONS, LyricPrefetch
 from .lyric_timing import LyricTiming, resolve_source
 from .lyric_translation import LyricTranslation
@@ -31,7 +33,8 @@ from .windows_gpu import GpuMonitor
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ROOT / "assets" / "scenes"
 _RECOGNITION_PACKS = {"mandarinPack": "pack", "japanesePack": "japanese_pack", "englishPack": "english_pack",
-                      "japaneseGpuPack": "japanese_gpu", "englishGpuPack": "english_gpu"}
+                      "mandarinGpuPack": "mandarin_gpu", "japaneseGpuPack": "japanese_gpu",
+                      "englishGpuPack": "english_gpu"}
 _TRANSLATION_FIELDS = {"japaneseTranslation": "ja_pack", "englishTranslation": "en_pack"}
 _TRANSLATION_PACKS = {field + "Pack": name for field, name in _TRANSLATION_FIELDS.items()}
 
@@ -45,6 +48,7 @@ _BROWSE_OPS = frozenset({
 class DesktopAPI:
     def __init__(self, home, media=True):
         self._home = Path(home)
+        self._backup = Backup(self)
         new = not (self._home / "library.sqlite3").exists()
         self._lib = Library(str(home))
         self._online = OnlineLyrics(self._home)
@@ -57,6 +61,8 @@ class DesktopAPI:
         self._task = {"serial": 0, "busy": False}
         self._gate = threading.Lock()
         self._wave = threading.Semaphore(1)
+        self._pulse = threading.Semaphore(1)
+        self._pulse_request = None
         self._placement = None
         self._tray = None
         self._mini = None
@@ -78,6 +84,8 @@ class DesktopAPI:
         self._gpu = GpuMonitor(self._player.dead)
         self._analysis_waiting = threading.Event()
         self._analysis_revision = 0
+        self._player.mix.deferred = self._hold_analysis
+        self._player.mix.lyrics = self._mix_lyrics
         self._prefetch = LyricPrefetch(self._player, self._timing, self._online, self._scenes,
                                        defer=self._hold_analysis)
         self._bili = BiliOnline(self._home, self._lib, self._player, self._index_download)
@@ -240,11 +248,21 @@ class DesktopAPI:
             return self._placement.action(action)
         return self._window_state()
 
+    def _mix_lyrics(self, track, note, settings):
+        # Read sidecars, manual corrections and already cached results only.
+        override = note.get("file")
+        doc, _ = resolve_source(track, override, self._online, note.get("preferOnline") is True)
+        result = self._timing.apply(track, doc, override, dict(settings, offset=note.get("offset")))
+        return dict(result, creditLines=credit_indices(track, result["lines"]))
+
     def _hold_analysis(self):
         # The prefetch thread and long decodes renew the monitor even if
         # WebView2 stops polling in the tray. status() only reads a sample.
-        return bool(self._placement and not self._pure and self._player.settings.get("deferAnalysis")
+        held = bool(self._placement and not self._pure and self._player.settings.get("deferAnalysis")
                     and self._gpu.status(True))
+        if held:
+            self._timing.mandarin_sessions.clear()
+        return held
 
     def _analysis_deferred(self):
         if not self._hold_analysis():
@@ -589,6 +607,8 @@ class DesktopAPI:
             if "deepseekTranslation" in p:
                 raise ValueError("请在歌词翻译中设置 DeepSeek")
             player.update(p)
+            if p.get("pureListening") is True or p.get("labPulse") is False:
+                self._pulse_request = None
             if "pureListening" in p:
                 self._prefetch.invalidate()
                 self._analysis_waiting.clear()
@@ -604,6 +624,8 @@ class DesktopAPI:
                 self._placement.listening_mode(self._pure)
         if "artistPhotos" in p or "pureListening" in p:
             self._portraits.enable(settings["artistPhotos"])
+        if {"mandarinTiming", "mandarinGpu", "autoAlignLyrics", "audioWordTiming"} & p.keys():
+            self._timing.mandarin_sessions.clear()
         return settings
 
     def _waveform(self, id, p):
@@ -627,6 +649,44 @@ class DesktopAPI:
                                                  defer=self._analysis_deferred)
                 return {"samples": samples, "bpm": bpm} if p.get("withTempo") else samples
             return []
+
+    def _pulse_analysis(self, id, p):
+        # Only the current local track is eligible. A new request supersedes
+        # any outstanding decode without blocking status or transport commands.
+        token = p.get("token")
+        if not isinstance(token, str) or not token:
+            return {}
+        if p.get("cancel"):
+            if self._pulse_request == token:
+                self._pulse_request = None
+            return {}
+        if type(id) is not int or id <= 0:
+            return {}
+        player = self._player
+
+        def eligible():
+            current = player.cur
+            return (current and current["id"] == id and not current.get("online")
+                    and player.settings.get("labPulse") and player._wanted
+                    and not self._pure and not player.dead.is_set())
+
+        if not eligible():
+            return {}
+        self._pulse_request = token
+
+        def active():
+            return self._pulse_request == token and eligible()
+
+        with self._pulse:
+            if not active():
+                return {}
+            track = self._lib.get(id)
+            if not track or track.get("online"):
+                return {}
+            from .pulse import analyze_pulse
+
+            return analyze_pulse(track["path"], str(self._home / "pulse"),
+                                 active=active, defer=self._hold_analysis)
 
     def _browse(self, op, id, p):
         lib = self._lib
@@ -659,7 +719,7 @@ class DesktopAPI:
                 items=[t for t in lib.get_many(order[start : start + p["limit"]]) if t],
             )
         if op == "groups":
-            return lib.groups(p["kind"], p.get("search", ""), artists=p.get("artists"),
+            return lib.groups(p["kind"], p.get("search", ""), artist=p.get("artist"), artists=p.get("artists"),
                               lossless=p.get("lossless"), alpha=p.get("alpha", False), include_release=True)
         if op == "favoriteArtist":
             return lib.favorite_artist(p["name"], p["value"])
@@ -677,9 +737,12 @@ class DesktopAPI:
             size = p.get("size", 760 if p.get("big") else 128)
             if type(size) is not int or size not in (128, 320, 480, 760):
                 raise ValueError("不支持的封面尺寸")
+            # Only the Liquid Glass backdrop needs a single full-window cover.
+            poster = (p.get("liquid") is True and len(p["ids"]) == 1
+                      and self._player.settings.get("labLiquid") and not self._pure)
             res = {}
             for i in p["ids"][:60]:
-                path = lib.cover(i, size)
+                path = lib.cover(i, poster=True) if poster else lib.cover(i, size)
                 res[i] = Path(path).as_uri() if path else None
             return res
 
@@ -688,6 +751,10 @@ class DesktopAPI:
         id = p.get("id")
         if op == "bili":
             return self._online_audio(p)
+        if op == "backup":
+            return self._backup.invoke(p)
+        if op == "lyricPin":
+            return save_pin(lib, p, effective(player.settings))
         if op in _RECOGNITION_PACKS or op in _TRANSLATION_PACKS:
             if self._pure and p.get("action") == "install":
                 raise ValueError(LOCK_MESSAGE)
@@ -723,6 +790,7 @@ class DesktopAPI:
                 installedTranslations=[op for op, name in _TRANSLATION_PACKS.items()
                                        if getattr(self._translation, name).status()["installed"]],
                 albumAccents=lib.album_accents(),
+                lyricPins=load_pins(lib),
                 artistPortraits=True,
                 state=self._status(),
                 development=self._development,
@@ -789,7 +857,7 @@ class DesktopAPI:
         elif op == "playAlbum":
             player.play_album(p.get("opts"), id, p.get("random", False))
         elif op == "start":
-            player.start(p.get("opts", {}), id, p.get("random", False))
+            player.start(p.get("opts", {}), id, p.get("random", False), ordered=p.get("ordered") is True)
         elif op == "config":
             return self._configure(p)
         elif op == "devices":
@@ -839,6 +907,8 @@ class DesktopAPI:
             return
         elif op == "wave":
             return self._waveform(id, p)
+        elif op == "pulse":
+            return self._pulse_analysis(id, p)
         elif op == "lyricTiming":
             return self._timing_action(id, p)
         elif op == "onlineLyrics":

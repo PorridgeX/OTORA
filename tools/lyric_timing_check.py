@@ -368,13 +368,15 @@ def verify_recognition_packs(page, app):
     assert not page.locator(".cueRecognition").count()
     page.evaluate("""() => {
       const api = window.pywebview.api, original = api.invoke;
-      api.invoke = (op, p) => ['japanesePack', 'mandarinPack', 'englishPack', 'japaneseGpuPack', 'englishGpuPack', 'config'].includes(op)
+      api.invoke = (op, p) => ['japanesePack', 'mandarinPack', 'englishPack', 'mandarinGpuPack', 'japaneseGpuPack', 'englishGpuPack', 'config'].includes(op)
         ? window.timingBridge(op, p) : original(op, p);
     }""")
     ja, en = app._timing.japanese_pack, app._timing.english_pack
     with (
         patch.object(app._timing.pack, "status", return_value={"installed": True}),
-        patch.object(app._timing.japanese_gpu, "status", return_value={"installed": True}),
+        patch.object(app._timing.mandarin_gpu, "status", return_value={"installed": False}) as zh_gpu,
+        patch.object(app._timing.japanese_gpu, "status", return_value={"installed": False}),
+        patch.object(app._timing.japanese_gpu, "install", return_value={"installed": True}),
         patch.object(app._timing.english_gpu, "status", return_value={"installed": False}),
         patch.object(ja, "status", return_value={"installed": False}) as status,
         patch.object(ja, "install", side_effect=[{"error": "下载中断"}, {"busy": True, "progress": .42}]) as install,
@@ -404,7 +406,7 @@ def verify_recognition_packs(page, app):
         assert page.locator("#cueMandarin input").is_checked()
         page.keyboard.press("Escape")
         page.wait_for_function("$('#mask').hidden")
-        page.evaluate("() => { Object.assign(cfg, {englishTiming:true, japaneseGpu:false, englishGpu:false}); actions.alignLyrics(); }")
+        page.evaluate("() => { Object.assign(cfg, {englishTiming:true, mandarinGpu:false, japaneseGpu:false, englishGpu:false}); actions.alignLyrics(); }")
         page.wait_for_function("$('#cueJapanese [aria-busy]')?.textContent.includes('76%')")
         page.wait_for_function("$('#cueEnglish button')?.disabled === false")
         english = page.locator("#cueEnglish")
@@ -432,6 +434,16 @@ def verify_recognition_packs(page, app):
         page.wait_for_function("!cfg.japaneseTiming && cfg.mandarinTiming && cfg.englishTiming")
         assert page.evaluate("window.timingBridge('config', {}).then(r => r.data.japaneseTiming)") is False
         assert "360 MiB" in page.locator("#cueEnglishGpu").inner_text()
+        assert "复用普通话歌声识别包" in page.locator("#cueMandarinGpu").inner_text()
+        assert "24 MiB" in page.locator("#cueMandarinGpu").inner_text()
+        # Installing either larger pack makes the shared runtime available
+        # immediately, even while the settings page stays open.
+        zh_gpu.return_value = {"installed": True}
+        page.locator("#cueJapaneseGpu button").click()
+        page.wait_for_function("$('#cueMandarinGpu input') && $('#cueJapaneseGpu input')")
+        page.locator("#cueMandarinGpu label").click()
+        page.wait_for_function("cfg.mandarinGpu && cfg.mandarinTiming && !cfg.japaneseGpu && !cfg.englishGpu")
+        assert page.evaluate("window.timingBridge('config', {}).then(r => r.data.mandarinGpu)") is True
         assert not page.locator("#cueJapaneseGpu input").is_checked()
         page.locator("#cueJapaneseGpu label").click()
         page.wait_for_function("cfg.japaneseGpu && !cfg.englishGpu && !cfg.japaneseTiming")

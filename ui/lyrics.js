@@ -116,10 +116,9 @@ function rememberReadingPosition() {
 }
 function fadeLyricsOut() {
   // The previous score can still be painted during the cover transition.
-  if (timingPrompt) {
-    clearTimingPrompt();
-    $('#lyricActivity')?.setAttribute('hidden', '');
-  }
+  if (timingPrompt) clearTimingPrompt();
+  const hint = $('#lyricActivity');
+  if (hint) setLyricActivityPhase(hint, '');
   const el = $('#verses');
   if (!el || !el.childElementCount) return;
   releaseLyrics();
@@ -411,6 +410,48 @@ function syncTimingPrompt(available) {
   $('#listenTools [data-act="alignLyrics"]')?.classList.add('timingHint');
   return advice;
 }
+const reduceNoticeMotion = matchMedia('(prefers-reduced-motion: reduce)');
+function setLyricActivityPhase(hint, phase) {
+  const move = canMove() && !cfg.pureListening && !reduceGraphics() && !visualsPaused() &&
+    !reduceNoticeMotion.matches && view === 'immersive' && !listening.inert;
+  if (!move) {
+    hint.arrival?.cancel();
+    hint.outgoing?.remove();
+  }
+  if (hint.phase === phase) return;
+  // The live region and its actions change immediately. Leave at most one
+  // inert, non-announcing copy in the old position for the short crossfade.
+  const progress = hint.arrival?.playState === 'running'
+    ? hint.arrival.effect.getComputedTiming().progress || 0 : 1;
+  if (move && !hint.hidden && progress > .05) {
+    hint.outgoing?.remove();
+    const out = hint.outgoing = hint.cloneNode(true);
+    out.removeAttribute('id');
+    out.removeAttribute('role');
+    out.setAttribute('aria-hidden', 'true');
+    out.inert = true;
+    out.classList.add('lyricActivityOut');
+    for (const button of $$('button', out)) button.removeAttribute('data-act');
+    hint.after(out);
+    const alpha = out.matches('.matched, .timingWarning') ? 1 : .84;
+    const done = () => {
+      out.remove();
+      if (hint.outgoing === out) hint.outgoing = null;
+    };
+    out.animate([
+      { opacity: alpha * progress, translate: `0 ${3 * (1 - progress)}px` },
+      { opacity: 0, translate: '0 -3px' },
+    ], {duration: 145, easing: 'ease-out', fill: 'forwards'}).finished.then(done, done);
+  }
+  hint.arrival?.cancel();
+  hint.phase = phase;
+  hint.hidden = !phase;
+  if (move && phase) {
+    hint.arrival = hint.animate([{offset: 0, opacity: 0, translate: '0 3px'}], {
+      duration: 220, delay: hint.outgoing ? 65 : 0, fill: 'backwards', easing: 'ease-out',
+    });
+  }
+}
 function syncLyricActivity() {
   const el = $('#verses');
   if (!el || el.inert || listening.dataset.track !== String(track?.id)) return;
@@ -442,33 +483,47 @@ function syncLyricActivity() {
   const advice = syncTimingPrompt(compact && !busy && !message);
   if (advice) message = '逐行、逐字对齐未成功';
   if (!message) {
-    if (hint) hint.hidden = true;
+    if (hint) setLyricActivityPhase(hint, '');
     return;
   }
   if (!hint) {
-    el.insertAdjacentHTML('afterend', '<div id="lyricActivity" role="status" aria-atomic="true">' +
+    el.insertAdjacentHTML('afterend', '<div id="lyricActivity" class="lyricActivity" role="status" aria-atomic="true" hidden>' +
       '<span aria-hidden="true"><i></i><i></i><i></i><i></i></span><span></span></div>');
     hint = $('#lyricActivity');
   }
+  const kind = advice ? 'timing' : lyrics.offerVersions ? 'version' : '';
+  // Percentages are updates to the running phase, not new notices.
+  const percent = /\s+(\d{1,3}%)(?=…?$)/.exec(message);
+  const phase = percent ? message.slice(0, percent.index) + message.slice(percent.index + percent[0].length) : message;
+  const next = [compact, busy, kind, phase].join(':');
+  const continuing = hint.phase === next;
+  setLyricActivityPhase(hint, next);
   hint.classList.toggle('compact', compact);
   hint.classList.toggle('busy', busy);
-  hint.hidden = false;
   const text = hint.children[1];
-  if (text.textContent !== message) text.textContent = message;
+  if (text.textContent !== message) {
+    if (percent && continuing && text.firstElementChild) {
+      text.firstElementChild.textContent = percent[1];
+    } else if (percent) {
+      const value = document.createElement('span');
+      value.className = 'lyricPercent';
+      value.textContent = percent[1];
+      text.replaceChildren(message.slice(0, percent.index) + ' ', value, message.slice(percent.index + percent[0].length));
+    } else text.textContent = message;
+  }
   if (text.title !== advice) {
     text.title = advice;
     if (advice) hint.setAttribute('aria-label', message + '。' + advice);
     else hint.removeAttribute('aria-label');
   }
   // Keep keyboard focus and hover stable while the same message is visible.
-  const kind = advice ? 'timing' : lyrics.offerVersions ? 'version' : '';
   if (hint.dataset.kind !== kind) {
     hint.dataset.kind = kind;
     while (hint.childElementCount > 2) hint.lastElementChild.remove();
     if (advice) hint.insertAdjacentHTML('beforeend',
-      '<button type="button" data-act="reviewTiming">' + icon('wand-sparkles', 14) + '逐句校正</button>' +
+      '<button type="button" class="reviewTiming" data-act="reviewTiming">' + icon('wand-sparkles', 14) + '逐句校正</button>' +
       '<button type="button" data-act="retryTimingLyrics">换在线歌词</button>' +
-      '<button type="button" data-act="dismissTiming" aria-label="关闭提示">' + icon('x', 15) + '</button>');
+      '<button type="button" class="dismissTiming" data-act="dismissTiming" aria-label="关闭提示">' + icon('x', 15) + '</button>');
     else if (lyrics.offerVersions) hint.insertAdjacentHTML('beforeend',
       '<button type="button" data-act="changeLyricVersion">换版本</button>');
   }
@@ -772,8 +827,6 @@ function syncLines(position, refreshWords = false, resume = false) {
     mountWordWindow(el.children, i);
     activeWords = wordCells(el.children[i], i);
   }
-  if (!browsingLyrics && (changed || layout || resume))
-    scrollLine((first && !layout?.before) || listening.inert, layout?.before);
   if (scoreRows[i].beat) lightBeats(el.children[i], scoreRows[i], time);
   // Fill follows the audio clock, including reverse seeks and pauses. Only
   // tokens whose progress changed since the previous frame incur a style write.
@@ -801,4 +854,8 @@ function syncLines(position, refreshWords = false, resume = false) {
     span.classList.toggle('done', p >= 1);
   }
   if (activeAnnotations) lightAnnotations(sung, glow);
+  // The scroll measurement flushes styles. Commit the word clock first,
+  // including when revisiting a row that still has its old completed cells.
+  if (!browsingLyrics && (changed || layout || resume))
+    scrollLine((first && !layout?.before) || listening.inert, layout?.before);
 }

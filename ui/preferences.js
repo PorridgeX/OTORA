@@ -62,7 +62,7 @@ function bindLyricPreferences(panel) {
   const defaults = {lyricSize: 29, lyricWeight: null, lyricWeightEn: null, lyricWeightJa: null,
     lyricBlur: 100, lyricGlow: 100};
   const populate = () => {
-    const defaultWeight = !lyrics.synced ? 600 : cfg.lyricStyle === 'ambient' ? 740 : 790;
+    const defaultWeight = !lyrics.synced ? 600 : cfg.lyricStyle === 'classic' ? 790 : 740;
     for (const input of $$('input', appearance)) {
       input.value = cfg[input.name] ?? defaults[input.name] ?? defaultWeight;
       displayLyricRange(input);
@@ -112,7 +112,7 @@ function fadeSettings() {
     <output></output></label>`;
   return `<div class="subhead">音乐淡入淡出</div>
     ${slider('fadeInMs', '淡入') + slider('fadeOutMs', '淡出')}
-    <small class="lyricPolicy">暂停时淡出，继续播放时淡入。设为 0 可关闭对应效果。自然切歌沿用这两个时长，手动切歌时淡出最多 0.15 秒。</small>`;
+    <small class="lyricPolicy">暂停时淡出，继续播放时淡入。设为 0 可关闭对应效果。普通自动切歌沿用这两个时长，手动切歌时淡出最多 0.15 秒。</small>`;
 }
 const accentLabel = cover => cover ? '备用强调色' : '强调色';
 
@@ -162,24 +162,111 @@ function generalPreferences() {
   <div class="subhead">音乐库<span class="spacer"></span>${label('import', 'folder', '曲库管理')}</div>
   ${artistPortraitsAvailable ? toggle('artistPhotos', '自动获取艺术家图片') +
     '<small class="lyricPolicy">浏览时仅用艺术家名称查询 QQ 音乐和网易云音乐。关闭后仍可显示本机缓存。</small>' : ''}
+  <div class="subhead">数据备份与迁移<span class="spacer"></span>${label('backup', 'hard-drive', '管理数据')}</div>
+  <small class="lyricPolicy">备份或恢复个人数据，也可以重新指定移动后的音乐目录。全程离线，无需登录。</small>
   <details><summary>${icon('keyboard', 17)}快捷键</summary>
     <p>空格 播放或暂停　 ← / → 快进退 5 秒　 Ctrl + ← / → 切歌<br>Ctrl + K 搜索　Ctrl + O 导入　L / F 展开或收起歌词　Q 队列<br>A 选段循环　M 静音　F11 切换全屏　Esc 退出全屏或返回</p>
   </details>
-  <small class="version">OTORA　/　0.6.0　 ·　 音乐播放器</small>`;
+  <div class="subhead">实验室</div>
+  ${toggle('labLiquid', '液态玻璃')}
+  <small class="lyricPolicy">开发中 · GPU 占用较高。用高清曲绘、折射与动态高光呈现歌词。</small>
+  ${toggle('labPulse', 'PULSE 脉冲')}
+  <small class="lyricPolicy">开发中 · CPU 和 GPU 占用较高。离线分析鼓点，驱动实时光影。可在「外观设置」单独调节底鼓与军鼓。</small>
+  <small class="version">OTORA　/　0.7.0　 ·　 音乐播放器</small>`;
 }
 
 function playbackPreferences() {
   return `<div class="subhead">播放行为</div>
     ${toggle('resume', '启动时恢复上次进度')}
+    ${toggle('smartMix', '智能无缝混音')}
+    <small class="lyricPolicy">自动连播本地歌曲时，离线分析节拍、响度和人声，选择合适的时机交叉淡入淡出。手动切歌或不适合混音时按普通方式切换。</small>
     ${fadeSettings()}
     <div class="subhead">播放工具</div>
     <div class="inline">${label('eq', 'sliders-vertical', '音频控制台') + label('sleepMenu', 'timer', '睡眠定时')}</div>`;
+}
+
+function liquidPreferences() {
+  const sliders = Object.entries(LiquidGlass.controls).map(([key, [label, min, max]]) =>
+    preferenceRange('liquid' + key[0].toUpperCase() + key.slice(1), label, min, max, 5)).join('');
+  return `<section id="liquidSettings" aria-label="液态玻璃">
+    <div class="subhead">液态玻璃<span class="spacer"></span>
+      <button type="button" id="resetLiquid">${icon('rotate-ccw',14)}恢复默认</button>
+    </div>
+    <small class="lyricPolicy">${cfg.pureListening ? pureHint :
+      '仅影响液态玻璃歌词。调低曲绘占比，背景会渐渐过渡到封面配色。'}</small>
+    <div class="previewStrip" aria-hidden="true" ${cfg.pureListening ? 'hidden' : ''}>
+      <div id="liquidPreview"><canvas></canvas><span>${icon('skip-back',13,true)}${icon('play',15,true)}${icon('skip-forward',13,true)}</span></div>
+    </div>
+    <small id="liquidFallback" class="lyricPolicy" hidden>未能启用 WebGL 2，当前显示静态曲绘。折射和高光设置已保留。</small>
+    ${sliders}
+    <small class="lyricPolicy" id="liquidHelp"></small>
+    <label class="switch">歌曲信息随控件隐藏
+      <input type="checkbox" id="liquidHideTrackInfo" name="liquidHideTrackInfo" aria-describedby="liquidTrackHelp"><i></i>
+    </label>
+    <small class="lyricPolicy" id="liquidTrackHelp"></small>
+  </section>`;
+}
+
+function bindLiquidPreferences(panel) {
+  const group = $('#liquidSettings', panel);
+  if (!group) return;
+  const ranges = $$('input[type="range"]', group);
+  const hideInfo = $('#liquidHideTrackInfo', group);
+  const syncTrackInfo = enabled => {
+    hideInfo.checked = !!LiquidGlass.tuning.hideTrackInfo;
+    hideInfo.disabled = cfg.pureListening || !enabled;
+    $('#liquidTrackHelp', group).textContent = cfg.pureListening ? pureHint : enabled ?
+      '3 秒无操作后，歌曲信息随播放栏一起隐藏。移动鼠标即可重新显示。' :
+      '请先在「歌词设置」中开启「自动隐藏歌词控件」。';
+  };
+  hideInfo.form.elements.autoHideLyrics.onchange = e => syncTrackInfo(e.target.checked);
+  const sync = () => {
+    syncTrackInfo(cfg.autoHideLyrics);
+    for (const el of ranges) {
+      const key = el.name.slice('liquid'.length).toLowerCase();
+      el.value = LiquidGlass.tuning[key];
+      displayLyricRange(el);
+    }
+    $('#liquidHelp', group).textContent = !cfg.motion ? '开启界面动效后，动态幅度生效。' :
+      '沿预览图中的玻璃边缘移动鼠标或按下，查看折射和高光的变化。';
+  };
+  if (cfg.pureListening) {
+    for (const el of $$('input,button', group)) el.disabled = true;
+    group.classList.add('pureDisabled');
+    $('#liquidHelp', group).hidden = true;
+  }
+  group.oninput = ({target}) => {
+    if (target === hideInfo) return LiquidGlass.tune({...LiquidGlass.tuning, hideTrackInfo:target.checked});
+    const key = target.name.slice('liquid'.length).toLowerCase();
+    LiquidGlass.tune({...LiquidGlass.tuning, [key]:target.valueAsNumber});
+    displayLyricRange(target);
+  };
+  // Experimental values aren't part of the shared settings schema.
+  group.onchange = event => event.stopPropagation();
+  $('#resetLiquid', group).onclick = () => {
+    LiquidGlass.tune({});
+    sync();
+  };
+  return sync;
+}
+
+function pulsePreferences() {
+  return `<section id="pulseSettings" aria-label="PULSE 脉冲">
+    <div class="subhead">PULSE 脉冲<span class="spacer"></span>
+      <button type="button" id="resetPulseDrums">${icon('rotate-ccw',14)}恢复默认</button>
+    </div>
+    <small class="lyricPolicy">只调节鼓点的视觉强度，音量不变。暂停时用示例节拍预览。</small>
+    <div class="previewStrip" aria-hidden="true"><canvas id="pulsePreview"></canvas></div>
+    ${preferenceRange('pulseKick', '底鼓强度', 0, 200, 5)}
+    ${preferenceRange('pulseSnare', '军鼓强度', 0, 200, 5)}
+  </section>`;
 }
 
 function visualPreferences() {
   return `${interfacePreferences()}
     <div class="subhead">${toggle('spectrum', '音乐可视化')}</div>
     <small class="lyricPolicy">播放台和经典歌词显示频谱，沉浸歌词的背景随音乐起伏。</small>
+    <section>
     <div class="subhead">沉浸背景与文字<span class="spacer"></span>
       <button id="resetPulse" type="button">${icon('rotate-ccw', 14)}重置色彩与呼吸</button>
     </div>
@@ -197,11 +284,16 @@ function visualPreferences() {
     <small class="lyricPolicy" id="richnessHelp">调高可突出封面中的不同颜色。</small>
     ${preferenceRange('ambientPulse', '呼吸幅度', 0, 200, 5)}
     <small class="lyricPolicy" id="pulseHelp">随节拍增强，缓慢回落。设为 0% 保持静态。</small>
-    <small id="pulseStatus" role="status" hidden></small>`;
+    <small id="pulseStatus" role="status" hidden></small>
+    </section>
+    ${cfg.labLiquid ? liquidPreferences() : ''}
+    ${cfg.labPulse ? pulsePreferences() : ''}`;
 }
 
 // A short grace period keeps switching preference tabs instant.
 function stopAmbientPreview() {
+  LiquidGlass.stopPreview();
+  Pulse.stopPreview();
   if (!visual.preview) return;
   cancelAnimationFrame(visual.previewFrame);
   visual.previewObserver?.disconnect();
@@ -218,6 +310,8 @@ function previewAmbient(panel, restoring = false) {
   if (lyricActivityLevel === 'hidden') return;
   clearTimeout(timers.previewRetire);
   const holder = $('#ambientPreview', panel), caption = $('span', holder);
+  if (cfg.labLiquid) LiquidGlass.preview(panel);
+  if (cfg.labPulse) Pulse.preview(panel);
   const mask = $('#mask');
   const sample = new Uint8ClampedArray([
     74, 100, 192, 255, 204, 99, 69, 255, 122, 66, 136, 255, 62, 160, 166, 255,
@@ -269,10 +363,12 @@ function previewAmbient(panel, restoring = false) {
 }
 
 function bindVisualPreferences(panel) {
+  const syncLiquid = bindLiquidPreferences(panel);
   const brightness = $('#lyricBrightness', panel);
-  const ranges = [$('#ambientPulse', panel), $('#ambientRichness', panel)];
+  const ranges = $$('#ambientPulse, #ambientRichness, #pulseKick, #pulseSnare', panel);
   const status = $('#pulseStatus');
   const sync = () => {
+    syncLiquid?.();
     status.textContent = !cfg.spectrum ? '开启「音乐可视化」后，色彩丰富度和呼吸幅度会应用到沉浸背景。' :
       !cfg.motion ? '开启「界面动效」后，背景会随音乐变化。' : '';
     status.hidden = !!cfg.pureListening || !status.textContent;
@@ -297,6 +393,11 @@ function bindVisualPreferences(panel) {
       visual.settled = false;
     };
   }
+  const resetDrums = $('#resetPulseDrums', panel);
+  if (resetDrums) resetDrums.onclick = () => {
+    configure({pulseKick: 100, pulseSnare: 100});
+    sync();
+  };
   $('#resetPulse').onclick = () => {
     configure({ambientPulse: 125, ambientRichness: 100});
     visual.settled = false;
@@ -390,8 +491,9 @@ function preferences(initial = 'general', popover = initial === 'lyrics' && view
   modal('偏好设置', `<div role="tablist" aria-label="设置分类">${tabs}</div>${panels}`, '', null,
     popover ? 'preferences lyricSettings fromLyrics' : 'preferences lyricSettings');
   bindLyricPreferences($('#pref-lyrics'));
-  const syncVisual = bindVisualPreferences($('#pref-visual'));
-  bindPreferenceTabs(initial, syncVisual);
+  const visualPanel = $('#pref-visual');
+  let syncVisual = bindVisualPreferences(visualPanel);
+  bindPreferenceTabs(initial, () => syncVisual());
   AlbumColors.refresh();
   if (state.mini) syncMini(state.mini);
   for (const input of $$('#form [data-fade]')) {
@@ -411,7 +513,28 @@ function preferences(initial = 'general', popover = initial === 'lyrics' && view
   cap.disabled = !cfg.adaptiveGpu;
   syncGpuPolicy();
   lockListeningSettings($('#form'));
-  $('#pref-general').onchange = ({target: el}) => {
+  $('#pref-general').onchange = async ({target: el}) => {
+    if (el.name === 'labLiquid' || el.name === 'labPulse') {
+      el.disabled = true;
+      try {
+        await api('config', {[el.name]: el.checked});
+      } catch {
+        el.checked = !!cfg[el.name];
+        return;
+      } finally {
+        el.disabled = false;
+      }
+      cfg[el.name] = el.checked;
+      refreshLyricLabs();
+      if (!visualPanel.isConnected) return;
+      stopAmbientPreview();
+      el.form.elements.autoHideLyrics.onchange = null;
+      visualPanel.innerHTML = visualPreferences();
+      syncVisual = bindVisualPreferences(visualPanel);
+      AlbumColors.refresh();
+      if (!visualPanel.hidden) syncVisual();
+      return;
+    }
     if (el.name === 'pureListening') return setPureListening(el);
     if (el === cap) return configure({adaptiveFps: Number(el.value)});
     if (el.name === 'adaptiveGpu') cap.disabled = !el.checked;

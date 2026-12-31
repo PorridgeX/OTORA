@@ -9,7 +9,7 @@ from typing import NamedTuple
 from .lyric_timing import resolve_source
 
 TIMING_OPTIONS = ("autoAlignLyrics", "audioWordTiming", "mandarinTiming", "japaneseTiming", "englishTiming",
-                  "japaneseGpu", "englishGpu")
+                  "mandarinGpu", "japaneseGpu", "englishGpu")
 _OPTIONS = (*TIMING_OPTIONS, "onlineLyrics")
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ class LyricPrefetch:
         # These counters only increase when an installation succeeds.
         t = self.timing
         return (t.pack.revision + t.japanese_pack.revision + t.english_pack.revision
-                + t.japanese_gpu.revision + t.english_gpu.revision)
+                + t.mandarin_gpu.revision + t.japanese_gpu.revision + t.english_gpu.revision)
 
     def _state(self):
         p = self.player

@@ -387,17 +387,18 @@ async function loadPortraits() {
   }
 }
 let swapNo = 0;
-function warmCover(id) {
-  return Artwork.select(id, async () => {
-    const key = id + 'L', generation = artGeneration;
-    if (!arts.has(key)) {
-      const data = await api('covers', { big: true, ids: [id] });
-      if (track?.id !== id || artGeneration !== generation) return null;
-      cacheArt(key, data[id]);
-      $$('[data-art="' + key + '"]').forEach((el) => applyArt(key, el));
-    }
-    return cachedArt(key);
-  }, summary.scenes.indexOf(id));
+async function largeCoverURL(id) {
+  const key = id + 'L', generation = artGeneration;
+  if (!arts.has(key)) {
+    const data = await api('covers', { big: true, ids: [id] });
+    if ((track?.id !== id && visual.mix?.to !== id) || artGeneration !== generation) return null;
+    cacheArt(key, data[id]);
+    $$('[data-art="' + key + '"]').forEach((el) => applyArt(key, el));
+  }
+  return cachedArt(key);
+}
+function warmCover(id, handoff) {
+  return Artwork.select(id, () => largeCoverURL(id), summary.scenes.indexOf(id), handoff);
 }
 async function changeTrack(id, ready, localLyrics) {
   const seq = ++swapNo;
@@ -407,13 +408,19 @@ async function changeTrack(id, ready, localLyrics) {
   if (id) await Promise.race([ready, new Promise((r) => setTimeout(r, 190))]);
   if (seq !== swapNo || track?.id !== id) return;
   const full = view === 'immersive';
+  if (!full) matchLyricStyle();
   if (!full && view !== 'home') return;
-  const previous = $('#backprint > :first-child');
+  const mixed = !!$('#focus .mixOutgoing');
+  const previous = $('#backprint > .mixIncoming') || $('#backprint > :first-child');
   const prints = full && $$('.listenPrint > .printSource:first-child', listening);
   const photo = flight?.effect.target || (full ? $('#sleeve .large') : $('.albumHero .large'));
   stopFlight();
   if (surface.className === 'home') home(viewSeq, true);
-  if (full) immersive(false, true);
+  if (full) {
+    // Retarget the skin when the new cover and score are ready, before paint.
+    immersive(false, true);
+    matchLyricStyle();
+  }
   updateButtons();
   mountArts();
   canvasDirty = true;
@@ -423,6 +430,7 @@ async function changeTrack(id, ready, localLyrics) {
     if (full) $$('.listenPrint', listening).forEach((holder, i) => dissolve(prints[i], holder, 680));
     dissolve(photo, cover, 460);
     if (full) revealTrackInfo($('#sleeve h1'), $('#sleeve p'));
+    else if (mixed) revealTrackInfo($('#focus h1'), $('#focus .credit'), $('#focus .format'));
   }
 }
 const quality = (t) =>
@@ -656,6 +664,7 @@ function syncTheme() {
   root.dataset.font = cfg.font;
   root.dataset.density = cfg.density;
   root.classList.toggle('still', !cfg.motion);
+  syncSmartMix();
   syncProgressStyle();
   if (!cfg.motion) {
     stopSkinChange();
@@ -1097,19 +1106,28 @@ function collectionHeading(kind, title) {
     <div class="collectionInfo">
       <div class="eyebrow"><i class="slashes"></i>${kind === 'artist' ? 'ARTIST' : 'ALBUM'}<span></span>${libraryTabs[kind]}</div>
       <h1 title="${esc(title)}">${esc(title)}</h1>
-      <div class="collectionMeta"></div>
+      ${kind === 'artist' ? `<div class="artistTabs" role="group" aria-label="艺术家作品">
+        <button type="button" data-act="artistTab.songs" title="查看全部歌曲">歌曲</button>
+        <button type="button" data-act="artistTab.album" title="查看全部专辑">专辑</button>
+      </div>` : '<div class="collectionMeta"></div>'}
       <small id="num"></small>
     </div>
   </header>`;
 }
 function populateCollection(kind, data) {
   const first = data.items[0];
-  if (kind === 'album') $('.collection.album').albumName = page.opts.album;
-  if (!first) {
-    $('.collectionMeta').replaceChildren();
-    return;
+  mountLyricPinPicker(kind, kind === 'artist' ? page.opts.artist : page.opts.releaseKey || first?.releaseKey || first?.albumKey);
+  const year = data.firstYear || first?.year;
+  const years = year && (data.lastYear > year ? `${esc(year)} – ${esc(data.lastYear)}` : esc(year));
+  if (kind === 'artist') {
+    $('[data-act="artistTab.songs"]').textContent = data.total.toLocaleString() + ' 首';
+    $('[data-act="artistTab.album"]').textContent = (data.albumCount || 0).toLocaleString() + ' 张专辑';
+    $('#num').innerHTML = spanTime(data.duration) + (years ? ' <em>/</em> ' + years : '');
+  } else {
+    $('.collection.album').albumName = page.opts.album;
+    if (!first) $('.collectionMeta').replaceChildren();
   }
-  const meta = [];
+  if (!first) return;
   if (!usePortraits(kind)) {
     const cover = data.coverId || first.id;
     const key = cover + 'L';
@@ -1120,14 +1138,13 @@ function populateCollection(kind, data) {
       mountArts($('.collection'));
     }
   }
-  if (kind === 'album') {
-    const credit = data.credit || first.albumArtist || first.artist;
-    if (credit && credit === first.artist)
-      meta.push(`<button data-act="artist" title="${esc(credit)}">${esc(credit)}</button>`);
-    else if (credit) meta.push(`<span title="${esc(credit)}">${esc(credit)}</span>`);
-  } else if (data.albumCount) meta.push(`<span>${data.albumCount.toLocaleString()} 张专辑</span>`);
-  const year = data.firstYear || first.year;
-  if (year) meta.push(data.lastYear > year ? `${esc(year)} – ${esc(data.lastYear)}` : esc(year));
+  if (kind !== 'album') return;
+  const meta = [];
+  const credit = data.credit || first.albumArtist || first.artist;
+  if (credit && credit === first.artist)
+    meta.push(`<button data-act="artist" title="${esc(credit)}">${esc(credit)}</button>`);
+  else if (credit) meta.push(`<span title="${esc(credit)}">${esc(credit)}</span>`);
+  if (years) meta.push(years);
   $('.collectionMeta').innerHTML = meta.join('<em>/</em>');
   const artist = $('.collectionMeta button');
   if (artist) artist.artistCredit = first;
@@ -1141,9 +1158,10 @@ async function library(seq) {
   const p = summary.playlists.find((x) => x.id === page.playlist),
     opts = libraryOptions(),
     tab = page.tab || 'songs';
-  const grouped = tab !== 'songs' && !page.opts;
-  const layoutKey = browseLayoutKey(tab, grouped);
   const collection = playbackCollection(page.opts);
+  const artistAlbums = collection === 'artist' && tab === 'album';
+  const grouped = artistAlbums || (tab !== 'songs' && !page.opts);
+  const layoutKey = browseLayoutKey(tab, grouped);
   const title = page.title || p?.name || (page.search ? '搜索结果' : name);
   const tools =
     (canFilterArtists() ? artistTools() : '') +
@@ -1201,6 +1219,8 @@ async function library(seq) {
     surface.innerHTML = `<div class="content">${header}${body}</div>`;
   }
   if (usePortraits(collection)) mountPortraits($('.collection', surface));
+  for (const button of $$('.artistTabs button', surface))
+    button.setAttribute('aria-pressed', String(button.dataset.act === 'artistTab.' + tab));
   if (collection) {
     for (const button of $$('.bar2 :is([data-act="playAll"],[data-act="playRandom"])', surface)) {
       const order = button.dataset.act === 'playAll' ? '播放全部 · 按当前顺序' : '随机播放全部 · 仅本次随机';
@@ -1212,6 +1232,18 @@ async function library(seq) {
       button.disabled = !enabled;
   };
   enablePlayback(false);
+  if (artistAlbums) {
+    // Keep the artist's summary and playback scope, including standalone singles.
+    const [groups, data] = await Promise.all([
+      api('groups', { kind: 'album', ...opts, alpha: false }),
+      api('tracks', { ...opts, limit: 1, detail: true }),
+    ]);
+    if (viewSeq !== seq) return;
+    window.groups = groups;
+    populateCollection('artist', { ...data, albumCount: groups.length });
+    enablePlayback(data.total > 0);
+    return startBrowser(layoutKey, { kind: tab, groups, total: groups.length, opts });
+  }
   if (grouped) {
     const alpha = canFilterArtists() && (tab === 'artist' || tab === 'album');
     const a = await api('groups', { kind: tab, ...opts, alpha });
@@ -1230,7 +1262,8 @@ async function library(seq) {
   const data = await api('tracks', { ...opts, limit: 100, detail: !!collection });
   if (seq !== viewSeq) return;
   enablePlayback(data.total > 0);
-  $('#num').innerHTML = `<b>${data.total.toLocaleString()}</b> 首<span> <em>/</em> ${spanTime(data.duration)}</span>`;
+  if (collection !== 'artist')
+    $('#num').innerHTML = `<b>${data.total.toLocaleString()}</b> 首<span> <em>/</em> ${spanTime(data.duration)}</span>`;
   if (collection) populateCollection(collection, data);
   if (opts.alpha && data.initials) mountAlphabet($('#results'), data.initials, opts.desc);
   startBrowser(layoutKey, {
@@ -1248,6 +1281,9 @@ function emptyView() {
   if (none && summary.excludedFolders?.length && view === 'library')
     return `<section class="empty">${folderMinus}<strong>当前没有可见曲目</strong>
       ${label('excludedFolders', 'folder', '管理已排除的文件夹', 'solid cut')}</section>`;
+  if (!none && view === 'library' && page.tab === 'album' && page.opts?.artist)
+    return `<section class="empty">${icon('disc-3', 48)}<strong>当前没有匹配的专辑</strong>
+      ${label('artistTab.songs', 'audio-lines', '查看歌曲', 'solid cut')}</section>`;
   if (!none && view === 'library' && page.tab === 'album' && !page.opts)
     return `<section class="empty">${icon('disc-3', 48)}<strong>当前没有包含两首及以上歌曲的专辑</strong>
       ${label('tab.songs', 'audio-lines', '查看歌曲', 'solid cut')}</section>`;
@@ -1355,6 +1391,10 @@ function useAction(el, e) {
     const g = window.groups[key];
     return openGroup(page.tab, g.name, g.releaseKey);
   }
+  if (act === 'artistTab' && page.opts?.artist) {
+    if ((page.tab || 'songs') === key) return;
+    return go('library', { ...page, tab: key, scroll: 0, topItem: 0 }, false);
+  }
   if (act === 'tab') return go('library', { ...page, tab: key, scroll: 0 });
   if (act === 'sort' && key)
     return go(view, { ...page, scroll: 0, sort: key, desc: key === page.sort ? !page.desc : false }, false);
@@ -1364,10 +1404,7 @@ function useAction(el, e) {
   if (act === 'thisArtist') return openArtists(el, track);
   if (act === 'playAll' || act === 'playRandom') {
     if (playbackCollection(list?.opts)) return play(null, list.opts, act === 'playRandom');
-    const opts = libraryOptions();
-    return (act === 'playAll' && cfg.shuffle ? configure({ shuffle: false }) : Promise.resolve()).then(() =>
-      play(null, opts, act === 'playRandom'),
-    );
+    return play(null, libraryOptions(), act === 'playRandom', act === 'playAll');
   }
   if (act === 'discover' || act === 'shelfRecent') return setShelf(act === 'discover' ? act : 'recent');
   if (act === 'prevShelf' || act === 'nextShelf') {
@@ -1570,6 +1607,83 @@ function updatePlayLight(now) {
 // One expiry per waveform column. Only pointer travel writes light, so a
 // seek, a new track or a delayed playback response cannot draw a streak.
 let scrubTrail = null, hoverTrail = null, hoverTick;
+// Keep the actual playhead on the audio clock. Only the light and the
+// brightness of the changed part of the track ease into their new states.
+let seekGlow = null, paintedFill = null, hoverPreview = null;
+const canGlowOnSeek = () => canMove() && !cfg.pureListening && !reduceGraphics() &&
+  !visualsPaused() && document.body.classList.contains('ambientView');
+function lightEase(value) {
+  const t = clamp(value);
+  return t * t * (3 - 2 * t);
+}
+function barLight(distance) {
+  return lightEase(1 - (distance < 0 ? -distance : distance / 4.5));
+}
+// Merge the boundaries of the two fills. Each changed interval can fade
+// independently, so moving the mouse never restarts the rest of the strip.
+function blendBands(from, target, mix) {
+  const bands = [];
+  for (let i = 0, j = 0; i < from.length && j < target.length;) {
+    const a = from[i], b = target[j], end = Math.min(a.end, b.end);
+    const level = mix(a.level, b.level);
+    const last = bands.at(-1);
+    if (last && Math.abs(last.level - level) < 1 / 255) last.end = end;
+    else bands.push({end, level});
+    if (a.end === end) i++;
+    if (b.end === end) j++;
+  }
+  return bands;
+}
+function previewWave(next) {
+  if (!canGlowOnSeek()) {
+    hoverPreview = null;
+    return;
+  }
+  if (next === null && !hoverPreview) return;
+  const preview = hoverPreview ??= {bands: [{end: 1, level: 0}], power: 0};
+  if (preview.to === next) return;
+  if (!preview.moving) preview.tick = performance.now();
+  preview.moving = true;
+  preview.to = next;
+  if (next !== null) preview.at = next;
+}
+function advancePreview(time) {
+  const p = hoverPreview;
+  if (!canGlowOnSeek()) {
+    hoverPreview = null;
+    return;
+  }
+  if (!p.moving) return;
+  const dt = time - p.tick;
+  // Pointer delivery can share a timestamp with the first paint. Keep
+  // requesting frames until there is a measurable change to the bands.
+  if (dt < 1) return;
+  p.tick = time;
+  const step = (v, on) => clamp(v + dt / (on ? 150 : -240));
+  const target = [{end: 1, level: 0}];
+  if (p.to > 0) target.unshift({end: p.to, level: 1});
+  p.bands = blendBands(p.bands, target, step);
+  p.power = step(p.power, p.to !== null);
+  p.moving = (p.power > 0 && p.power < 1) || p.bands.some(b => b.level > 0 && b.level < 1);
+  if (!p.moving && p.to === null) hoverPreview = null;
+}
+// A click starts from the last painted levels, including a half-finished
+// preview. The actual playback position never follows the preview timer.
+function progressFill(position, hover, time) {
+  const target = [{end: position, level: 1}];
+  if (hoverPreview) {
+    for (const {end, level} of hoverPreview.bands) {
+      if (end > position) target.push({end, level: .34 * lightEase(level)});
+    }
+  } else {
+    if (hover > position) target.push({end: hover, level: .34});
+    target.push({end: 1, level: 0});
+  }
+  const from = seekGlow?.fill;
+  if (!from || time - seekGlow.start >= 400) return target;
+  const t = lightEase((time - seekGlow.start) / 400);
+  return blendBands(from, target, (a, b) => a + (b - a) * t);
+}
 const endGlowDuration = 1150;
 let endGlowAt = -Infinity;
 function traceWave(fraction, width) {
@@ -1589,7 +1703,7 @@ function traceWave(fraction, width) {
   const n = Math.max(1, Math.floor(width / 4));
   let trail = scrub ? scrubTrail : hoverTrail;
   if (!trail || trail.until.length !== n) {
-    trail = {until: new Float64Array(n), advance: 0, end: 0, life: scrub ? 600 : 420};
+    trail = {until: new Float64Array(n), start: time, advance: 0, end: 0, life: scrub ? 600 : 420};
     if (scrub) scrubTrail = trail;
     else hoverTrail = trail;
   }
@@ -1623,7 +1737,7 @@ function syncProgressStyle() {
   wave.classList.toggle('lineProgress', !!target);
   waveDirty = true;
 }
-function drawProgressLine(c, progress, duration, tint, amount, thickness, width, glow) {
+function drawProgressLine(c, progress, duration, tint, amount, thickness, width, glow, fill = null) {
   const height = wc.height;
   const top = Math.floor((height - thickness) / 2), mid = top + thickness / 2;
   const position = progress * width;
@@ -1635,12 +1749,23 @@ function drawProgressLine(c, progress, duration, tint, amount, thickness, width,
   c.clip();
   c.fillStyle = '#ffffff4d';
   c.fillRect(0, top, width, thickness);
-  if (hoverPos != null && hoverPos > progress) {
-    c.fillStyle = '#ffffff80';
-    c.fillRect(position, top, hoverPos * width - position, thickness);
+  if (fill) {
+    c.fillStyle = tint;
+    let left = 0;
+    for (const band of fill) {
+      const right = Math.round(band.end * width);
+      c.globalAlpha = amount * band.level;
+      if (band.level && right > left) c.fillRect(left, top, right - left, thickness);
+      left = right;
+    }
+  } else {
+    if (hoverPos != null && hoverPos > progress) {
+      c.fillStyle = '#ffffff80';
+      c.fillRect(position, top, hoverPos * width - position, thickness);
+    }
+    c.fillStyle = tint;
+    c.fillRect(0, top, position, thickness);
   }
-  c.fillStyle = tint;
-  c.fillRect(0, top, position, thickness);
   c.restore();
   if (duration) {
     const radius = Math.min(width / 2, 4.5 * devicePixelRatio * amount);
@@ -1717,7 +1842,19 @@ function waveform(pos, dur) {
   const fade = state?.queueFinished && !scrub && !pendingSeek
     ? cfg.motion ? clamp((time - endGlowAt) / endGlowDuration) : 1
     : 0;
-  const glow = Math.min(1 - fade * fade * (3 - 2 * fade), 1 - glass * (1 - playLight));
+  let glow = Math.min(1 - lightEase(fade), 1 - glass * (1 - playLight));
+  let pulse = 0, outgoing = 0;
+  if (seekGlow) {
+    const age = time - seekGlow.start;
+    if (age >= 600 || !dur || !canGlowOnSeek()) seekGlow = null;
+    else {
+      const rise = lightEase(age / 165);
+      pulse = rise * (1 - lightEase((age - 165) / 435));
+      outgoing = seekGlow.source * (1 - lightEase(age / 300));
+      // Brief feedback also works on pause and settles back to darkness.
+      glow = seekGlow.level = glow * rise + (1 - glow) * pulse;
+    }
+  }
   const expired = trail => time >= trail.end || !glass || !dur || !canMove() || trail.until.length !== n;
   if (scrubTrail && expired(scrubTrail)) scrubTrail = null;
   if (hoverTrail && expired(hoverTrail)) hoverTrail = null;
@@ -1727,9 +1864,13 @@ function waveform(pos, dur) {
     const remaining = clamp((path.until[i] - time - path.advance) / path.life);
     return remaining * remaining * (2 - remaining);
   };
-  const afterglow = i => Math.max(residual(scrubTrail, i), .6 * residual(hoverTrail, i));
-  let played = tint;
-  if (glass && dur && (line < 1 || trail)) {
+  if (hoverPreview) advancePreview(time);
+  const hoverLight = hoverPreview ? lightEase(hoverPreview.power)
+    : seekGlow?.preview ? seekGlow.preview * (1 - lightEase((time - seekGlow.start) / 165)) : 0;
+  const hoverGain = hoverTrail ? .6 * lightEase((time - hoverTrail.start) / 95) : 0;
+  const afterglow = i => Math.max(residual(scrubTrail, i), hoverGain * residual(hoverTrail, i));
+  const fill = paintedFill = glass ? progressFill(now, hoverPos, time) : null;
+  if (glass && dur && (line < 1 || trail || seekGlow || hoverLight)) {
     // Share the playhead's soft halo with the fading path in both styles.
     c.save();
     c.translate(x, h / 2);
@@ -1739,6 +1880,15 @@ function waveform(pos, dur) {
     bloom.addColorStop(.32, tint + '16');
     bloom.addColorStop(1, tint + '00');
     c.fillStyle = bloom;
+    if (hoverLight) {
+      const at = hoverPreview?.at ?? seekGlow.to;
+      c.save();
+      c.globalAlpha = glass * hoverLight * .42;
+      c.translate((at * w - x) / 1.55, 0);
+      c.scale(.65, .86);
+      c.fillRect(-h / 2, -h / 2, h, h);
+      c.restore();
+    }
     if (trail) {
       const step = w / trail.until.length;
       for (let i = 0; i < trail.until.length; i += 2) {
@@ -1751,16 +1901,25 @@ function waveform(pos, dur) {
         c.restore();
       }
     }
+    if (outgoing) {
+      c.save();
+      c.globalAlpha = glass * outgoing;
+      // Match the line marker's old shadow without leaving a second dot.
+      const radius = 4.5 * line;
+      const origin = clamp(seekGlow.from * w, radius, w - radius);
+      c.translate((origin - x) / 1.55, 0);
+      c.scale(1 - .5 * line, 1 + .06 * line);
+      c.fillRect(-h / 2, -h / 2, h, h);
+      c.restore();
+    }
     c.globalAlpha = glass * (1 - line) * glow;
     c.fillRect(-h / 2, -h / 2, h, h);
+    if (pulse) {
+      c.globalAlpha = glass * pulse;
+      c.scale(.58 + .22 * pulse, .84);
+      c.fillRect(-h / 2, -h / 2, h, h);
+    }
     c.restore();
-  }
-  if (glass && dur && line < 1) {
-    played = c.createLinearGradient(0, 0, 0, wc.height);
-    const edge = tint + Math.round(255 - 124 * glass).toString(16);
-    played.addColorStop(0, edge);
-    played.addColorStop(.5, tint + Math.round(255 - 51 * glass).toString(16));
-    played.addColorStop(1, edge);
   }
   // Interpolate in screen columns so two tracks can use different sample counts.
   const blend = cfg.motion ? clamp((time - (visual.waveStart ?? -500)) / 430) : 1;
@@ -1774,7 +1933,21 @@ function waveform(pos, dur) {
   };
   // Draw the flat bars on physical pixels, including at 125% and 150% scaling.
   const barWidth = Math.max(1, Math.round((2.2 - .2 * glass) * d));
-  const cursor = clamp((now * trackWidth - glass * barWidth / 2) * n / trackWidth, 0, n - 1);
+  const column = fraction => clamp((fraction * trackWidth - glass * barWidth / 2) * n / trackWidth, 0, n - 1);
+  const cursor = column(now), oldCursor = outgoing ? column(seekGlow.from) : 0;
+  // Make one brush per visible range, not one gradient per waveform bar.
+  let band = 0;
+  const brushes = fill && dur && line < 1 && fill.map(({end, level}) => {
+    const last = column(end);
+    if (!level) return {last, ink: '#ffffff55'};
+    const ink = c.createLinearGradient(0, 0, 0, wc.height);
+    const color = dim => tint + Math.round(85 + level * (170 - dim * glass)).toString(16);
+    const edge = color(124);
+    ink.addColorStop(0, edge);
+    ink.addColorStop(.5, color(51));
+    ink.addColorStop(1, edge);
+    return {last, ink};
+  });
   c.setTransform(1, 0, 0, 1, bleed, 0);
   for (let i = 0; line < 1 && i < n; i++) {
     let peak = peakAt(samples, i);
@@ -1782,13 +1955,20 @@ function waveform(pos, dur) {
     // Light the actual waveform, with a short tail on the played side. Ease
     // into the next bar as it approaches the cursor instead of snapping by 4px.
     const distance = cursor - i;
-    const falloff = glass && dur ? clamp(1 - (distance < 0 ? -distance : distance / 4.5)) : 0;
-    const residue = trail ? .68 * afterglow(i) : 0;
-    const light = glass * Math.max(glow * falloff * falloff * (3 - 2 * falloff), residue);
+    let light = glass && dur ? glow * barLight(distance) : 0;
+    if (outgoing) light = Math.max(light, outgoing * barLight(oldCursor - i));
+    if (pulse) light = Math.max(light, .64 * pulse * lightEase(1 - Math.abs(distance) / 4));
+    if (trail) light = Math.max(light, .68 * afterglow(i));
+    light *= glass;
     const height = Math.max(3 + 3 * light, Math.round(peak ** 1.65 * (h - 8 - 6 * glass)));
     c.globalAlpha = (1 - line * line) * (before?.length ? 1 : clamp(2 * blend + .25 - i / n, .12, 1));
-    c.fillStyle = distance >= 0 ? played : hoverPos != null && i / n < hoverPos
-      ? '#ffffffbc' : '#ffffff55';
+    if (brushes) {
+      while (i > brushes[band].last) band++;
+      c.fillStyle = brushes[band].ink;
+    } else {
+      c.fillStyle = distance >= 0 ? tint : hoverPos != null && i / n < hoverPos
+        ? '#ffffffbc' : '#ffffff55';
+    }
     const pixels = Math.round((1 - line) * height * wc.height / h + line * thickness);
     const left = Math.round(i * trackWidth / n), top = Math.floor((wc.height - pixels) / 2);
     c.fillRect(left, top, barWidth, pixels);
@@ -1806,7 +1986,7 @@ function waveform(pos, dur) {
     c.fillRect((state.loop[0] / dur) * trackWidth, inset,
       ((state.loop[1] - state.loop[0]) / dur) * trackWidth, wc.height - 2 * inset);
   }
-  if (line > 0) drawProgressLine(c, now, dur, tint, line, thickness, trackWidth, glow);
+  if (line > 0) drawProgressLine(c, now, dur, tint, line, thickness, trackWidth, glow, fill);
   if (!dur || glass === 1 || line === 1) return;
   // Retract the classic marker as its light transfers to the waveform.
   const flat = Math.max(1, Math.round(2 * d));
@@ -1832,6 +2012,7 @@ function frame(now) {
   requestPaint();
   if (!state || document.hidden || activityLevel === 'hidden' || !renderDue(now)) return;
   const lightChanged = updatePlayLight(now);
+  if (LiquidGlass.active) LiquidGlass.paint(now);
   if (linePhase !== lineTarget) {
     const step = Math.max(0, now - lineTick) / 380;
     linePhase = clamp(linePhase + (lineTarget ? step : -step));
@@ -1842,10 +2023,11 @@ function frame(now) {
   const ending = cfg.motion && now < deckHiddenAt && lastPaint < endGlowAt + endGlowDuration;
   let position = currentTime(),
     duration = scrub?.duration ?? trackDuration();
+  if (Pulse.active) Pulse.paint(now, position);
   if (
     !canvasDirty &&
     !waveDirty &&
-    !lightChanged && !scrubTrail && !hoverTrail &&
+    !lightChanged && !scrubTrail && !hoverTrail && !seekGlow && !hoverPreview?.moving &&
     !ending &&
     !(visual.waveStart && cfg.motion && now < visual.waveStart + 480) &&
     (cfg.pureListening || visual.settled || (view !== 'home' && view !== 'immersive')) &&
@@ -1875,7 +2057,7 @@ function frame(now) {
       waveHint.style.left = hoverPos * 100 + '%';
     }
   }
-  if (now < deckHiddenAt && (canvasDirty || waveDirty || lightChanged || scrubTrail || hoverTrail ||
+  if (now < deckHiddenAt && (canvasDirty || waveDirty || lightChanged || scrubTrail || hoverTrail || seekGlow || hoverPreview?.moving ||
       now - lastPaint > (reduceGraphics() ? 75 : ending ? 16 : 35))) {
     waveform(position, duration);
     lastPaint = now;
@@ -1889,6 +2071,8 @@ function hoverWave(e) {
   const b = scrub?.bounds ?? wave.getBoundingClientRect();
   if (!b.width) return;
   const next = clamp((e.clientX - b.left) / b.width);
+  if (scrub && seekGlow && Math.abs(next - seekGlow.to) * b.width > 4) seekGlow = null;
+  if (!scrub && e.pointerType === 'mouse' && !e.buttons) previewWave(next);
   if (!cfg.pureListening && (scrub || (e.pointerType === 'mouse' && !e.buttons))) traceWave(next, b.width);
   hoverPos = next;
   if (scrub) scrub.position = hoverPos * scrub.duration;
@@ -1897,9 +2081,12 @@ function hoverWave(e) {
 }
 function cancelScrub(keepHover = false, committed = false) {
   const active = scrub;
-  if (active && !committed) scrubTrail = null;
+  if (active && !committed) scrubTrail = seekGlow = null;
   scrub = null;
-  if (!keepHover) hoverPos = null;
+  if (!keepHover) {
+    hoverPos = null;
+    if (hoverPreview) previewWave(null);
+  }
   waveDirty = true;
   if (cfg.pureListening) requestPaint(true);
   if (active && wave.hasPointerCapture(active.id)) wave.releasePointerCapture(active.id);
@@ -1909,6 +2096,13 @@ wave.onpointerdown = (e) => {
   const bounds = wave.getBoundingClientRect();
   if (!bounds.width) return;
   wave.setPointerCapture(e.pointerId);
+  seekGlow = canGlowOnSeek() ? {
+    start: performance.now(), from: clamp(currentTime() / trackDuration()),
+    to: clamp((e.clientX - bounds.left) / bounds.width),
+    source: seekGlow?.level ?? playLight, level: 0, fill: paintedFill,
+    preview: hoverPreview ? lightEase(hoverPreview.power) : 0,
+  } : null;
+  hoverPreview = null;
   scrub = { id: e.pointerId, bounds, duration: trackDuration() };
   hoverWave(e);
 };
@@ -1931,6 +2125,7 @@ wave.onpointerup = async (e) => {
   try {
     await control('seek', target.position);
   } catch (err) {
+    if (pendingSeek === target && !scrub) seekGlow = null;
     console.warn('Seek', err);
   } finally {
     if (pendingSeek === target) pendingSeek = null;
@@ -1965,7 +2160,12 @@ async function boot() {
   // A development refresh can pair the new UI with the previous Python host.
   artistPortraitsAvailable = !window.otoraDev || !!init.artistPortraits || 'artistPhotos' in cfg;
   AlbumColors.restore(init.albumAccents);
-  cfg.lyricStyle ??= 'ambient';
+  cfg.pulseKick ??= 100;
+  cfg.pulseSnare ??= 100;
+  regularLyricStyle = cfg.lyricStyle === 'classic' ? 'classic' : 'ambient';
+  restoreLyricDefault();
+  cfg.lyricStyle = defaultLyricStyle;
+  LyricPins.load(init.lyricPins);
   cfg.lyricLayout ??= 'diagonal';
   cfg.progressStyle ??= 'wave';
   cfg.autoHideLyrics ??= true;
@@ -2041,7 +2241,8 @@ function paintLight(now) {
   visual.lastReduced = reduced;
   try {
     const settled = visual.light.render(cfg.motion && !frozen ? now / 1000 : 0,
-      live ? state.spectrum : null, live ? state.peak : 0, Artwork.pixels, visual.primeLight, strength, richness, reduced);
+      live ? state.spectrum : null, live ? state.peak : 0, Artwork.pixels, visual.primeLight, strength, richness, reduced,
+      frozen ? null : visual.mix);
     syncAmbientShade(lightCanvas, visual.light.rest);
     visual.lightPrimed = visual.primeLight && { motion: cfg.motion, live, pixels: Artwork.pixels, settled };
     visual.lightSignal = signal;
@@ -2096,6 +2297,10 @@ function paintMeter(ctx, w, h, levels, color) {
 // Classic view keeps the bar meter. Immersive mode gives the whole surface to the light.
 function audioPaint(now, position) {
   const full = view === 'immersive';
+  if (full && (cfg.lyricStyle === 'liquid' || cfg.lyricStyle === 'pulse')) {
+    visual.settled = true;
+    return;
+  }
   if (full && cfg.lyricStyle === 'ambient') {
     visual.settled = paintLight(now) || visualsPaused();
     return;

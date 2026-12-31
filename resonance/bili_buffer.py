@@ -12,7 +12,8 @@ _READ_TIMEOUT = 15.0
 
 def buffer_for(path: Path):
     with _lock:
-        return _registry.get(Path(path).absolute())
+        # The common local playback/analysis path has no downloads at all.
+        return _registry.get(Path(path).absolute()) if _registry else None
 
 
 def is_buffering(path: Path) -> bool:
@@ -54,8 +55,9 @@ class GrowingFile:
             del _registry[self.path]
 
     def _available(self, position, cancelled):
-        # A bounded wait also covers a producer that exits without notifying.
-        deadline = time.monotonic() + _READ_TIMEOUT
+        # A distant seek may take longer than the stall timeout. Count idle
+        # time only, and never reset the deadline for a spurious notification.
+        observed = -1
         with self._changed:
             while True:
                 if self.failed or (cancelled and cancelled()):
@@ -64,10 +66,14 @@ class GrowingFile:
                     return self.done - position
                 if self.finished or (self.total and position >= self.total):
                     return 0
-                remaining = deadline - time.monotonic()
+                now = time.monotonic()
+                if self.done != observed:
+                    observed = self.done
+                    deadline = now + _READ_TIMEOUT
+                remaining = deadline - now
                 if remaining <= 0:
                     raise TimeoutError("等待在线音频缓冲超时")
-                self._changed.wait(min(remaining, 0.05) if cancelled else remaining)
+                self._changed.wait(min(remaining, 0.01) if cancelled else remaining)
 
     def reader(self, cancelled=None):
         # Registration may precede creation of the destination file.
@@ -106,7 +112,8 @@ class _Reader:
         available = self._buffer._available(self.tell(), self._cancelled)
         if not available:
             return b""
-        data = self._file.read(available if size < 0 else min(size, available))
-        if not data:
+        requested = available if size < 0 else min(size, available)
+        data = self._file.read(requested)
+        if len(data) != requested:
             raise OSError("在线音频缓冲文件不完整")
         return data

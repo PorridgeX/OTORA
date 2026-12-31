@@ -22,7 +22,7 @@ import av
 import numpy as np
 
 from . import windows_outputs
-from .audio_source import open_audio
+from .audio_source import decode_progressive, open_audio, probe_options
 
 try:
     import sounddevice as sd
@@ -253,13 +253,125 @@ def _equalizer(rate, layout, bands):
     return graph
 
 
+def _aac_frames(frames):
+    """Respect MP4's final AAC packet duration instead of playing codec padding."""
+    pending = None
+    for frame in frames:
+        if pending is not None:
+            yield pending  # Midstream timestamp changes must not remove audio.
+            pending = None
+        if (0 < frame.duration < frame.samples and frame.time_base
+                and frame.time_base * frame.sample_rate == 1):
+            pending = frame
+        else:
+            yield frame
+    if pending is not None:
+        stride = 1 if pending.format.is_planar else pending.layout.nb_channels
+        data = pending.to_ndarray()[:, : pending.duration * stride]
+        tail = av.AudioFrame.from_ndarray(data, format=pending.format, layout=pending.layout)
+        tail.sample_rate = pending.sample_rate
+        tail.time_base = pending.time_base
+        tail.pts = pending.pts
+        yield tail
+
+
+def _edge_frame(frame, count, *, first=False):
+    """Extend an edge without converting the source's packed or planar PCM."""
+    edge = av.AudioFrame(format=frame.format, layout=frame.layout, samples=count)
+    edge.sample_rate = frame.sample_rate
+    edge.time_base = frame.time_base or Fraction(1, frame.sample_rate)
+    stride = frame.format.bytes * (1 if frame.format.is_planar else frame.layout.nb_channels)
+    index = 0 if first else (frame.samples - 1) * stride
+    for source, dest in zip(frame.planes, edge.planes):
+        dest.update(bytes(memoryview(source)[index : index + stride]) * count)
+    return edge
+
+
+def _clean_float_input(frame):
+    """A single NaN can poison every following sample in an IIR filter."""
+    if frame.format.name not in ("flt", "fltp", "dbl", "dblp"):
+        return
+    dtype = "f" if frame.format.bytes == 4 else "d"
+    count = frame.samples * (1 if frame.format.is_planar else frame.layout.nb_channels)
+    if not all(np.isfinite(np.frombuffer(p, dtype, count)).all() for p in frame.planes):
+        frame.make_writable()
+        for plane in frame.planes:
+            pcm = np.frombuffer(plane, dtype, count)
+            np.nan_to_num(pcm, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _resample(frames, stream, start, session, layout):
+    """Keep the filter phase and output frame clock anchored to media time."""
+    rate = session.rate
+    target = round(start * rate)
+    origin = (stream.start_time or 0) * stream.time_base
+    converter = short_tail = None
+    cursor = 0
+    for frame in chain(frames, (None,)):
+        if session.cancelled:
+            return
+        if frame is not None and (frame.sample_rate != rate or any(session.settings.eq)):
+            _clean_float_input(frame)
+        if converter is None:
+            if frame is None:
+                return
+            source_rate = frame.sample_rate
+            if start > 0.5:
+                if frame.pts is not None and frame.time_base:
+                    cursor = round((frame.pts * frame.time_base - origin) * source_rate)
+                # Keep the full decoder preroll for compressed packets. With
+                # EQ off, only the FIR's short history needs rate conversion.
+                history = 0.5 if any(session.settings.eq) else 256 / min(source_rate, rate)
+                if cursor + frame.samples <= (start - history) * source_rate:
+                    cursor += frame.samples
+                    continue
+            # Wide Kaiser FIR only when changing rate. Leave same-rate PCM
+            # untouched and round to Float32 only at the output of the SRC.
+            options = None
+            if source_rate != rate:
+                options = {"filter_size": 192, "cutoff": 0.956, "kaiser_beta": 14, "tsf": "dblp"}
+            converter = av.AudioResampler(
+                format="flt", layout=layout, rate=rate, threads=1, options=options
+            )
+            # An arbitrary packet boundary is rarely an integer output sample.
+            # Start at the preceding common sample, e.g. 147:160 at 44.1→48k.
+            prefix = cursor % (source_rate // math.gcd(source_rate, rate))
+            position = (cursor - prefix) * rate // source_rate
+            if prefix:
+                position += sum(o.samples for o in converter.resample(_edge_frame(frame, prefix, first=True)))
+            short_tail = frame
+
+        if frame is not None:
+            cursor += frame.samples
+            outputs = converter.resample(frame)
+            if short_tail is not None:
+                short_tail = None if outputs else frame
+        else:
+            # SWR may return nothing on flush if the entire clip is shorter
+            # than its FIR. Extend only those clips and discard the extension.
+            outputs = []
+            if short_tail is not None:
+                extra = math.ceil(256 * max(1, source_rate / rate))
+                outputs.extend(converter.resample(_edge_frame(short_tail, extra)))
+            outputs.extend(converter.resample(None))
+
+        for out in outputs:
+            first = max(0, target - position)
+            stop = out.samples
+            if frame is None:
+                stop = min(stop, round(cursor * rate / source_rate) - position)
+            # Also deliver the discarded preroll to warm up the equalizer.
+            yield out, first, stop
+            position += out.samples
+
+
 def _decode(track, session):
     """Yield metadata readiness, then chunks of interleaved float PCM."""
     # Pass local file handles, never user text as an FFmpeg protocol/URL.
     with (
         open_audio(track.path, cancelled=lambda: session.cancelled) as source,
         av.open(
-            source, options={"protocol_whitelist": "pipe,fd"}, metadata_errors="replace"
+            source, options=probe_options(source), metadata_errors="replace"
         ) as container,
     ):
         if not container.streams.audio:
@@ -280,7 +392,6 @@ def _decode(track, session):
         yield None
 
         layout = "stereo" if session.channels == 2 else "mono"
-        converter = av.AudioResampler(format="flt", layout=layout, rate=session.rate, threads=1)
         origin = stream.start_time or 0
         # Preroll gives compressed formats enough history to reconstruct a
         # frame even when the nearest indexed packet lands before the target.
@@ -291,34 +402,23 @@ def _decode(track, session):
             except av.FFmpegError:
                 container.seek(origin, stream=stream)
         curve = filters = None
-        cursor = 0.0
-        drop = 0
-        skipping = track.start > 0
-        for frame in chain(container.decode(stream), (None,)):
-            if session.cancelled:
-                return
-            if frame is not None and skipping:
-                if frame.pts is not None:
-                    cursor = float(frame.pts * frame.time_base - origin * stream.time_base)
-                drop = round((track.start - cursor) * frame.sample_rate)
-                cursor += frame.samples / frame.sample_rate
-                if drop >= frame.samples:
-                    continue
-                drop = max(0, round(drop * session.rate / frame.sample_rate))
-                skipping = False
-            for out in converter.resample(frame):
-                if curve != session.settings.eq:
-                    curve = session.settings.eq
-                    filters = _equalizer(session.rate, layout, curve)
-                if filters:
-                    filters.push(out)
-                    out = filters.pull()
-                block = out.to_ndarray().reshape(-1, session.channels)
-                if not np.isfinite(block).all():
-                    block = np.nan_to_num(block, nan=0.0, posinf=0.0, neginf=0.0)
-                for i in range(drop, len(block), 4096):
-                    yield block[i : i + 4096]
-                drop = max(drop - len(block), 0)
+        frames = decode_progressive(container, stream, track.start) if progressive else container.decode(stream)
+        if stream.codec_context.name == "aac" and "mp4" in container.format.name.split(","):
+            frames = _aac_frames(frames)
+        for out, first, stop in _resample(frames, stream, track.start, session, layout):
+            if curve != session.settings.eq:
+                curve = session.settings.eq
+                filters = _equalizer(session.rate, layout, curve)
+            if filters:
+                filters.push(out)
+                out = filters.pull()
+            if first >= stop:
+                continue
+            block = out.to_ndarray().reshape(-1, session.channels)[first:stop]
+            if not np.isfinite(block).all():
+                block = np.nan_to_num(block, nan=0.0, posinf=0.0, neginf=0.0)
+            for i in range(0, len(block), 4096):
+                yield block[i : i + 4096]
 
 
 @lru_cache(maxsize=8)
@@ -330,26 +430,50 @@ def _bins(rate):
 class _Meter:
     """Tap post-gain audio. Compute the FFT only when the UI reads it."""
 
+    window = _WINDOW[:, 0].astype("f")
+
     def __init__(self):
         self.buffer = np.zeros((len(_WINDOW), 2), dtype="f")
         self.offset = 0
+        self.generation = 0
 
     def write(self, frames):
-        frames = frames[-len(self.buffer) :]
-        n = min(len(self.buffer) - self.offset, len(frames))
-        self.buffer[self.offset : self.offset + n] = frames[:n]
-        if n < len(frames):
-            self.buffer[: len(frames) - n] = frames[n:]
-        self.offset = (self.offset + len(frames)) % len(self.buffer)
+        self.generation += 1
+        end = self.offset + len(frames)
+        size = len(self.buffer)
+        if end <= size:
+            self.buffer[self.offset:end] = frames
+            self.offset = end % size
+        elif len(frames) >= size:
+            self.buffer[:] = frames[-size:]
+            self.offset = 0
+        else:
+            n = size - self.offset
+            self.buffer[self.offset:] = frames[:n]
+            self.buffer[:end - size] = frames[n:]
+            self.offset = end - size
+        self.generation += 1
 
     def read(self, rate):
-        samples = np.roll(self.buffer, -self.offset, axis=0)
+        # Snapshot into channel-major float32 scratch on the UI thread.
+        # Retry a concurrent write once. Never lock the audio callback.
+        samples = np.empty((2, len(self.buffer)), dtype="f")
+        for _ in range(2):
+            generation, offset = self.generation, self.offset
+            split = len(self.buffer) - offset
+            samples[:, :split] = self.buffer[offset:].T
+            if offset:
+                samples[:, split:] = self.buffer[:offset].T
+            if generation == self.generation and not generation % 2:
+                break
+        peaks = np.abs(samples).max(axis=1)
+        samples *= self.window
         # Take the stronger channel at each frequency to preserve anti-phase
         # stereo content which would vanish in a mono mix.
-        magnitude = np.abs(np.fft.rfft(samples * _WINDOW, axis=0)).max(axis=1)
-        amplitudes = np.maximum.reduceat(magnitude, _bins(rate))[:-1] * (4 / len(samples))
+        magnitude = np.abs(np.fft.rfft(samples)).max(axis=0)
+        amplitudes = np.maximum.reduceat(magnitude, _bins(rate))[:-1] * (4 / len(self.window))
         levels = 1 + 20 * np.log10(np.maximum(amplitudes, 1e-6)) / 78
-        return np.abs(samples).max(axis=0).tolist(), levels.clip(0, 1).tolist()
+        return peaks.tolist(), levels.clip(0, 1).tolist()
 
 
 class _Track:
@@ -368,6 +492,8 @@ class _Track:
         self.next_request = (None, None)
         self.slot = self.following = None
         self.intro = self.outro = None
+        self.mix_plan = self.mix = None
+        self.mixed_from = None
 
     @property
     def request(self):
@@ -382,6 +508,10 @@ class _Track:
         n = 0
         while self.queue and n < len(out):
             block = self.queue[0]
+            if not n and not self.offset and len(out) == len(block):
+                out[:] = self.queue.popleft()
+                self.consumed += len(block)
+                return len(block)
             count = min(len(block) - self.offset, len(out) - n)
             out[n : n + count] = block[self.offset : self.offset + count]
             self.offset += count
@@ -391,6 +521,35 @@ class _Track:
             n += count
         self.consumed += n
         return n
+
+
+@dataclass
+class _Overlap:
+    """The producer publishes both sides fully buffered, in output frames.
+
+    Keep the successor's real FIFO untouched until the handoff. If the
+    occurrence is removed or mixing is disabled, its normal intro can
+    still play from frame zero without a second seek or decode.
+    """
+
+    plan: object
+    track: _Track
+    request: tuple
+    start: int
+    head: np.ndarray
+    rest: deque
+    skip: int
+    stop: int | None = None
+
+    def valid(self, current):
+        return (current.mix_plan is self.plan and self.request == current.next_request
+                and self.request[0] == (self.track.path, self.track.gain_db)
+                and self.track is current.following and self.stop is None)
+
+    def limit(self, rate):
+        if self.stop is None:
+            return len(self.head)
+        return min(len(self.head), self.stop + round(rate * .08))
 
 
 @dataclass
@@ -408,6 +567,8 @@ class _Transition:
 
 
 class _Session:
+    _knee = _RAMP * .06
+
     def __init__(self, track, paused, settings):
         self.current = track
         self.paused = paused
@@ -417,7 +578,7 @@ class _Session:
         self.fault = ""
         self.device = self.error = ""
         self.route = None
-        self.dac_until = 0.0
+        self.clock = (track, track.consumed, 0.0)
         self.ended = self.cancelled = self.draining = False
         self.loading = True
         self.output_issue = ""
@@ -427,16 +588,43 @@ class _Session:
         self.last_callback = 0.0
         self.meter = _Meter()
         self.last_gain = None
+        self.boosted = self.knee_change = False
+        self.gain_settings = self.gain_track = None
+        self.ramp_pos = len(_RAMP)
+        self.recovery = None
         self.ramp = np.empty_like(_RAMP)
         self.curve = np.empty_like(_FRAME_INDEX)
+        self.weights = np.empty_like(_FRAME_INDEX)
+        self.incoming = np.empty((len(_FRAME_INDEX), 2), dtype="f")
         self.transport = None
         self.release_until = 0.0
         self.resuming = False
+
+    @property
+    def dac_until(self):
+        return self.clock[2]
+
+    @dac_until.setter
+    def dac_until(self, value):
+        track, consumed, _ = self.clock
+        self.clock = (track, consumed, value)
+
+    def playhead(self):
+        """Read one completed block, including the correct side of a handoff."""
+        track, consumed, deadline = self.clock
+        if self.wait_position is not None:
+            return track, self.wait_position
+        settled = self.ended or (self.paused and not self.transport)
+        lead = max(0., deadline - time.perf_counter()) if deadline and not settled else 0.
+        return track, track.start + max(0., consumed / (self.rate or 1) - lead)
 
     def _transport_frames(self, ms):
         # Don't carry a partial transport envelope into the next song.
         track = self.current
         frames = round(self.rate * ms / 1000)
+        mix = track.mix
+        if mix and mix.valid(track):
+            frames = min(frames, max(0, mix.start + len(mix.head) - track.consumed))
         if track.eof:
             return min(frames, max(0, track.produced - track.consumed))
         if track.duration:
@@ -463,6 +651,11 @@ class _Session:
     def resume(self):
         self.resuming = True
         n = self._transport_frames(self.settings.fadeInMs)
+        # A pause release may have landed on the final mixed sample.
+        # The next callback then starts directly on the successor.
+        mix = self.current.mix
+        if mix and mix.valid(self.current) and self.current.consumed == mix.start + len(mix.head):
+            n = round(self.settings.fadeInMs * self.rate / 1000)
         start = self.transport.level() if self.transport else 0.0
         self.transport = _Transition(n, start, 1.0) if n > 1 and self.current.consumed else None
         self.paused = False
@@ -481,7 +674,7 @@ class _Session:
             np.clip(phase, 0, 1, out=phase)
             out[i:i + len(phase)] *= phase
 
-    def _song_fade(self, track, out, cfg):
+    def _song_fade(self, track, out, cfg, *, mixing=False):
         # Use output sample positions, never UI polling time or the source
         # sample rate. Seeking into the middle doesn't restart the intro.
         if track.intro is None and not cfg.fadeInMs:
@@ -499,7 +692,7 @@ class _Session:
             track.intro = intro
         if start < track.intro:
             self._fade(out, start, track.intro)
-        if total:
+        if total and not mixing:
             # Lock an active tail against live slider changes. Before the
             # tail starts, the current song can still pick up a new duration.
             if track.outro is None and end > total - outro:
@@ -509,24 +702,160 @@ class _Session:
             if track.outro:
                 self._fade(out[::-1], max(0, total - end), track.outro)
 
-    def _scale(self, track, out):
-        cfg = self.settings
-        gain = cfg.volume * 10 ** (cfg.gain_db(track) / 20)
-        if gain != self.last_gain and self.last_gain is not None and len(out) >= len(_RAMP):
-            np.multiply(_RAMP, gain - self.last_gain, out=self.ramp)
-            self.ramp += self.last_gain
-            out[: len(_RAMP)] *= self.ramp
-            out = out[len(_RAMP) :]
-        if gain != 1:
-            out *= gain
-        self.last_gain = gain
+    def _scale(self, track, out, cfg):
+        # Both settings and per-track ReplayGain are immutable. A change may
+        # coincide with a tiny host packet or a split at a splice boundary.
+        if cfg is not self.gain_settings or track is not self.gain_track:
+            gain = cfg.volume * 10 ** (cfg.gain_db(track) / 20)
+            if self.last_gain is not None and gain != self.last_gain:
+                start = self.last_gain if self.ramp_pos == len(_RAMP) else float(self.ramp[self.ramp_pos, 0])
+                np.multiply(_RAMP, gain - start, out=self.ramp)
+                self.ramp += start
+                self.ramp[-1] = gain
+                self.ramp_pos = 0
+            boosted = gain > 1 or any(band > 0 for band in cfg.eq)
+            if boosted != self.boosted or gain != self.last_gain:
+                self.knee_change = boosted != self.boosted
+                self.boosted = boosted
+            self.last_gain = gain
+            self.gain_track = track
+            self.gain_settings = cfg
+        start = self.ramp_pos
+        if start < len(_RAMP):
+            end = min(len(_RAMP), self.ramp_pos + len(out))
+            count = end - self.ramp_pos
+            out[:count] *= self.ramp[self.ramp_pos:end]
+            self.ramp_pos = end
+            out = out[count:]
+        if self.last_gain != 1:
+            out *= self.last_gain
+        return start
+
+    def _protect_solo(self, out, start):
+        if self.knee_change and start < len(_RAMP):
+            # When the gain ramp crosses unity, also ease the protection.
+            if self.boosted:
+                self._protect(out, lead=start)
+            else:
+                count = min(len(out), len(_RAMP) - start)
+                self._protect(out[:count], tail=len(_RAMP) - start - count)
+        elif self.boosted:
+            self._protect(out)
+
+    def _blend(self, track, mix, offset, out, cfg):
+        # Equal-power curves on the device clock, including when the two
+        # songs have different native sample rates. Apply master volume and
+        # preamp once, after summing. Never normalise the songs independently.
+        relative = 10 ** ((mix.track.gain_db - track.gain_db) / 20) if cfg.replaygain else 1.
+        correction = 10 ** (mix.plan.gain_db / 20) - 1
+        for i in range(0, len(out), len(self.curve)):
+            block = out[i:i + len(self.curve)]
+            phase = self.curve[:len(block)]
+            weight = self.weights[:len(block)]
+            other = self.incoming[:len(block), :self.channels]
+            pos = offset + i
+            if mix.stop is None:
+                np.add(_FRAME_INDEX[:len(block)], pos, out=phase)
+                phase *= (math.pi / 2) / (len(mix.head) - 1)
+            else:
+                # A live queue edit retracts the incoming preview smoothly.
+                length = mix.limit(self.rate) - mix.stop
+                np.subtract(mix.limit(self.rate) - pos - 1, _FRAME_INDEX[:len(block)], out=phase)
+                phase *= math.pi / 2 * mix.stop / ((len(mix.head) - 1) * max(1, length - 1))
+            np.cos(phase, out=weight)
+            # Separate strided channels avoid NumPy allocating a temporary
+            # stereo copy to broadcast a column of gains over the block.
+            for channel in range(self.channels):
+                block[:, channel] *= weight[:, 0]
+            # Taper the matched level back to the next song's own level by
+            # the handoff so the first solo frame cannot jump in volume.
+            if correction:
+                weight *= weight
+                weight *= correction
+                weight += 1
+                np.sin(phase, out=phase)
+                weight *= phase
+            else:
+                np.sin(phase, out=weight)
+            if relative != 1:
+                weight *= relative
+            for channel in range(self.channels):
+                np.multiply(mix.head[pos:pos + len(block), channel], weight[:, 0], out=other[:, channel])
+            block += other
+        self._scale(track, out, cfg)
+
+    def _protect(self, out, lead=None, tail=None):
+        # Only boosted audio or overlapping songs need the soft knee.
+        # Leave quieter samples alone and preserve stereo balance on peaks.
+        for i in range(0, len(out), len(self.curve)):
+            block = out[i:i + len(self.curve)]
+            absolute = self.incoming[:len(block), :self.channels]
+            np.abs(block, out=absolute)
+            if absolute.max() > .94:
+                peak = self.curve[:len(block)]
+                np.maximum(absolute[:, :1], absolute[:, -1:], out=peak)
+                gain = self.weights[:len(block)]
+                # Ease the knee into and out of unprocessed PCM. A fixed
+                # knee would step straight from 1.0 to .97 at a loud splice.
+                left = 0 if lead is None else max(0, len(_RAMP) - lead - i)
+                right = 0 if tail is None else max(0, len(_RAMP) - tail - (len(out) - i - len(block)))
+                if left or right:
+                    width = absolute[:, :1]
+                    width.fill(.06)
+                    if left:
+                        width[:left] = self._knee[-left:][:len(block)]
+                    if right:
+                        np.minimum(width[-right:], self._knee[-right:][::-1][-len(block):], out=width[-right:])
+                    np.subtract(1., width, out=gain)
+                    np.maximum(peak, gain, out=peak)
+                    np.subtract(peak, gain, out=gain)
+                    gain += width
+                    np.maximum(gain, 1e-12, out=gain)
+                    width *= width
+                    np.divide(width, gain, out=gain)
+                    np.subtract(1., gain, out=gain)
+                else:
+                    np.maximum(peak, .94, out=peak)
+                    np.subtract(peak, .88, out=gain)
+                    np.divide(-.06 ** 2, gain, out=gain)
+                    gain += 1
+                gain /= peak
+                for channel in range(self.channels):
+                    block[:, channel] *= gain[:, 0]
+
+    def _recover(self, out, filled, starved, underflow):
+        # A real FIFO miss is different from intentional silence or EOF.
+        # Taper available samples and bring back PCM over a very short ramp.
+        # In particular, never advance the song clock over zero padding.
+        length = max(2, round(self.rate * .0015))
+        if underflow:
+            self.recovery = 0
+        if self.recovery is not None and filled:
+            self._fade(out[:filled], self.recovery, length)
+            self.recovery += filled
+            if self.recovery >= length:
+                self.recovery = None
+        if starved:
+            if filled:
+                # A partial packet can end as early as frame one. Borrow
+                # some of its zero padding rather than cutting to zero there.
+                stop = max(filled, min(len(out), length))
+                if stop > filled:
+                    out[filled:stop] = out[filled - 1]
+                self._fade(out[:stop][::-1], 0, min(length, stop))
+            elif self.recovery is None and self.current.consumed:
+                # No samples left to taper. Decay the last DAC value once.
+                tail = out[:length]
+                tail[:] = self.meter.buffer[self.meter.offset - 1, :self.channels]
+                self._fade(tail[::-1], 0, len(tail))
+            self.recovery = 0
+        if starved or underflow:
+            self.underruns += 1
 
     def callback(self, out, frames, timing, flags):
         self.last_callback = time.monotonic()
         try:
             self._render(out, frames, timing, flags)
-            if self.cancelled or (self.paused and not self.transport):
-                out.fill(0)
         except Exception:
             # Never pass a partially written buffer to the audio device.
             out.fill(0)
@@ -547,27 +876,75 @@ class _Session:
             if not frames:
                 out.fill(0)
                 return
-        if flags.output_underflow:
-            self.underruns += 1
+        cfg = self.settings
+        starved = False
         filled = 0
         while filled < frames:
             track = self.current
-            count = track.copy_into(out[filled:frames])
+            mix = track.mix
+            end = frames
+            if mix:
+                offset = track.consumed - mix.start
+                if mix.stop is None and not mix.valid(track):
+                    if offset <= 0:
+                        track.mix = mix = None
+                    else:
+                        mix.stop = offset
+                if mix:
+                    end = min(frames, filled + mix.limit(self.rate) - offset)
+            piece = out if not filled and end == len(out) else out[filled:end]
+            count = track.copy_into(piece)
             if count:
-                block = out[filled : filled + count]
-                self._scale(track, block)
-                self._song_fade(track, block, self.settings)
+                block = piece if count == len(piece) else piece[:count]
+                if mix:
+                    before = min(count, max(0, -offset))
+                    if before:
+                        start = self._scale(track, block[:before], cfg)
+                    if before < count:
+                        self._blend(track, mix, offset + before, block[before:], cfg)
+                    self._song_fade(track, block, cfg, mixing=True)
+                    if before:
+                        self._protect_solo(block[:before], start)
+                    if before < count:
+                        remaining = mix.limit(self.rate) - offset - count
+                        boosted = self.boosted
+                        if remaining < len(_RAMP) and cfg.replaygain and mix.stop is None:
+                            boosted = cfg.volume * 10 ** (cfg.gain_db(mix.track) / 20) > 1 or any(b > 0 for b in cfg.eq)
+                        self._protect(block[before:], None if self.boosted else offset + before,
+                                      None if boosted else remaining)
+                else:
+                    start = self._scale(track, block, cfg)
+                    self._song_fade(track, block, cfg)
+                    self._protect_solo(block, start)
                 filled += count
             if releasing or self.paused or self.cancelled:
                 # Do not commit a prepared successor while pausing/skipping.
                 break
+            if mix and track.consumed >= mix.start + mix.limit(self.rate):
+                if mix.valid(track):
+                    nxt = mix.track
+                    nxt.queue = mix.rest
+                    nxt.consumed = mix.skip + len(mix.head)
+                    nxt.intro = 0
+                    nxt.slot = mix.request[1]
+                    # Both clocks advanced together. The player credits this
+                    # once, leaving out skipped silence on either side.
+                    nxt.mixed_from = (track.position(self.rate), nxt.position(self.rate))
+                    self.current = nxt
+                    if cfg.replaygain and track.gain_db != nxt.gain_db:
+                        # The incoming mix already used its own ReplayGain.
+                        # Carry any *master* ramp across the handoff once.
+                        self.ramp[self.ramp_pos:] *= 10 ** ((nxt.gain_db - track.gain_db) / 20)
+                        self.last_gain = cfg.volume * 10 ** (cfg.gain_db(nxt) / 20)
+                track.mix = None
+                continue
             if filled == frames:
                 break
             if track.queue:
                 # The producer may have appended during NumPy's gain pass.
                 continue
             if not track.eof:
-                self.underruns += 1
+                starved = True
                 break
             nxt = track.following
             request, slot = track.next_request
@@ -578,21 +955,34 @@ class _Session:
             # or look up the mutable queue from the output callback.
             nxt.slot = slot
             self.current = nxt
+        advance = None
         if transition and transition.done < transition.length:
             self._fade(out[:filled], transition.done, transition.length, transition.start, transition.target)
-            transition.done = min(transition.length, transition.done + filled)
+            advance = min(transition.length, transition.done + filled)
             if releasing and filled < frames:
                 if self.current.eof:
-                    transition.done = transition.length
+                    advance = transition.length
                 else:
-                    self.underruns += 1
-        out[filled:].fill(0)
+                    starved = True
+        if filled < len(out):
+            out[filled:].fill(0)
+        if starved or flags.output_underflow or self.recovery is not None:
+            self._recover(out, filled, starved, flags.output_underflow)
         # PortAudio can ask for several blocks before any sound is audible.
         # Keep the lyric clock aligned with the DAC instead of the queue head.
         delay = timing.outputBufferDacTime - timing.currentTime
-        self.dac_until = time.perf_counter() + min(0.5, max(0.0, delay)) + filled / self.rate
-        np.clip(out, -1, 1, out=out)
+        deadline = (time.perf_counter() + min(0.5, max(0.0, delay)) + filled / self.rate
+                    if filled else self.dac_until)
+        out.clip(-1, 1, out=out)
         self.meter.write(out)
+        # Publish once after all blocks finish, including any gapless handoff.
+        self.clock = (self.current, self.current.consumed, deadline)
+        if self.cancelled or (self.paused and not self.transport):
+            out.fill(0)
+        # The worker can drop the transport as soon as a release completes.
+        # Signal it only after the last block is final, or it can be silenced.
+        if advance is not None:
+            transition.done = advance
 
 
 class _Producer:
@@ -603,13 +993,53 @@ class _Producer:
         self.track = session.current
         self.decoder = _decode(self.track, session)
         self.failed = None
+        self.mix_buffers = None
 
     def close(self):
         self.decoder.close()
 
+    def _buffer_limit(self, current, track):
+        """Read ahead only around a planned overlap. A miss stays gapless."""
+        rate = self.session.rate
+        normal = rate // 4
+        plan = current.mix_plan
+        if not plan or current.mix or current.outro or not current.duration:
+            return normal
+        start = round((plan.start - current.start) * rate)
+        length = round(plan.length * rate)
+        skip = round(getattr(plan, "skip", 0) * rate)
+        # Get both windows ready before the usual song-end fade starts.
+        lead = (start - current.consumed) / rate
+        if (lead < .05 or lead > 1.5 + self.session.settings.fadeOutMs / 1000 or length < 2
+                or current.duration - plan.start > 12):
+            return normal
+        if current is track:
+            return 20 * rate
+        if (current.produced < start + max(2, length - rate // 20)
+                or track.duration and round(track.duration * rate) < skip + length + normal):
+            return normal
+        length = min(length, current.produced - start)
+        limit = skip + length + normal
+        if track.produced >= limit and not track.consumed:
+            # Only the producer decodes, and the FIFO won't grow again until
+            # the handoff. Keep a small buffer beyond the overlapping part.
+            request = current.next_request
+            split = skip + length
+            data = np.concatenate(tuple(track.queue))
+            preview = _Overlap(plan, track, request, start, data[skip:split], deque([data[split:].copy()]), skip)
+            if (preview.valid(current) and current is self.session.current and current.consumed < start
+                    and not current.outro and not track.consumed):
+                # Release the two potentially large PCM buffers on the decoder
+                # thread, not during the callback that hands off the queue.
+                self.mix_buffers = (preview, track.queue)
+                current.mix = preview
+        return limit
+
     def fill(self):
         session = self.session
         current = session.current
+        if self.mix_buffers and session.clock[0].mix is not self.mix_buffers[0]:
+            self.mix_buffers = None
         request = current.request
         if self.track is not current and request != (self.track.path, self.track.gain_db):
             # A queue edit invalidated the prefetch. The callback checks the
@@ -625,8 +1055,7 @@ class _Producer:
                 self.decoder = _decode(self.track, session)
                 next(self.decoder)  # metadata
             track = self.track
-            # Keep a quarter second of predecoded samples ahead of playback.
-            if track.produced - track.consumed >= session.rate // 4:
+            if track.produced - track.consumed >= self._buffer_limit(current, track):
                 return False
             block = next(self.decoder, None)
             if block is None:
@@ -652,6 +1081,89 @@ class _Producer:
             return False
 
 
+class _SharedTarget:
+    """One WASAPI callback. Publish a primed session in a single pointer swap."""
+
+    def __init__(self, session, latency):
+        self.rate, self.channels = session.rate, session.channels
+        self.device_policy = session.settings.device
+        self.session = session
+        self.latency_hint = latency
+
+    @property
+    def settings(self):
+        return self.session.settings
+
+    def callback(self, out, frames, timing, flags):
+        # Never acquire the transport lock, call into COM, or read the disk here.
+        self.session.callback(out, frames, timing, flags)
+
+
+class _Output:
+    """Decoder-thread ownership of one device claim and its matching stream."""
+
+    def __init__(self):
+        self.resources = ExitStack()
+        self.stream = self.target = self.device = None
+        self.check_at = 0
+        self.safe_route = None
+
+    def close(self):
+        self.stream = self.target = self.device = None
+        self.resources.close()
+
+    def reusable(self, session):
+        if not self.target or not self.stream or session is None or session.paused or session.refresh_output:
+            return False
+        old = self.target.session
+        if old.underruns >= 2:
+            self.safe_route = old.route
+        if (not old.cancelled or old.draining or old.fault or old.output_issue
+                or self.target.device_policy != session.settings.device
+                or (self.safe_route == old.route and self.target.latency_hint < .05)
+                or time.monotonic() >= self.check_at):
+            return False
+        try:
+            return self.stream.active
+        except (OSError, sd.PortAudioError):
+            return False
+
+    def claim(self, session):
+        if self.reusable(session):
+            session.route = self.target.session.route
+            return self.device
+        self.close()
+        selected = _select(session.settings)
+        route = _route(selected)
+        if session.route is not None and session.route != route:
+            # Resuming a paused decoder with buffered PCM at a different rate.
+            raise _RouteChanged
+        session.route = route
+        self.device = self.resources.enter_context(_claim_output(selected, session.refresh_output))
+        session.refresh_output = False
+        return self.device
+
+    def start(self, session):
+        if self.stream:
+            self.target.session = session
+            return self.stream
+        # Only persistent Windows endpoint IDs are safe across session changes.
+        # A legacy numeric index may point to a completely different device.
+        if isinstance(session.route[0], str) and "WASAPI" in self.device["api"]:
+            hint = .05 if self.safe_route == session.route else .02
+            self.target = _SharedTarget(session, hint)
+        try:
+            self.stream = self.resources.enter_context(closing(_open_stream(self.target or session, self.device)))
+            if not session.cancelled and not session.paused:
+                self.stream.start()
+        except (_OutputUnavailable, sd.PortAudioError):
+            if self.target:
+                self.safe_route = session.route
+            raise
+        self.check_at = time.monotonic() + _OUTPUT_POLL
+        return self.stream
+
+
 class Engine:
     """Non-blocking, thread-safe transport. Time is in seconds, gain is in dB."""
 
@@ -662,6 +1174,7 @@ class Engine:
         self._session = None
         self._retiring = None
         self._last_devices = []
+        self._output = _Output()
         self._closed = False
         self._worker = threading.Thread(target=self._loop, name="PCM decoder", daemon=True)
         self._worker.start()
@@ -685,8 +1198,7 @@ class Engine:
         if old:
             if manual and old.settings.fadeOutMs and not old.paused:
                 # A manual skip must stay responsive even with a five-second
-                # song ending. The worker stops the old stream before opening
-                # the new one; there is no mixing or second audio clock.
+                # song ending. This release envelope never mixes two clocks.
                 old.suspend(150)
                 if old.transport:
                     self._cancel_tail()
@@ -715,20 +1227,43 @@ class Engine:
             if expected is not None and track.transitions != expected:
                 return False
             request = (os.fsdecode(path), _clamp(gain_db, -40, 24)) if path else None
+            if track.next_request != (request, slot):
+                track.mix_plan = None
             track.next_request = request, slot
             self._wake.set()
             return track is self._session.current
 
+    def set_mix_plan(self, plan, expected, slot):
+        """Accept a plan only for the same pair of queue occurrences."""
+        with self._lock:
+            if not self._session:
+                return False
+            track = self._session.current
+            if track.transitions != expected:
+                return False
+            if plan is not None and (
+                not track.request or slot != track.next_request[1] or not 0 <= plan.start <= 1e9
+                or not .1 <= plan.length <= 8 or not 0 <= getattr(plan, "skip", 0) <= 4
+                or not -12 <= plan.gain_db <= 12
+            ):
+                return False
+            if track.mix_plan != plan:
+                track.mix_plan = plan
+                self._wake.set()
+            return track is self._session.current
+
     def _restart(self, at=None, paused=None):
         old = self._session
-        track = old.current
+        track, position = old.playhead()
+        restarting = at is None
         if at is None:
-            at = old.wait_position
-        if at is None:
-            at = max(track.start, track.position(old.rate) - max(0, old.dac_until - time.perf_counter()))
+            at = position
         new = _Track(track.path, track.gain_db, at, track.transitions)
         new.next_request = track.next_request
+        new.mix_plan = track.mix_plan
         new.slot = track.slot
+        if restarting:
+            new.mixed_from = track.mixed_from
         new.duration = track.duration
         new.source_rate = track.source_rate
         if paused is None:
@@ -792,22 +1327,18 @@ class Engine:
     def _status(self, *, meters):
         with self._lock:
             session = self._session
-            track = session.current if session else None
+            # Snapshot once. Frame consumption can advance while the callback
+            # still owns the block, before its delivery deadline is known.
+            track, position = session.playhead() if session else (None, 0.)
             active = bool(
                 session
                 and session.rate
                 and not (session.loading or session.paused or session.ended or session.error or session.output_issue)
             )
-            position = track.position(session.rate) if track else 0.0
             # The button changes immediately, but lyrics and the resume point
             # follow the audible tail until the shared stream has drained.
             fading = bool(session and session.paused and session.transport and
                           session.transport.target == 0 and not session.error)
-            if active or fading:
-                lead = max(0.0, session.dac_until - time.perf_counter())
-                position = max(track.start, position - lead)
-            if session and session.wait_position is not None:
-                position = session.wait_position
             result = dict(
                 path=track.path if track else "",
                 transitions=track.transitions if track else 0,
@@ -830,6 +1361,12 @@ class Engine:
                 effectiveGain=self._settings.gain_db(track),
                 underruns=session.underruns if session else 0,
             )
+            mix = track.mix if track else None
+            if mix and mix.valid(track) and position >= mix.plan.start:
+                result.update(_mixSlot=mix.request[1],
+                              mixProgress=min(1., (position - mix.plan.start) * session.rate / len(mix.head)))
+            if track and track.mixed_from:
+                result["_mixEnd"], result["_mixedSeconds"] = track.mixed_from
         if not meters:
             return result
         if active:
@@ -851,6 +1388,7 @@ class Engine:
             while not self._closed:
                 session = self._session
                 if not session or session.ended or session.error:
+                    self._output.close()
                     self._wait()
                     continue
                 try:
@@ -873,6 +1411,7 @@ class Engine:
                         if self._retiring is session:
                             self._retiring = None
         finally:
+            self._output.close()
             if com:
                 ctypes.windll.ole32.CoUninitialize()
 
@@ -885,8 +1424,7 @@ class Engine:
             if session.paused:
                 self._restart(paused=True)
                 return
-            session.wait_position = max(session.current.start, session.current.position(session.rate)
-                                        - max(0, session.dac_until - time.perf_counter()))
+            _, session.wait_position = session.playhead()
             session.output_issue = str(error) if isinstance(error, _OutputUnavailable) else "音频输出已断开，正在重连"
             session.loading = False
         # On ordinary unplug the replacement may be available immediately.
@@ -913,11 +1451,22 @@ class Engine:
                     self._session.retry_delay = min(5, 2 * session.retry_delay + _OUTPUT_POLL)
                 return
 
+    @contextmanager
+    def _claim_stream(self, session):
+        sink = self._output
+        try:
+            if not sink.reusable(session):
+                sink.close()
+            yield sink
+        finally:
+            if not sink.reusable(self._session):
+                sink.close()
+
     def _play(self, session):
-        with closing(_Producer(session)) as producer:
-            next(producer.decoder)  # only read metadata until playback starts
-            stream = None
-            with ExitStack() as sink:
+        with self._claim_stream(session) as sink:
+            with closing(_Producer(session)) as producer:
+                next(producer.decoder)  # only read metadata until playback starts
+                stream = None
                 while not session.cancelled:
                     if session.fault:
                         raise RuntimeError(session.fault)
@@ -950,13 +1499,7 @@ class Engine:
                         continue
                     if stream is None:
                         session.loading = True
-                        device = _select(session.settings)
-                        # A paused decoder may still hold PCM at the old rate.
-                        if session.route is not None and session.route != _route(device):
-                            raise _RouteChanged
-                        session.route = _route(device)
-                        device = sink.enter_context(_claim_output(device, session.refresh_output))
-                        session.refresh_output = False
+                        device = sink.claim(session)
                         session.channels = device["channels"]
                         session.device = device["name"]
                         session.rate = device["sampleRate"]
@@ -969,19 +1512,17 @@ class Engine:
                             session.transport = _Transition(length, 0.0, 1.0)
                         # Prime before opening the device. A short track can
                         # finish during priming, so prefetch its successor too.
+                        initial = session.current
+                        prime = int(.10 * session.rate)
                         while not session.cancelled and not session.paused and producer.fill():
-                            pass
+                            if (not initial.mix_plan and initial.produced - initial.consumed >= prime
+                                    and initial.duration - initial.position(session.rate) > .35):
+                                break
                         if session.cancelled or session.paused:
                             sink.close()
-                            continue
-                        stream = sink.enter_context(closing(_open_stream(session, device)))
-                        if session.cancelled or session.paused:
-                            sink.close()
-                            stream = None
                             continue
                         started = time.monotonic()
-                        stream.start()
-                        check_at = started + _OUTPUT_POLL
+                        stream = sink.start(session)
                         if session.cancelled or session.paused:
                             sink.close()
                             stream = None
@@ -999,15 +1540,17 @@ class Engine:
                             raise RuntimeError(session.fault)
                         if not session.draining:
                             raise _OutputUnavailable("音频输出已断开，正在重连")
-                        session.ended = True
-                        return
+                        break
                     now = time.monotonic()
-                    if now >= check_at:
-                        check_at = now + _OUTPUT_POLL
+                    if now >= sink.check_at:
+                        sink.check_at = now + _OUTPUT_POLL
+                        if session.underruns >= 2:
+                            # Give a busy system more headroom at the next open.
+                            # Never tear down a healthy stream in mid-song.
+                            sink.safe_route = session.route
                         if now - max(started, session.last_callback) > _CALLBACK_TIMEOUT:
                             if session.draining:
-                                session.ended = True
-                                return
+                                break
                             raise _OutputUnavailable("音频设备无响应，正在重连")
                         if not session.draining:
                             try:
@@ -1016,6 +1559,10 @@ class Engine:
                             except _ProbeFailed:
                                 pass
                     self._wait(0.016)
+        # Publishing "ended" allows the player to start the next track.
+        # Even a stalled driver must have relinquished the old stream first.
+        if not session.cancelled and session.draining:
+            session.ended = True
 
 
 def _message(exc):
@@ -1039,7 +1586,7 @@ def _open_stream(session, device):
             samplerate=session.rate,
             dtype="float32",
             blocksize=0,
-            latency=0.05,
+            latency=getattr(session, "latency_hint", .05),
             extra_settings=sd.WasapiSettings(auto_convert=True)
             if "WASAPI" in device["api"]
             else None,

@@ -33,10 +33,10 @@ const Artwork = (() => {
 
   // A blurred backdrop carries far less detail than a cover. Filter the
   // existing sample once instead of applying a screen-sized filter at 4K.
-  function backdrop() {
-    const pixels = current?.sample?.pixels;
+  function backdrop(entry = current) {
+    const pixels = entry?.sample?.pixels;
     if (!pixels) return null;
-    if (current.backdrop) return current.backdrop;
+    if (entry.backdrop) return entry.backdrop;
     const side = Math.sqrt(pixels.length / 4);
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = side;
@@ -45,18 +45,19 @@ const Artwork = (() => {
     ctx.filter = 'saturate(115%) blur(' + side * .044 + 'px)';
     ctx.globalCompositeOperation = 'copy';
     ctx.drawImage(canvas, 0, 0);
-    current.backdrop = canvas;
+    entry.backdrop = canvas;
     return canvas;
   }
 
-  function select(id, loadURL, scene = -1) {
+  function select(id, loadURL, scene = -1, handoff = null) {
     if (current && current.id === id && current.scene === scene) return current.ready;
     const entry = current = { id, scene, source: null, sample: null, pending: true };
     entry.ready = (async () => {
       try {
-        if (id) entry.source = await decode(await loadURL(), scene);
+        if (id) entry.source = handoff?.source || await decode(await loadURL(), scene);
         if (current !== entry) return;
-        if (entry.source) entry.sample = window.OtoraPalette.analyze(entry.source);
+        if (entry.source) entry.sample = handoff?.sample || window.OtoraPalette.analyze(entry.source);
+        if (handoff?.backdrop) entry.backdrop = handoff.backdrop;
       } catch (err) {
         console.warn('Cover unavailable', err);
       }
@@ -73,7 +74,7 @@ const Artwork = (() => {
     return entry.ready;
   }
   return {
-    select, mount, backdrop,
+    select, mount, backdrop, decode,
     async readColors(url, scene = -1) {
       const image = await decode(url, scene);
       return window.OtoraPalette.analyze(image)?.colors ?? [];

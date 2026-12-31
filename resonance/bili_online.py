@@ -233,7 +233,12 @@ class BiliOnline:
         def progress(done, total):
             if buffer:
                 buffer.advance(done, total)
-                if preview is None and done >= 192 * 1024 and (not total or done < total):
+                # Prime roughly three seconds at the actual bitrate. A fixed
+                # 192 KiB costs twelve seconds of data on common 128 kbps AAC.
+                prime = 192 * 1024
+                if total and duration > 0:
+                    prime = min(prime, max(64 * 1024, 3 * total / duration))
+                if preview is None and done >= prime and (not total or done < total):
                     play()
             phase = "正在播放 · 继续缓冲" if preview else ("正在缓冲" if listen else "正在下载")
             self._report(phase, (done / total) * (1 if listen else .75) if total else None)

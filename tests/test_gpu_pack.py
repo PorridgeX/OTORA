@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from resonance import english_ctc, gpu_pack, japanese_ctc
+from resonance import english_ctc, gpu_pack, japanese_ctc, mandarin_ctc
 from resonance.lyric_timing import LyricTiming
 from resonance.player import Player
 
@@ -69,6 +69,77 @@ class AccelerationTests(unittest.TestCase):
             self.assertIsNone(self.timing._accelerator("japanese", dict(self.settings, pureListening=True)))
             self.assertIs(self.timing._accelerator("japanese", self.settings), ja)
             self.assertIsNone(self.timing._accelerator("english", self.settings))
+
+    def test_mandarin_gpu_reuses_existing_pack_and_validates_external_graph(self):
+        pack = self.timing.mandarin_gpu
+        speech = self.timing.pack
+        self.assertIs(pack.runtime, self.timing.japanese_gpu.runtime)
+        with patch.object(pack.runtime, "install") as install:
+            pack.install()
+            install.assert_called_once_with()
+        weights = self.home / speech._files[0][0]
+        weights.write_bytes(b"verified fixture")
+        graph = pack._graph(self.home)
+        data = graph.read_bytes()
+        self.assertLess(len(data), 1024 * 1024)
+        self.assertIn(weights.name.encode(), data)
+        graph.write_bytes(b"?" * len(data))
+        self.assertEqual(pack._graph(self.home).read_bytes(), data)
+        self.assertEqual(weights.read_bytes(), b"verified fixture")
+        self.assertIsNone(self.timing._accelerator("mandarin", {}))
+        with patch.object(pack, "status", return_value={"installed": True}):
+            settings = {"mandarinGpu": True}
+            self.assertIs(self.timing._accelerator("mandarin", settings), pack)
+            accelerated = self.timing._accelerated_key("k", "mandarin+english", settings)
+            self.assertNotEqual(accelerated, "k")
+            self.assertEqual(self.timing._accelerated_key("k", "japanese", settings), "k")
+            self.assertIsNone(self.timing._accelerator("mandarin", dict(settings, pureListening=True)))
+
+    def test_mandarin_driver_failure_retries_once_on_cpu_under_separate_cache(self):
+        pack = self.timing.mandarin_gpu
+        weights = self.home / "weights"
+        weights.write_bytes(b"fixture")
+        pack.speech.files = Mock(return_value=(weights, self.home / "tokens"))
+        pack.runtime.files = Mock(return_value=(weights, weights))
+        session = {}
+        with (patch("resonance.directml.inference", side_effect=OSError("no adapter")) as native,
+              patch.object(mandarin_ctc, "infer", return_value="scores") as cpu,
+              patch.object(mandarin_ctc, "vocabulary", return_value={}),
+              patch.object(mandarin_ctc, "locate", return_value=([], {})),
+              patch.object(mandarin_ctc, "save_traces") as save,
+              self.assertLogs("resonance.gpu_pack", level="WARNING")):
+            mandarin_ctc.recognize(self.home, "test", pack.speech, self.track, self.rows,
+                                   0, lambda: True, Mock(), session=session, gpu=pack)
+            self.assertTrue(session["gpu_fallback"])
+            self.assertTrue(pack.status()["fallback"])
+            self.assertIsNone(pack.try_infer(Mock(), lambda: True))
+            native.assert_called_once()
+            cpu.assert_called_once()
+            save.assert_not_called()
+
+    def test_failed_optional_recheck_keeps_gpu_cache_identity(self):
+        pack = self.timing.mandarin_gpu
+        with (patch.object(pack.runtime, "status", return_value={"installed": True}),
+              patch.object(pack.runtime, "files", side_effect=OSError("interrupted")),
+              self.assertLogs("resonance.gpu_pack", level="WARNING")):
+            key = self.timing._accelerated_key("k", "mandarin", {"mandarinGpu": True})
+            self.assertIsNone(pack.try_infer(Mock(), lambda: True, optional=True))
+            self.assertNotEqual(key, "k")
+            self.assertEqual(key, self.timing._accelerated_key("k", "mandarin", {"mandarinGpu": True}))
+
+    def test_mandarin_center_crop_and_tail_match_cpu_and_gpu(self):
+        logits = np.broadcast_to(np.arange(173, dtype="f")[None, :, None], (1, 173, 1000))
+        wave = np.zeros(112000, dtype="f")
+        predict = Mock(return_value=logits)
+        with (patch.object(mandarin_ctc, "_session") as create,
+              patch.object(mandarin_ctc, "audio_windows", return_value=[(wave, 125), (wave, 20)])):
+            gpu = mandarin_ctc.infer(None, None, 5.8, predict=predict)
+            create.assert_not_called()
+            self.assertEqual(predict.call_args.args[0].shape, (1, 700, 80))
+            create.return_value.run.return_value = logits, None
+            cpu = mandarin_ctc.infer(None, None, 5.8)
+            np.testing.assert_array_equal(cpu, gpu)
+            np.testing.assert_array_equal(gpu[:, 0], np.r_[25:150, 25:45])
 
     def test_short_range_is_retried_before_writing_and_wrong_bounds_are_rejected(self):
         def response(data, bounds):

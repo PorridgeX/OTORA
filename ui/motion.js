@@ -57,8 +57,8 @@ function hideLyricControls() {
   // Wait until a drag, keyboard interaction or popover has finished.
   if (scrub || browsingLyrics ||
       $('#search:focus, #mask:not([hidden]), #menu:not([hidden]), #drawer:not([hidden]), #dropping:not([hidden])') ||
-      $('#lyricToolZone:hover, #volumeControl.open, :is(#bar, #deck, #listenTools) :active') ||
-      (keyboardNavigation && $(':is(#bar, #deck, #listenTools) :focus-visible'))) {
+      $('#lyricToolZone:hover, #volumeControl.open, :is(#bar, #deck, #listenTools, .liquidLyrics #sleeve) :active') ||
+      (keyboardNavigation && $(':is(#bar, #deck, #listenTools, .liquidLyrics #sleeve) :focus-visible'))) {
     lyricIdleTimer = setTimeout(hideLyricControls, 500);
     return;
   }
@@ -66,7 +66,7 @@ function hideLyricControls() {
   deckHiddenAt = performance.now() + 320;
 }
 function revealLyricControls(event) {
-  if (view !== 'immersive' || cfg.lyricStyle !== 'ambient' || !cfg.autoHideLyrics) return;
+  if (view !== 'immersive' || cfg.lyricStyle === 'classic' || !cfg.autoHideLyrics) return;
   if (event?.type === 'keydown') keyboardNavigation = event.key === 'Tab';
   if (event?.type.startsWith('pointer')) keyboardNavigation = false;
   if (deckHiddenAt !== Infinity) {
@@ -97,6 +97,7 @@ function setChrome(ambient) {
   chromeMotion = null;
   classList.toggle('chromeMotion', animate);
   classList.toggle('ambientView', ambient);
+  if (!ambient) seekGlow = paintedFill = hoverPreview = null;
   const drawer = $('#drawer');
   if (!drawer.hidden) drawer.classList.toggle('glass', ambient);
   if (!animate) return;
@@ -112,12 +113,17 @@ function setChrome(ambient) {
     classList.remove('chromeMotion');
   };
 }
-function syncLyricControls() {
+function syncLyricControls(keepIdle = false) {
+  const idle = keepIdle && cfg.autoHideLyrics && cfg.lyricStyle !== 'classic' &&
+    document.body.classList.contains('lyricsIdle');
   keyboardNavigation = false;
   listening.classList.toggle('hoverTools', !!cfg.autoHideLyrics);
-  setChrome(view === 'immersive' && cfg.lyricStyle === 'ambient');
+  LiquidGlass.activate(view === 'immersive' && cfg.lyricStyle === 'liquid');
+  Pulse.activate(view === 'immersive' && cfg.lyricStyle === 'pulse');
+  setChrome(view === 'immersive' && cfg.lyricStyle !== 'classic');
   waveDirty = true;
   clearTimeout(lyricIdleTimer);
+  if (idle) return;
   deckHiddenAt = Infinity;
   document.body.classList.remove('lyricsIdle');
   revealLyricControls();
@@ -257,6 +263,21 @@ function coverFrame(art) {
   const style = getComputedStyle(art);
   return { x, y, width, curvature: parseFloat(style.borderTopLeftRadius) / parseFloat(style.width) || 0 };
 }
+function thumbnailLanding(thumb) {
+  // The floating deck is still returning to its full width and position.
+  // Sample its final layout, then restore the live frame before painting.
+  // This also works when a reversal shortens the individual transitions.
+  const geometry = /^(margin-|padding-|transform|scale|height|column-gap|row-gap)/;
+  const motions = $('#deck').getAnimations()
+    .filter(a => a instanceof CSSTransition && geometry.test(a.transitionProperty))
+    .map(a => [a, a.currentTime]);
+  try {
+    for (const [motion] of motions) motion.currentTime = motion.effect.getComputedTiming().endTime;
+    return coverFrame(thumb);
+  } finally {
+    for (const [motion, time] of motions) motion.currentTime = time;
+  }
+}
 function placeCover(art, seat) {
   art.style.removeProperty('width');
   art.style.removeProperty('left');
@@ -265,7 +286,7 @@ function placeCover(art, seat) {
 }
 function moveCover(art, from, seat, thumb) {
   flight?.cancel();
-  const to = coverFrame(seat);
+  const to = seat === thumb ? thumbnailLanding(thumb) : coverFrame(seat);
   // The footer sits outside the clipped screen. Fly the full-size art above
   // both layers and reuse the decoded image if the thumbnail isn't ready yet.
   const layer = thumb ? document.body : main;
@@ -371,7 +392,7 @@ function changeSkin(apply) {
   const saved = apply();
   const after = skinFrames();
   const motions = skinChange = [];
-  const fade = layer.animate([{opacity}, {opacity: Number(cfg.lyricStyle === 'ambient')}],
+  const fade = layer.animate([{opacity}, {opacity: Number(cfg.lyricStyle !== 'classic')}],
     {id: 'skinLight', ...coverTiming});
   motions.push(fade);
   for (const [node, to] of after) {

@@ -1,4 +1,4 @@
-"""Optional FP32 Japanese/English alignment, with a shared DirectML runtime."""
+"""Optional local alignment on a shared DirectML runtime."""
 
 import logging
 import shutil
@@ -8,11 +8,12 @@ import time
 from contextlib import ExitStack
 from http.client import HTTPException
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.request import Request, build_opener
 from zipfile import BadZipFile, ZipFile
 
 from . import profile_home
-from .mandarin_pack import _copy_verified, _ModelPack, _Redirect, _write_verified
+from .mandarin_pack import _copy_verified, _ModelPack, _Redirect, _stamp, _verify, _write_verified
 
 log = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parents[1]
@@ -54,11 +55,17 @@ class DirectMLPack(_ModelPack):
         self._install_lock = threading.Lock()
         _dev_source(self, home)
 
-    def ensure(self):
+    def _install(self):
+        # The standalone runtime button and both language installers share it.
         with self._install_lock:
             if not self.files():
-                self._install()
-            return self.files() is not None
+                with self._lock:
+                    self._busy = True
+                super()._install()
+
+    def ensure(self):
+        self._install()
+        return self.files() is not None
 
     def _download(self, stage):
         # Never install a second Python package into the player's environment.
@@ -110,6 +117,69 @@ def _checkpoint_chunks(url, size):
                 if streaming or attempt == 2:
                     raise
                 time.sleep(1 + attempt)
+
+
+_ZH_GRAPH = ("zh.onnx", 472_553, "34ca3eeae1769f49e0f7dc72e875ab52ffd45158b4e3a408789e782c22790b47")
+
+
+class MandarinGpuPack:
+    """Use the verified Mandarin weights in place. Only DirectML needs installing."""
+
+    def __init__(self, speech, runtime, sessions):
+        self.speech = speech
+        self.runtime = runtime
+        self.sessions = sessions
+        self._failed = False
+
+    @property
+    def revision(self):
+        return self.runtime.revision
+
+    def status(self):
+        state = self.runtime.status()
+        if self._failed:
+            state["fallback"] = True
+        return state
+
+    def install(self):
+        return self.runtime.install()
+
+    def _graph(self, folder):
+        # External data is relative to the graph. Never move or rewrite the
+        # user's CPU model, including when upgrading a previous graph.
+        target = folder / _ZH_GRAPH[0]
+        specs = (_ZH_GRAPH,)
+        if not _stamp(folder, specs) or not _verify(folder, specs):
+            with TemporaryDirectory(dir=folder, prefix=".graph-") as tmp:
+                with (_GRAPH / target.name).open("rb") as src:
+                    if not _copy_verified(src, Path(tmp), _ZH_GRAPH):
+                        raise ValueError("Invalid Mandarin GPU graph")
+                (Path(tmp) / target.name).replace(target)
+        return target
+
+    def try_infer(self, run, active, *, optional=False):
+        if self._failed or not active():
+            return None
+        try:
+            from .directml import inference
+
+            libs, files = self.runtime.files(), self.speech.files()
+            if not libs or not files or not active():
+                return None
+            weights = files[0]
+            graph = self._graph(weights.parent)
+            with self.sessions.acquire_context((weights, graph, *libs),
+                                               lambda: inference(libs, graph, "zh"), active) as predict:
+                return run(predict) if active() else None
+        except (OSError, RuntimeError, ValueError, AttributeError, ImportError, MemoryError):
+            if optional:
+                # The full GPU pass succeeded. Keep its provider and cache key
+                # even if a second read of an uncertain phrase fails.
+                log.warning("Skipping optional Mandarin recheck", exc_info=True)
+                return None
+            self._failed = True
+            log.warning("DirectML zh unavailable, using CPU for this session", exc_info=True)
+            return None
 
 
 class GpuPack(_ModelPack):

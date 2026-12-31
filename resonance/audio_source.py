@@ -6,6 +6,32 @@ from pathlib import Path
 from .bili_buffer import buffer_for
 
 
+def decode_progressive(container, stream, start):
+    """Seek within a growing AAC/MP4 by demuxing past unneeded packets.
+
+    A native seek could probe the missing trailer. Keep the stream sequential,
+    but give AAC the same half-second preroll as a normal indexed local seek.
+    """
+    codec = stream.codec_context
+    if (start <= .5 or codec.name != "aac" or codec.profile != "LC"
+            or not stream.time_base or stream.start_time is None
+            or "mp4" not in container.format.name.split(",")):
+        yield from container.decode(stream)
+        return
+
+    cutoff = stream.start_time + int((start - .5) / stream.time_base)
+    packets = container.demux(stream)
+    for packet in packets:
+        # Missing timing or dependent packets require ordinary decoding.
+        if (packet.pts is not None and packet.is_keyframe and packet.duration
+                and packet.duration > 0 and packet.pts + packet.duration <= cutoff):
+            continue
+        yield from packet.decode()
+        break
+    for packet in packets:
+        yield from packet.decode()
+
+
 def _missing_end_flag(stream):
     # Some tag writers leave the last metadata block unterminated. FFmpeg
     # then reads the first audio frame as a length and skips part of the song.
@@ -50,13 +76,15 @@ class _MarkedInput:
 
 @contextmanager
 def open_audio(path, *, cancelled=None):
-    path = Path(path)
+    if not isinstance(path, Path):
+        path = Path(path)
     buffer = buffer_for(path)
     if buffer is not None:
         with closing(buffer.reader(cancelled)) as stream:
             yield stream
         return
-    with path.open("rb") as stream:
+    # Group the decoder's 32 KiB requests into a few sequential disk reads.
+    with path.open("rb", buffering=128 * 1024) as stream:
         if path.suffix.lower() == ".flac":
             position = _missing_end_flag(stream)
             stream.seek(0)
@@ -64,3 +92,29 @@ def open_audio(path, *, cancelled=None):
                 yield _MarkedInput(stream, position)
                 return
         yield stream
+
+
+def probe_options(source):
+    """PCM WAVE already declares its format, so skip FFmpeg's long codec probe."""
+    options = {"protocol_whitelist": "pipe,fd"}
+    if (getattr(source, "progressive", False) or not hasattr(source, "peek")
+            or not str(getattr(source, "name", "")).lower().endswith(".wav")):
+        return options
+    buf = source.peek(44)
+    if buf[:4] != b"RIFF" or buf[8:12] != b"WAVE":
+        return options
+    pos = 12
+    # Editors often reserve a JUNK chunk before the format block.
+    # Parse only the first read and leave unfamiliar files alone.
+    while pos + 8 <= len(buf):
+        kind = buf[pos:pos + 4]
+        size = int.from_bytes(buf[pos + 4:pos + 8], "little")
+        pos += 8
+        if kind == b"fmt ":
+            if size >= 16 and pos + 16 <= len(buf) and buf[pos:pos + 2] in (b"\x01\0", b"\x03\0"):
+                options["probesize"] = "16384"
+            break
+        if kind not in (b"JUNK", b"PAD ", b"LIST", b"bext"):
+            break
+        pos += size + (size & 1)
+    return options

@@ -1,0 +1,40 @@
+.lyricPinPicker {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  padding-inline: 9px;
+  font-size: 13px;
+  transition: background-color .18s, color .18s, border-color .18s;
+}
+.lyricPinPicker > span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.lyricPinPicker.on { border-color: transparent; }
+.lyricPinPicker.on:hover { background: var(--signal); border-color: var(--ink); }
+.lyricPinPicker:has(:focus-visible) { outline: 2px solid #a38b03; outline-offset: -2px; }
+/* Keep a native select for keyboard traversal, screen readers and typeahead. */
+.lyricPinPicker select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  color: var(--ink);
+  background-color: var(--panel);
+  cursor: pointer;
+}
+@media (width < 1080px) {
+  .bar2 .lyricPinPicker { padding-inline: 0; }
+  .lyricPinPicker > span > :not(:first-child) { display: none; }
+}
+@media (width < 550px) and (aspect-ratio < 1/1) {
+  .collection.album + .bar2:has(.lyricPinPicker) { gap: 4px; }
+  .collection.album + .bar2:has(.lyricPinPicker) .ib[data-act=insertAlbum] {
+    min-width: 92px;
+    padding-inline: 7px;
+  }
+}

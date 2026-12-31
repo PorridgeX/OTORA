@@ -266,6 +266,34 @@ def verify_light_balance(page):
     return f"idle/peak light spread {spreads[0]:.1f}/{spreads[1]:.1f}"
 
 
+def verify_smooth_gradient(page):
+    # A texel spans several physical pixels when a 4K window upscales the
+    # light field. Count isolated bumps on that source grid before scaling.
+    jumps = page.evaluate("""() => {
+      const canvas = document.createElement('canvas');
+      canvas.style.cssText = 'position:fixed;width:3840px;height:2160px;left:-4000px';
+      document.body.append(canvas);
+      const light = new AmbientLight(canvas, () => {});
+      try {
+        const gl = light.gl, result = [];
+        for (const reduced of [false, true]) {
+          const palette = [1,.47,.24,.8,.3,.32,.5,.3,.54,.4,.27,.6,.75,.55,.38];
+          light.render(0, null, 0, null, false, 1, 1, reduced, {palette,amount:1});
+          const {width:w, height:h} = canvas, rgb = new Uint8Array(4*w*h);
+          gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,rgb);
+          let count = 0;
+          for (let y=0; y<h; y++) for (let x=1; x<w-1; x++) {
+            const i = (y*w+x)*4;
+            if (Math.abs(2*rgb[i] - rgb[i-4] - rgb[i+4]) >= 4) count++;
+          }
+          result.push(count / (w*h));
+        }
+        return result;
+      } finally { light.dispose(); canvas.remove(); }
+    }""")
+    assert max(jumps) < .001, jumps
+
+
 def verify_secondary_color(page):
     # A small violet subject on a warm cover can disappear in all four
     # corner averages. Both hues should survive as the light travels.
@@ -559,6 +587,8 @@ def verify(page, fallback):
     verify_brightness(page, level, ink)
     pulse = verify_pulse(page)
     balance = verify_light_balance(page)
+    if not fallback:
+        verify_smooth_gradient(page)
     verify_secondary_color(page)
     richness = verify_richness(page)
     assert not evaluate("!!visual.fault")

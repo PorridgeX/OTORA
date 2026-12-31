@@ -78,12 +78,11 @@ def verify(exe: Path):
     if missing:
         raise ValueError("Missing bundled runtime files: " + ", ".join(missing))
     forbidden = {"model.bin", "shared_vocabulary.json", "onnxruntime.dll", "directml.dll"}
-    # The two small topology files have external, separately downloaded FP32
-    # weights. Never allow arbitrary models or optional native libraries here.
-    graphs = {"assets/gpu/ja.onnx", "assets/gpu/en.onnx"}
-    for name in graphs:
+    # Only the known external-weight graphs ship with the player.
+    graphs = {"assets/gpu/ja.onnx": 65536, "assets/gpu/en.onnx": 65536, "assets/gpu/zh.onnx": 1048576}
+    for name, limit in graphs.items():
         expected = (Path(__file__).resolve().parents[1] / name).read_bytes()
-        if len(expected) > 65536 or name not in paths or archive.extract(paths[name]) != expected:
+        if len(expected) > limit or name not in paths or archive.extract(paths[name]) != expected:
             raise ValueError("Missing or mismatched GPU graph: " + name)
     if any(path.endswith((".onnx", ".safetensors", ".spm")) or path.rsplit("/", 1)[-1] in forbidden
            for path in paths.keys() - graphs):

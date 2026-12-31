@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import av
@@ -392,6 +393,31 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(api.invoke("playlist", params), {"data": 2})
         self.assertEqual(self.db.query_ids({"playlist": pid}), [2, 1])
 
+    def test_artist_discography_includes_singles_duets_but_not_unknown_releases(self):
+        for name in ("c.wav", "d.wav", "e.wav"):
+            _wav(self.music / name)
+        self.db.scan([self.music])
+        self.db.edit(2, {"artist": "Alice / Bob", "album": "Blue", "title": "Encore"})
+        self.db.edit(3, {"artist": "Bob", "album": "Blue"})
+        self.db.edit(4, {"artist": "Alice", "album": ""})
+        self.db.edit(5, {"artist": "Bob", "album": "Other"})
+        with patch("resonance.api.Player"):
+            api = DesktopAPI(self.index, media=False)
+        for filters, ids in [({}, [1, 2]), ({"search": "Encore"}, [2]), ({"artists": ["Bob"]}, [2]),
+                             ({"lossless": False}, [])]:
+            with self.subTest(filters=filters):
+                opts = dict(filters, artist="Alice")
+                header = self.db.query(dict(opts, detail=True, limit=1))
+                albums = api.invoke("groups", dict(opts, kind="album"))["data"]
+                self.assertEqual(len(albums), header["albumCount"])
+                self.assertEqual(sorted(a["coverId"] for a in albums), ids)
+                self.assertEqual(self.db.query_ids(dict(opts, albumGroups=True)), ids)
+                if not filters:
+                    self.assertEqual(header["total"], 3)
+                    shared = next(a for a in albums if a["name"] == "Blue")
+                    self.assertEqual(self.db.query_ids({"releaseKey": shared["releaseKey"]}), [2, 3])
+        self.assertEqual([a["name"] for a in self.db.groups("album")], ["Blue"])
+
     def test_collection_header_uses_filtered_totals_not_just_the_first_page(self):
         self.db.scan([self.music])
         self.db.edit(2, {"artist": "Alice / Ben", "album": "夏夜", "year": 2022})
@@ -480,6 +506,38 @@ class LibraryTests(unittest.TestCase):
         Image.new("RGB", (1000, 2000), "yellow").save(path)
         self.assertNotEqual(self.db.cover(2), second)
         self.assertIsNone(self.db.cover(99))
+
+    def test_glass_poster_preserves_source_pixels_when_enabled(self):
+        self.db.scan([self.music])
+        # Thin colour transitions show JPEG chroma subsampling most clearly.
+        path = self.music / "cover.png"
+        art = Image.new("RGB", (2880, 180), "#f01234")
+        art.paste("#0239ab", (1439, 0, 1440, 180))
+        art.save(path)
+        api = DesktopAPI.__new__(DesktopAPI)
+        api._lib = self.db
+        request = {"ids": [2], "big": True, "liquid": True}
+        api._player = SimpleNamespace(settings={"labLiquid": False})
+        api._development = True
+        small = Path(self.db.cover(2, 760))
+        self.assertEqual(api._browse("covers", None, request)[2], small.as_uri())
+        api._development = False
+        api._player.settings.update(labLiquid=True, pureListening=True)
+        self.assertEqual(api._browse("covers", None, request)[2], small.as_uri())
+        api._player.settings.update(pureListening=False)
+        batch = api._browse("covers", None, dict(request, ids=[1, 2]))
+        self.assertEqual(batch[2], small.as_uri())
+        result = api._browse("covers", None, request)[2]
+        poster = Path(self.db.cover(2, poster=True))
+        self.assertEqual(result, poster.as_uri())
+        with Image.open(poster) as full:
+            self.assertEqual(full.size, art.size)
+            self.assertEqual(full.tobytes(), art.tobytes())
+        with Image.open(self.db.cover(1, poster=True)) as embedded:
+            self.assertEqual(embedded.size, (900, 600))
+        Image.new("RGB", (3200, 800)).save(path)
+        with Image.open(self.db.cover(2, poster=True)) as larger:
+            self.assertEqual(larger.size, (3072, 768))
 
     def test_non_destructive_edits_persist(self):
         before = self.one.read_bytes()

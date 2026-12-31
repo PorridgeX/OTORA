@@ -12,11 +12,14 @@ import time
 from . import development_timing_cache
 from .engine import Engine, migrate_device
 from .media import MediaControls
+from .mix_queue import MixQueue
 from .playback_session import DEFAULTS as DEFAULTS
 from .playback_session import SessionStore, restore_settings, validated_settings
 
 
 _slots = count(1)
+_RUN_KINDS = ("artist", "album", "single")
+_SINGLE = ("single", "selection")
 
 
 @dataclass(eq=False, slots=True)
@@ -48,7 +51,7 @@ class Player:
         # A GPU test on an older profile starts accelerated. Respect later opt-outs.
         if development_timing_cache(self.data) is not None:
             previous = saved.get("settings")
-            for key in ("japaneseGpu", "englishGpu"):
+            for key in ("mandarinGpu", "japaneseGpu", "englishGpu"):
                 if not isinstance(previous, dict) or key not in previous:
                     self.settings[key] = True
         self.notes = saved["notes"] if isinstance(saved.get("notes"), dict) else {}
@@ -67,6 +70,7 @@ class Player:
         self._wanted = False
         self._checkpoint = time.monotonic()
         self._media_key = None
+        self.mix = MixQueue(self)
         self.media = MediaControls(self.command) if media else None
         self._restore_queue(saved)
         self.worker = threading.Thread(target=self._run, daemon=True, name="Listening session")
@@ -110,7 +114,7 @@ class Player:
         if _positions(temporary, len(ids)) and len(temporary) < len(ids):
             for i in temporary:
                 entries[i].interlude = True
-        for kind in ("artist", "album"):
+        for kind in _RUN_KINDS:
             runs = saved.get(kind + "Runs")
             if isinstance(runs, dict):
                 for name, positions in runs.items():
@@ -171,7 +175,7 @@ class Player:
             else:
                 index, position = min(index, len(entries) - 1), 0.0
         # Keep older artistRuns sessions readable, even for self-titled albums.
-        temporary, runs = [], {"artist": defaultdict(list), "album": defaultdict(list)}
+        temporary, runs = [], {kind: defaultdict(list) for kind in _RUN_KINDS}
         for i, entry in enumerate(entries):
             if entry.interlude:
                 temporary.append(i)
@@ -242,18 +246,22 @@ class Player:
         if not isinstance(s, dict):
             s = self._transport_status()
         slot = s.pop("_slot", None)
+        mix_end = s.pop("_mixEnd", None)
+        mixed = s.pop("_mixedSeconds", 0)
+        mix_slot = s.pop("_mixSlot", None)
+        progress = s.pop("mixProgress", None)
         if s.get("error") and not s.get("outputWaiting") and self._wanted:
             # A decoder fault is terminal. A missing sink can come back.
             self._wanted = False
             self.engine.pause(True)
         if self.cur and s["transitions"] != self.transitions and (slot is not None or self.prepared):
-            self._credit(self.cur["duration"])
+            self._credit(mix_end if mix_end is not None else self.cur["duration"])
             self.transitions = s["transitions"]
             target = self.prepared[0] if self.prepared else -1
             if slot is not None and (target < 0 or self._entries[target].slot != slot):
                 target = next((i for i, item in enumerate(self._entries) if item.slot == slot), -1)
             if target >= 0:
-                self._select(target, paused=not self._wanted, automatic=True)
+                self._select(target, paused=not self._wanted, automatic=True, at=mixed)
             else:
                 # A removal raced with the handoff. The output is still on
                 # the removed track, so actually load its replacement.
@@ -266,6 +274,9 @@ class Player:
                 return fresh
         if self.cur:
             self._credit(s["position"])
+        if (progress is not None and self.prepared and mix_slot == self._entries[self.prepared[0]].slot
+                and self.settings["smartMix"] and not self.settings["pureListening"]):
+            s["mix"] = dict(progress=progress, next=self.prepared[1])
         return s
 
     def _seek(self, seconds):
@@ -339,6 +350,7 @@ class Player:
         else:
             self.prepared = None
             path, gain, slot = None, 0, None
+        self.mix.prepare(slot)
         publish = getattr(self.engine, "prepare_slot", None)
         if publish is None:
             self.engine.prepare(path, gain)
@@ -368,6 +380,7 @@ class Player:
         self.index = self._entries.index(current)
 
     def _select(self, i, paused=False, at=0, automatic=False):
+        self.mix.reset()
         self._store_time()
         if self.cur and self.cur["id"] < 0:
             target = self.queue[i] if 0 <= i < len(self.queue) else 0
@@ -406,16 +419,25 @@ class Player:
             self.prepared = None
         self._schedule()
 
-    def start(self, opts, track_id=None, randomize=False):
+    def start(self, opts, track_id=None, randomize=False, *, ordered=False):
         ids = self.lib.query_ids({**opts, "missing": False})
         if not ids:
             raise ValueError("没有可以播放的曲目")
+        # Decide from all playable results, before applying a page's shuffle
+        # command. A single selection must not reorder the surrounding queue.
+        if len(ids) == 1:
+            if track_id is not None and (type(track_id) is not int or track_id != ids[0]):
+                raise ValueError("曲目列表已变化，请重新选择")
+            self._play_run(ids, _SINGLE)
+            return
         with self.lock:
             self._sync()
             natural = [_Entry(i) for i in ids]
             entries = natural[:]
             if randomize:
                 self.settings["shuffle"] = True
+            elif ordered:
+                self.settings["shuffle"] = False
             if self.settings["shuffle"]:
                 random.shuffle(entries)
                 if track_id in ids:
@@ -500,14 +522,26 @@ class Player:
             except ValueError:
                 raise ValueError("曲目列表已变化，请重新选择") from None
             ids = ids[start:] + ids[:start]
+        self._play_run(ids, key, legacy=(kind, name))
 
+    def _play_run(self, ids, key, legacy=None):
+        """Insert a temporary selection into both the playing and natural orders."""
         with self.lock:
             self._sync()
             if self.cur and self.cur["id"] < 0:
                 self._detach_preview()
+            if key == _SINGLE and self.index >= 0:
+                # Reuse only the current or immediately following occurrence.
+                # Jumping to a more distant copy would skip intervening songs.
+                following = self.index + 1
+                if following == len(self.queue) and self.settings["repeat"] != "off":
+                    following = 0
+                for at in (self.index, following):
+                    if at < len(self.queue) and self.queue[at] == ids[0]:
+                        self._select(at)
+                        return
             replaceable = {key}
-            legacy = (kind, name)
-            if key != legacy:
+            if legacy is not None and key != legacy:
                 # v0.5.0 saved album runs by title. Only retire the old run
                 # if every occurrence belongs to the selected release. A
                 # same-named run spanning several releases must stay intact.
@@ -521,7 +555,7 @@ class Player:
                 and all(not item.interlude and item.run in replaceable for item in self._entries)
                 and Counter(self.queue) == Counter(ids)
             ):
-                self._replace_queue([_Entry(i, run=key) for i in ids])
+                self._replace_queue([_Entry(i, run=None if key == _SINGLE else key) for i in ids])
                 self._select(0)
                 return
             current = self._entries[self.index] if self.index >= 0 else None
@@ -701,6 +735,8 @@ class Player:
             self.engine.configure(values)
             shuffle = self.settings["shuffle"]
             self.settings.update(values)
+            if {"smartMix", "pureListening", "replaygain"} & values.keys():
+                self.mix.reset(clear=True)
             if self.settings["shuffle"] != shuffle and self.cur:
                 current = self._entries[self.index]
                 entries = self._natural
@@ -790,6 +826,8 @@ class Player:
         # The 75 ms monitor never consumes levels. Keep status-only clocks usable.
         read = self._transport_status
         s = self._sync(read())
+        if self.settings["smartMix"] and self._wanted:
+            self.mix.tick(s)
         if self.sleep_at and t >= self.sleep_at:
             self.sleep_at = 0
             self.command("pause")
@@ -845,6 +883,7 @@ class Player:
                 queueFinished=self._queue_finished and state["ended"],
                 revision=self.revision,
                 queueVersion=self.queue_version,
+                shuffle=self.settings["shuffle"],
                 index=self.index,
                 count=len(self.queue),
                 loop=self.loop,

@@ -74,7 +74,8 @@ function syncActivity(s) {
   setArtActivityLevel(level);
   setLyricActivityLevel(level);
   if (level === 'hidden') {
-    scrubTrail = hoverTrail = null;
+    syncSmartMix();
+    scrubTrail = hoverTrail = seekGlow = paintedFill = hoverPreview = null;
     releaseIntro?.();
     cancelAnimationFrame(frameRequest);
     clearTimeout(progressTimer);

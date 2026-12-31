@@ -32,12 +32,11 @@
     q *= stretch;
     return exp2(-dot(q,q));
   }
-  float grain() {
-    uvec2 pt = uvec2(gl_FragCoord.xy);
-    uint s = (pt.x*1597334677u) ^ (pt.y*3812015801u);
-    s = (s ^ (s >> 16u)) * 2246822519u;
-    s = (s ^ (s >> 13u)) * 3266489917u;
-    return float((s ^ (s >> 16u)) & 1023u)/1023.-.5;
+  float dither8() {
+    // This canvas is upscaled on large displays. Distribute rounding errors
+    // between adjacent texels without magnifying random clusters or flicker.
+    float phase = dot(gl_FragCoord.xy, vec2(.06711056, .00583715));
+    return (fract(52.9829189 * fract(phase)) - .5) / 255.;
   }
   // Flow through four broad colour fields. Bass pushes the boundaries out
   // from the sleeve. The higher bands bend and light the opposite edges.
@@ -85,7 +84,7 @@
     vec2 middle = mist(p*3.26 - .38*depth + .52*b + 28.32);
     vec2 soft = mist(p*5.87 + .49*middle - .51*a - 7.5);
     vec2 lens = uv + (.112*depth+.049*middle+.014*soft)/scale;
-    pixel = vec4(flow(lens,a,b,depth,middle) + grain()*.012,1.);
+    pixel = vec4(flow(lens,a,b,depth,middle) + dither8(),1.);
   }`;
 
   function program(gl) {
@@ -207,6 +206,8 @@
   }
 
   class AmbientLight {
+    static palette = palette;
+
     constructor(canvas, onRestore) {
       const gl = canvas.getContext('webgl2', {
         alpha: true,
@@ -356,7 +357,7 @@
       this.phase += dt * speed * (.14 * strength + .23 * levels[0] + .13 * levels[1] + .48 * levels[3]);
     }
 
-    render(time, spectrum, peak, pixels, opening = false, strength = 1, richness = 1, reduced = false) {
+    render(time, spectrum, peak, pixels, opening = false, strength = 1, richness = 1, reduced = false, mix = null) {
       if (!this.canvas || this.lost) return true;
       const { gl, canvas, uniform: u } = this;
       const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -378,7 +379,9 @@
       // visited song back into the current artwork.
       const blend = dt && !opening ? 1 - Math.exp(-dt * 3.5) : 1;
       for (let i = 0; i < this.target.length; ++i) {
-        const delta = this.target[i] - this.colors[i];
+        const color = this.target[i];
+        const target = mix?.palette ? color + (mix.palette[i] - color) * mix.amount : color;
+        const delta = target - this.colors[i];
         this.colors[i] += delta * blend;
         if (Math.abs(delta) > .003) settled = false;
       }

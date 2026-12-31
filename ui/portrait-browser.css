@@ -199,6 +199,7 @@
   .library .bar2:not(:has(.browseTabs)) #num span { display: none; }
   .content .heading:not(.collection):has(.action) > b { display: none; }
   .content .heading:has([data-act=back]) h1 { max-width: 48%; }
+  .content .heading.collection.artist h1 { max-width: 100%; margin: 3px 0 6px; }
   .content .heading:has([data-act=back]) [data-act=import] { font-size: 0; padding: 0; gap: 0; }
   .content .heading:has([data-act=back]) .artistTools button { font-size: 0; gap: 0; padding: 0; }
   .content .bar2:has(.tab) #num { font-size: 11px; }
@@ -208,5 +209,6 @@
   .content { --title-height: 52px; --tab-height: 33px; }
   .content .bar2 { padding-block: 7px; }
   .content .heading.collection { --cover-size: 80px; height: 104px; }
+  .content .heading.collection.artist h1 { -webkit-line-clamp: 1; }
   .content .collectionInfo .eyebrow { display: none; }
 }

@@ -11,7 +11,7 @@ import urllib.request
 import zlib
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -332,11 +332,14 @@ def download(stream: Stream, dest: Path, referer: str, cancel: threading.Event, 
             if size is None:
                 continue
             done = 0
+            # A socket read(64 KiB) can wait for many packets on a slow link.
+            # Publish each available chunk and check cancellation in between.
+            receive = response.read1 if isinstance(response, HTTPResponse) else response.read
             with dest.open("wb") as out:
                 while True:
                     check_cancel(cancel)
                     try:
-                        block = response.read(64 * 1024)
+                        block = receive(64 * 1024)
                     except _NETWORK:
                         break
                     check_cancel(cancel)

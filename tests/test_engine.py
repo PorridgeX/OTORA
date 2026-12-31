@@ -429,6 +429,8 @@ class AudioTests(unittest.TestCase):
         self.engine.configure({"fadeInMs": 100, "fadeOutMs": 80})
         self.engine.load(self.path)
         stream = self.ready()
+        # These simulated callbacks consume 230 ms without real-time pacing.
+        wait_for(lambda: stream.session.current.produced >= 11040)
         stream.render(5000)
         self.engine.pause(True)
         release = fade(3840)[::-1]
@@ -639,8 +641,16 @@ class AudioTests(unittest.TestCase):
         second = self.ready()
         self.assertFalse(first.active)
         self.assertAlmostEqual(self.engine.status()["position"], 0.1)
-        second.session.draining = True
-        wait_for(lambda: self.engine.status()["ended"])
+        at_close = []
+
+        def close():
+            at_close.append(second.session.ended)
+            second.stop()
+
+        with patch.object(second, "close", close):
+            second.session.draining = True
+            wait_for(lambda: self.engine.status()["ended"])
+        self.assertEqual(at_close, [False])
         self.assertFalse(second.active)
         self.assertEqual(len(self.sinks), 2)
 

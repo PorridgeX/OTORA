@@ -323,6 +323,8 @@ function prepareLight() {
   }
 }
 function releaseLyricBuffers() {
+  LiquidGlass.suspend();
+  Pulse.suspend();
   if (visual.warming != null) cancelIdleCallback(visual.warming);
   visual.warming = null;
   if (view !== 'immersive') {
@@ -410,7 +412,7 @@ function scheduleLyricPrep() {
     if (!track || document.hidden || lyricActivityLevel !== 'active' || reduceGraphics() || visualsPaused()) return;
     if (lyrics.lines?.length && renderedLyrics !== lyrics) prepareLyricRows(lyrics);
     Artwork.backdrop();
-    if (cfg.spectrum && !visual.fault && !(view === 'immersive' && cfg.lyricStyle === 'ambient')) {
+    if (cfg.spectrum && !visual.fault && !(view === 'immersive' && cfg.lyricStyle !== 'classic')) {
       prepareLight();
       visual.light?.prepare(Artwork.pixels);
     }
@@ -467,7 +469,8 @@ function syncAmbientShade(canvas, rest) {
 function displayLyricRange(input) {
   const fraction = (input.valueAsNumber - input.min) / (input.max - input.min);
   input.style.setProperty('--at', fraction * 100 + '%');
-  const percent = ['lyricBrightness', 'ambientPulse', 'ambientRichness', 'lyricBlur', 'lyricGlow'].includes(input.name);
+  const percent = input.name.startsWith('liquid') ||
+    ['lyricBrightness', 'pulseKick', 'pulseSnare', 'ambientPulse', 'ambientRichness', 'lyricBlur', 'lyricGlow'].includes(input.name);
   const text = input.value + (percent ? '%' : '');
   input.nextElementSibling.value = text;
   input.setAttribute('aria-valuetext', text);
@@ -504,7 +507,7 @@ function applyLyricTone() {
   for (const surface of preview ? [listening, preview] : [listening]) {
     surface.style.setProperty('--wash', wash(light));
     surface.style.setProperty('--reading-wash', wash(readingLight));
-    surface.classList.toggle('darkInk', darkInk);
+    surface.classList.toggle('darkInk', darkInk && !surface.matches('.liquidLyrics, .pulseLyrics'));
   }
   // The glass spans both areas and always has white controls.
   document.body.style.setProperty('--ambient-light', Math.max(light, readingLight));
@@ -514,24 +517,106 @@ function applyLyricTone() {
     displayLyricRange(range);
   }
 }
+// The saved default survives temporary album, artist and track overrides.
+let regularLyricStyle, defaultLyricStyle;
+function restoreLyricDefault() {
+  const current = cfg.lyricStyle;
+  cfg.lyricStyle = regularLyricStyle;
+  LiquidGlass.restore();
+  Pulse.restore();
+  defaultLyricStyle = cfg.lyricStyle;
+  cfg.lyricStyle = current;
+}
+function lyricModeButtons() {
+  return `<button data-act="lyricStyle.classic">${icon('panel-left', 15)}经典</button>
+    <button data-act="lyricStyle.ambient">${icon('sparkles', 15)}沉浸</button>
+    ${cfg.labLiquid ? '<button data-act="lyricStyle.liquid" title="液态玻璃 · 实验室功能">' + icon('waves', 15) + '液态玻璃</button>' : ''}
+    ${cfg.labPulse ? '<button data-act="lyricStyle.pulse" title="脉冲 · 实时节奏可视化">' + icon('activity', 15) + 'PULSE</button>' : ''}`;
+}
+function pulseTools() {
+  if (!cfg.labPulse) return '';
+  return '<button class="ib" data-act="pulseScene">' + icon('layers', 17) + '<span></span></button>' +
+    btn('pulsePanorama', 'scan', '全景 · 隐藏歌词');
+}
+// Update the toolbar in place. Leave the active scroller and playback clock intact.
+function refreshLyricLabs() {
+  restoreLyricDefault();
+  $('.lyricPinPicker', surface)?.refreshModes();
+  discardStagedScore();
+  const modes = $('.lyricModes', listening);
+  if (modes) {
+    modes.innerHTML = lyricModeButtons();
+    const scene = $('[data-act=pulseScene]', listening);
+    if (cfg.labPulse && !scene) {
+      $('[data-act=spectrum]', listening).insertAdjacentHTML('afterend', pulseTools());
+    } else if (!cfg.labPulse && scene) {
+      scene.remove();
+      $('[data-act=pulsePanorama]', listening).remove();
+    }
+    const tools = $('.liquidTrackTools', listening);
+    if (!cfg.labLiquid) tools?.remove();
+    else if (!tools && track) $('#sleeve', listening).insertAdjacentHTML('beforeend', LiquidGlass.trackTools(track));
+  }
+  matchLyricStyle();
+  if (modes) syncLyricStyle();
+}
+function syncLyricLock() {
+  const lock = $('#listenTools [data-act="pinLyricStyle"]');
+  if (!lock) return;
+  const fixed = LyricPins.get('track', track);
+  lock.disabled = !track || !!track.online || !(track.id > 0);
+  lock.setAttribute('aria-pressed', String(!!fixed));
+  lock.title = lock.disabled ? '下载到本地后可锁定歌词模式' : fixed ?
+    '解除本曲锁定，跟随专辑、歌手或默认模式' : '为这首歌记住当前歌词模式';
+  lock.setAttribute('aria-label',lock.title);
+}
+function matchLyricStyle() {
+  const next = LyricPins.resolve(track, defaultLyricStyle);
+  if (view === 'immersive') {
+    syncLyricLock();
+    if (track && listening.dataset.track === String(track.id)) changeLyricStyle(next, true);
+  } else {
+    if (next !== cfg.lyricStyle) discardStagedScore();
+    cfg.lyricStyle = next;
+  }
+}
+document.addEventListener('lyricpinschange',matchLyricStyle);
+
 function syncLyricStyle() {
-  listening.classList.toggle('ambientLyrics', cfg.lyricStyle === 'ambient');
+  listening.classList.toggle('ambientLyrics', cfg.lyricStyle !== 'classic');
+  listening.classList.toggle('liquidLyrics', cfg.lyricStyle === 'liquid');
+  listening.classList.toggle('pulseLyrics', cfg.lyricStyle === 'pulse');
+  syncLyricLock();
   syncLyricTone();
   for (const button of $$('.lyricModes button', listening)) {
     button.setAttribute('aria-pressed', String(button.dataset.act === 'lyricStyle.' + cfg.lyricStyle));
   }
 }
-function changeLyricStyle(style) {
+function changeLyricStyle(style, automatic = false) {
   if (view !== 'immersive' || style === cfg.lyricStyle) return;
+  const experimental = style === 'liquid' || style === 'pulse';
+  if (!LyricPins.allowed(style)) return;
+  if (!automatic && LyricPins.get('track',track)) {
+    return LyricPins.set('track',track,style);
+  }
+  let saved;
+  if (!automatic && !LyricPins.pinned(track)) {
+    defaultLyricStyle = style;
+    LiquidGlass.remember(style);
+    Pulse.remember(style);
+    if (!experimental) {
+      regularLyricStyle = style;
+      saved = api('config', {lyricStyle:style});
+    }
+  }
   releaseIntro?.();
   return changeSkin(() => {
     const restore = rememberReadingPosition();
     // The skin owns its own transition. Rebuilding all transport icons and
     // refreshing typography here invalidates the measurements for the move.
     cfg.lyricStyle = style;
-    const saved = api('config', { lyricStyle: style });
     syncLyricStyle();
-    syncLyricControls();
+    syncLyricControls(automatic);
     if (restore) restore();
     else if (!browsingLyrics) scrollLine(true);
     syncSpectrum(true);
@@ -566,12 +651,17 @@ function immersive(shared, changingTrack = false) {
   <div id="lyricToolZone">
     <div id="listenTools">
       <button class="collapse" data-act="back" title="收起歌词 · L / F">${icon('chevron-down', 21)}收起</button>
+      <button type="button" class="lyricLock ib" data-act="pinLyricStyle">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M7 10V7a5 5 0 0 1 10 0v3"/><rect x="4" y="10" width="16" height="12" rx="2.5"/><path d="M12 15v2"/>
+        </svg>
+      </button>
       <div class="lyricModes" role="group" aria-label="歌词样式">
-        <button data-act="lyricStyle.classic">${icon('panel-left', 15)}经典</button>
-        <button data-act="lyricStyle.ambient">${icon('sparkles', 15)}沉浸</button>
+        ${lyricModeButtons()}
       </div>
       <div class="lyricActions" role="group" aria-label="歌词工具">
         ${btn('spectrum', 'audio-lines', '切换音乐可视化')}
+        ${pulseTools()}
         <button data-act="translate" class="ib translationSwitch" title="显示或隐藏译文" hidden>译</button>
         <button data-act="readingMenu" class="ib" title="日语读音" aria-label="日语读音" aria-haspopup="true" hidden>音</button>
         ${btn('audioInfo', 'info', '音频信息') + btn('alignLyrics', 'wand-sparkles', '歌词调整') + btn('lyricOptions', 'settings-2', '歌词设置')}
@@ -585,6 +675,7 @@ function immersive(shared, changingTrack = false) {
       <p>${artists.map(name =>
         `<button data-act="lyricArtist" title="查看艺术家 · ${esc(name)}"><span>${esc(name)}</span></button>`
       ).join('')}</p>
+      ${cfg.labLiquid ? LiquidGlass.trackTools(track) : ''}
     </article>
     <div id="verses" aria-label="歌词" tabindex="0"></div>
     <div id="lyricCue" role="group" aria-label="按句校准歌词" hidden>
@@ -594,6 +685,8 @@ function immersive(shared, changingTrack = false) {
   </div>`;
   syncLyricStyle();
   $('.lightLayer', listening).append(lightCanvas);
+  if (LiquidGlass.active) LiquidGlass.mount(changingTrack);
+  if (Pulse.active) Pulse.mount();
   if (!shared) {
     const seat = $('#sleeve .seat');
     const art = $('.albumHero .large');
@@ -1663,6 +1756,9 @@ Object.assign(actions, {
     syncSpectrum();
   },
   lyricOptions,
+  pulsePanorama: () => Pulse.togglePanorama(),
+  pulseScene: () => Pulse.toggleScene(),
+  pinLyricStyle: () => LyricPins.set('track',track,LyricPins.get('track',track) ? '' : cfg.lyricStyle),
   dismissTiming: () => {
     dismissTimingPrompt();
     $('#verses')?.focus({preventScroll:true});

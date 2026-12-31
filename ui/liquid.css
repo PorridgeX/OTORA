@@ -1,0 +1,441 @@
+#listening.liquidLyrics .lyricModes::before { translate: 200% 0; }
+#listening.skinMotion .lyricModes:has([data-act="lyricStyle.liquid"])::before {
+  transition: translate .48s cubic-bezier(.24,.97,.24,1.09), border-radius .36s, background-color .35s;
+}
+.lyricModes:has([data-act="lyricStyle.liquid"]) button {
+  padding: 0 clamp(7px, .8vw, 13px);
+  white-space: nowrap;
+}
+@media (width < 1080px) {
+  .lyricModes:has([data-act="lyricStyle.liquid"]) button { padding-inline: 7px; gap: 4px; }
+}
+@media (width < 690px) {
+  .lyricModes:has([data-act="lyricStyle.liquid"]) button svg { display: none; }
+  .lyricModes:has([data-act="lyricStyle.liquid"]) button { padding-inline: 5px; }
+}
+@media (width < 520px) {
+  #listenTools:has([data-act="lyricStyle.liquid"]) .ib { min-width: 27px; padding-inline: 3px; }
+  #listenTools:has([data-act="lyricStyle.liquid"]) { left: 9px; }
+  .lyricModes:has([data-act="lyricStyle.liquid"]) button { padding-inline: 3px; }
+}
+.liquidTrackTools { display: none; }
+
+/* A single continuous optical field. WebGL draws the lenses behind the
+   interactive DOM, which stays crisp independently of the lens curvature. */
+.liquidSurface, #liquidCanvas, .liquidSurface::after, .liquidPoster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.liquidSurface {
+  z-index: 4;
+  opacity: 0;
+  background:
+    radial-gradient(ellipse 74% 60% at 20% 9%, #346391, transparent 76%),
+    radial-gradient(ellipse 64% 87% at 103% 38%, #773b78, transparent 87%),
+    radial-gradient(ellipse 84% 50% at 12% 94%, #14737d, transparent 74%),
+    #111a34;
+}
+.liquidSurface::after {
+  content: '';
+  background: rgb(4 9 28 / var(--rest-dim, 0));
+}
+.liquidPoster {
+  width: max(64vw, 88vh);
+  object-fit: cover;
+  object-position: center;
+  mask-image: linear-gradient(to right, #000d 25vw, transparent 64vw);
+}
+.liquidSurface:has(.liquidPoster)::after {
+  background: linear-gradient(#070d2199, transparent 35%, #080c1870 75%, #080e20ae);
+}
+.liquidLyrics .liquidSurface { opacity: 1; }
+:root:not(.still) .liquidSurface { transition: opacity .48s ease; }
+@starting-style {
+  :root:not(.still) .skinMotion.liquidLyrics .liquidSurface { opacity: 0; }
+}
+
+/* Float both bars without changing the native title drag targets, volume
+   popover's containing block or the scroll coordinate system. */
+body:is(.liquidView, .liquidMorph) {
+  --glass-x: clamp(2vw, 24vw - 230px, 13vw);
+  --glass-y: clamp(10px, 2.1vh, 28px);
+  --glass-bar: var(--bar);
+  --glass-deck: var(--dock);
+  --gel: cubic-bezier(.22,1.14,.25,1);
+}
+body.liquidView :is(#bar, #deck) {
+  margin-inline: var(--glass-x);
+  border-radius: 38px;
+  background: transparent;
+  color: white;
+  box-shadow: none;
+  isolation: isolate;
+}
+/* Inset the glass inside the existing grid tracks. Switching styles must
+   not change the lyric scroll origin or the cover's return destination. */
+body.liquidView #bar {
+  margin-bottom: calc(var(--bar) - var(--glass-bar));
+  transform: translateY(var(--glass-y));
+}
+body.fullscreen.liquidView #bar { height: var(--glass-bar); }
+body.liquidView #deck {
+  margin-top: calc(var(--dock) - var(--glass-deck));
+  transform: translateY(calc(-1 * var(--glass-y)));
+}
+@media (width >= 940px) {
+  body.liquidView {
+    --glass-bar: min(var(--bar), clamp(48px, 6.2vh, 58px));
+  }
+  body.liquidView #bar { padding-inline: clamp(17px, 1.65vw, 29px) 13px; }
+  body.liquidView #bar .brand {
+    font-size: clamp(19px, 1.5vw, 23px);
+    margin-right: clamp(14px, 2vw, 42px);
+  }
+  body.liquidView #bar .brand svg { width: clamp(28px, 2.15vw, 33px); }
+  body.liquidView #nav { gap: clamp(5px, 3vw - 28px, 24px); }
+}
+@media (aspect-ratio >= 1/1) and (width >= 810px) {
+  body.liquidView {
+    --glass-deck: min(var(--dock), clamp(60px, 7.6vh, 72px));
+  }
+  body.liquidView #deck {
+    gap: clamp(10px, 1.65vw, 32px);
+    padding-inline: clamp(16px, 2.1vw, 36px);
+  }
+}
+body.liquidView :is(#bar, #deck)::before { content: none; }
+body.liquidView:not(.liquidOptics) :is(#bar, #deck) {
+  background: linear-gradient(162deg, #ffffff18, #ffffff0a), #0d142513;
+  box-shadow: inset 0 1px #ffffff23, inset 0 -1px #ffffff0d, 0 6px 28px #060e2012;
+  backdrop-filter: blur(8px) saturate(115%);
+}
+body.liquidMorph:not(.lyricsIdle) :is(#bar, #deck) {
+  transition: margin .56s var(--gel), padding .56s var(--gel), gap .56s var(--gel),
+    transform .56s var(--gel), border-radius .52s var(--ease),
+    background-color .44s, box-shadow .44s, opacity .25s;
+}
+body.liquidView:not(.liquidMorph) :is(#bar, #deck) {
+  transition: opacity .32s ease, scale .48s var(--gel);
+}
+body.liquidView.lyricsIdle :is(#bar, #deck) {
+  scale: .965 .82;
+  transition: scale .44s var(--ease), opacity .32s ease, visibility 0s .32s;
+}
+body.liquidView #bar .brand { color: #fff; text-shadow: 0 1px 8px #0c172139; }
+body.liquidView #nav::after { opacity: 0; }
+body.liquidView #nav button {
+  background: transparent;
+  color: #ffffffd6;
+  font-weight: 590;
+  text-shadow: 0 1px 6px #0d12332e;
+}
+body.liquidView #nav button::before {
+  content: '';
+  position: absolute;
+  inset: max(3px, (100% - 37px) / 2) -7px;
+  z-index: -1;
+  border-radius: 50px;
+  background: #fff2;
+  opacity: 0;
+  scale: .72;
+  transition: opacity .24s, scale .44s var(--gel);
+}
+body.liquidView #nav button:is(:focus-visible, .chosen)::before {
+  opacity: 1;
+  scale: 1;
+}
+body.liquidView #nav button.chosen { font-weight: 700; color: white; }
+body.liquidView #nav button.chosen::before {
+  background: #ffffff18;
+}
+body.liquidView .lyricActions { position: relative; isolation: isolate; }
+:root:not(.still) body.liquidView :is(#nav, #transport, .lyricActions)::before {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  inset: 50% auto auto 0;
+  width: calc(var(--shine-width, 0px) + 5px);
+  height: min(92%, 36px);
+  background: radial-gradient(ellipse, #ffffff3a, #ffffff08 70%, transparent);
+  border: 0;
+  border-radius: 100px;
+  opacity: 0;
+  translate: -50% -50%;
+  transform: translateX(var(--shine-x, 0px)) scale(.65);
+  transition: opacity .22s, transform .24s var(--gel), width .3s var(--gel);
+}
+:root:not(.still) body.liquidView :is(#nav, #transport, .lyricActions):has(button:hover)::before {
+  opacity: .8;
+  transform: translateX(var(--shine-x, 0px)) scale(1.22, 1);
+}
+body.liquidView :is(#bar, #deck) .ib:not(.primary),
+body.liquidView #finder, body.liquidView #volumePop span, body.liquidView #wave output {
+  border-radius: 40px;
+}
+body.liquidView :is(#bar, #deck) .ib:not(.primary) { color: #ffffffda; }
+body.liquidView :is(#bar, #deck) :is(.vline, #duration) { opacity: .77; color: white; }
+body.liquidView #deckTrack .art { border-radius: 9px; }
+body.liquidView #deckTrack small { color: #fffc; }
+body.liquidView #transport .primary {
+  background: #ffffffed;
+  color: #1a2132;
+  box-shadow: 0 2px 10px #05071b14;
+}
+body.liquidView :is(#bar, #deck, #listenTools, .liquidTrackTools) button {
+  transition: color .23s, background-color .22s, box-shadow .22s, filter .32s, scale .42s var(--gel),
+    translate .36s var(--gel), border-radius .36s;
+}
+:root:not(.still) body.liquidView :is(#bar, #deck, #listenTools, .liquidTrackTools) button:enabled:hover {
+  scale: 1.06;
+}
+:root:not(.still) body.liquidView :is(#bar, #deck, #listenTools, .liquidTrackTools) button:enabled:active {
+  scale: .88 .84;
+  transform: none;
+  transition-duration: .115s;
+}
+body.liquidView :is(#wave output, #volumePop span) {
+  background: #e7f4ffde;
+  color: #172142;
+  box-shadow: inset 0 1px 1px white, 0 3px 12px #030b292b;
+}
+body.liquidView #drawer.glass {
+  inset-block: calc(var(--glass-bar) + var(--glass-y) + 12px) calc(var(--glass-deck) + var(--glass-y) + 12px);
+  right: var(--glass-x);
+  border-radius: 26px;
+  overflow: clip;
+  border: 1px solid #ffffff52;
+}
+
+/* Keep the score free of panel edges. The reading controls share one
+   quiet selection marker and follow the user's auto-hide preference. */
+#listening.liquidLyrics {
+  --page-x: 52vw;
+  --head: clamp(64px, 10vh, 110px);
+}
+.liquidLyrics #lyricToolZone { top: calc(var(--glass-bar) + var(--glass-y)); }
+.liquidLyrics #listenTools {
+  left: calc(var(--glass-x) + 1vw);
+  gap: clamp(6px, .78vw, 14px);
+}
+#listening.liquidLyrics #listenTools :is(.collapse, .lyricModes, .lyricActions) {
+  border: 1px solid transparent;
+  border-radius: 48px;
+  color: #ffffffde;
+  background: #070e1d33;
+  backdrop-filter: blur(16px) saturate(120%);
+}
+#listening.liquidLyrics #listenTools button { border-radius: 40px; }
+.liquidLyrics .lyricModes button:is([aria-pressed=true],:hover) { color: #fff; }
+.liquidLyrics .lyricModes::before {
+  border-radius: 40px;
+  background: #ffffff1e;
+  box-shadow: inset 0 1px #ffffff1f, 0 1px 3px #0c10220a;
+  transition: transform .45s var(--gel), background-color .24s;
+}
+:root:not(.still) .liquidLyrics .lyricModes:has(button:active)::before {
+  transform: scale(1.13, .94);
+  background-color: #ffffff2e;
+}
+#listening.liquidLyrics #listenTools button.engaged { background: #ffffff12; color: white; }
+#listening.liquidLyrics #listenTools .collapse:hover { background: #ffffff1a; }
+body.liquidView #lyricToolZone #listenTools {
+  transition: opacity .3s, translate .5s var(--gel);
+}
+body.liquidView .hoverTools #lyricToolZone:not(:hover,:focus-within) #listenTools:not(:has(.timingHint)) {
+  translate: 0 -6px;
+}
+.liquidLyrics .lyricActivity.compact { margin-top: var(--glass-y); }
+@media (aspect-ratio >= 1/1) and (width >= 940px) {
+  .liquidLyrics #verses {
+    --type: clamp(20px, calc(var(--lyric) * .8 + 1vw), calc(var(--lyric) * 1.5));
+    right: 4.5vw;
+  }
+}
+.liquidLyrics #verses.timed > button {
+  transition: opacity .5s, scale .68s cubic-bezier(.2,.9,.2,1.05), filter .55s var(--ease), text-shadow .42s ease;
+}
+.liquidLyrics #verses.timed > button.at { text-shadow: 0 2px 16px rgb(8 14 48 / 16%); }
+.liquidLyrics #verses.timed > button.at + button,
+.liquidLyrics #verses.timed > button:has(+ .at) { --dim: .56; }
+.liquidLyrics #verses.timed:not(.calibrating, .browsing) > button:not(.at):is(:hover, :focus-visible) {
+  --dim: .9;
+}
+.liquidLyrics #verses .lyricExtra { letter-spacing: .002em; }
+body.liquidView:not(.lyricsIdle) .liquidLyrics #verses:not(.emptyLyrics) {
+  mask-size: 100% calc(100% - var(--bar) - var(--head) - var(--dock) - 2 * var(--glass-y));
+  mask-position: 0 calc(var(--bar) + var(--head) + var(--glass-y));
+}
+
+/* The uncropped thumbnail, credits and quick actions sit in the quiet
+   lower edge of the poster. Keep a real landing target for the cover. */
+#listening.liquidLyrics #sleeve {
+  --sleeve-size: clamp(64px, min(7.8vw, 15cqh), 156px);
+  --curve: calc(var(--sleeve-size) * .145);
+  inset: auto auto max(10cqh, 32px) 5.7vw;
+  transform: none;
+  width: 41vw;
+  display: grid;
+  grid-template-columns: var(--sleeve-size) minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  column-gap: clamp(12px, 1.5vw, 32px);
+  align-content: center;
+  align-items: center;
+  z-index: 1;
+  pointer-events: none;
+}
+#listening.liquidLyrics #sleeve button {
+  pointer-events: auto;
+}
+/* Follow the chrome's idle clock without moving the cover's landing target. */
+body.liquidHideTrackInfo #listening.liquidLyrics #sleeve {
+  transition: opacity .32s ease;
+}
+body.liquidHideTrackInfo.lyricsIdle #listening.liquidLyrics #sleeve {
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity .32s ease, visibility 0s .32s;
+}
+body.liquidHideTrackInfo.lyricsIdle #listening.liquidLyrics #sleeve :is(button, h1, p) {
+  pointer-events: none;
+}
+#listening.liquidLyrics #sleeve .seat {
+  grid-area: 1 / 1 / 3;
+  border-radius: var(--curve);
+}
+.liquidLyrics:not(.skinMotion) #sleeve .seat { transform-origin: center; }
+.liquidLyrics #sleeve .art {
+  box-shadow: 0 15px 44px -9px #05091355, 0 3px 8px -3px #090e202c;
+}
+#listening.liquidLyrics #sleeve .seat::after {
+  inset: 0;
+  transform: none;
+  border-radius: inherit;
+  background: radial-gradient(ellipse 75% 68% at var(--glint-x, 34%) var(--glint-y, 26%), #ffffff1c, transparent 85%);
+  opacity: .32;
+  transition: opacity .45s ease;
+  box-shadow: inset 0 0 0 1px #ffffff19;
+}
+:root:not(.still) #listening.liquidLyrics #sleeve .seat:hover::after {
+  opacity: 1;
+}
+:root:not(.still) .liquidLyrics #sleeve .seat {
+  transform: perspective(1000px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg));
+  transition: scale .56s var(--gel);
+}
+:root:not(.still) .liquidLyrics #sleeve .seat:hover { scale: 1.06; }
+:root:not(.still) .liquidLyrics #sleeve .seat:active { scale: .967; transition-duration: .14s; }
+.liquidLyrics #sleeve h1 {
+  width: 100%;
+  align-self: end;
+  margin: 0;
+  font-size: clamp(22px, min(2.5vw, 5.4cqh), 54px);
+  font-weight: 720;
+  letter-spacing: -.028em;
+  text-shadow: 0 2px 15px #02091545;
+  pointer-events: auto;
+}
+.liquidLyrics #sleeve p {
+  margin-top: 5px;
+  grid-area: 2 / 2;
+  align-self: start;
+  color: #ffffffd6;
+  text-shadow: 0 1px 6px #03051246;
+  font-size: clamp(14px, min(1.3vw, 3cqh), 25px);
+  pointer-events: auto;
+}
+.liquidLyrics .liquidTrackTools {
+  display: flex;
+  grid-area: 1 / 3 / 3;
+  gap: 7px;
+  transition: opacity .32s, translate .55s var(--gel);
+}
+body.lyricsIdle #listening.liquidLyrics .liquidTrackTools {
+  opacity: 0;
+  pointer-events: none;
+  translate: 0 4px;
+}
+body.lyricsIdle #listening.liquidLyrics #sleeve .liquidTrackTools button { pointer-events: none; }
+.liquidLyrics .liquidTrackTools .ib {
+  height: 34px;
+  min-width: 34px;
+  border-radius: 50%;
+  color: #ffffffbe;
+}
+.liquidLyrics .liquidTrackTools .ib:hover { background-color: #ffffff24; }
+.liquidLyrics .liquidTrackTools .liked { color: #ff9cbb; }
+
+@media (width < 1210px) {
+  body.liquidView #bar > .spacer { min-width: 15px; }
+  body.liquidView #nav button::before { inset-inline: -3px; }
+}
+@media (width < 940px), (height < 640px) {
+  body.liquidView { --glass-y: 9px; }
+  #listening.liquidLyrics { --head: 52px; }
+  .liquidLyrics #listenTools { gap: 4px; left: var(--glass-x); }
+  .liquidLyrics .liquidTrackTools { display: none; }
+  .liquidLyrics #sleeve h1 { width: 100%; min-height: 0; font-size: clamp(15px, 2.6vw, 19px); }
+  #listening.liquidLyrics #sleeve { --sleeve-size: clamp(45px, min(10vw, 16cqh), 80px); }
+  .liquidLyrics #sleeve p { margin-top: 2px; font-size: 13px; }
+}
+@media (width < 940px) {
+  body.liquidView { --glass-x: 1.5vw; }
+  body.liquidView #nav button::before { inset-inline: 0; }
+}
+@media (width < 810px), (aspect-ratio < 1/1) and (width < 940px) {
+  body.liquidView #bar { border-radius: 25px; }
+  body.liquidView #nav { inset-inline: 14px; border-top: none; bottom: 0; }
+  body.liquidView #nav button::before { inset-inline: -3px; }
+}
+@media (aspect-ratio < 1/1) {
+  body.liquidView {
+    --glass-x: clamp(9px, 7vw - 24px, 10vw);
+    --glass-deck: min(var(--dock), clamp(110px, 12vh, 124px));
+  }
+  body.liquidView #deck {
+    padding-block: 5px clamp(8px, 1vh, 12px);
+    gap: 4px;
+  }
+  #listening.liquidLyrics { --page-x: var(--gutter); }
+  #listening.liquidLyrics #sleeve { display: none; }
+  .liquidPoster { width: 100%; mask-image: linear-gradient(#0007, #0002 70%); }
+  body.liquidView #deck { border-radius: 32px; }
+  body.liquidView #deckTrack ~ #seek { margin-left: calc(var(--info-width) + 2vw); }
+}
+@media (aspect-ratio < 1/1) and (width < 940px) {
+  body.liquidView {
+    --glass-bar: min(var(--bar), 88px);
+    --tabs: 40px;
+  }
+}
+@media (aspect-ratio < 1/1) and (height >= 680px) {
+  body:not(:has(#deckTrack)) #listening.liquidLyrics { --head: clamp(116px, 17vh, 154px); }
+  body:not(:has(#deckTrack)) .liquidLyrics #lyricToolZone { height: 52px; }
+  body:not(:has(#deckTrack)) #listening.liquidLyrics #sleeve {
+    --sleeve-size: clamp(42px, 6.5vh, 62px);
+    display: grid;
+    inset: calc(57px + var(--glass-y)) auto auto 5vw;
+    width: 90vw;
+  }
+  #listening.liquidLyrics #sleeve :is(h1,p) { max-height: 1.45em; -webkit-line-clamp: 1; }
+  #listening.liquidLyrics #sleeve h1 { font-size: clamp(16px, 3vw, 23px); }
+  #listening.liquidLyrics #sleeve p { font-size: clamp(12px, 2.3vw, 17px); margin-top: 1px; }
+  body:not(:has(#deckTrack)) .liquidLyrics #verses.timed { scroll-padding-top: calc(var(--bar) + var(--head)); }
+  body.lyricsIdle:not(:has(#deckTrack)) .liquidLyrics #verses:not(.emptyLyrics) {
+    mask-position: 0 calc(var(--bar) + var(--head));
+    mask-size: 100% calc(100% - var(--bar) - var(--head));
+  }
+}
+@media (width < 570px) {
+  body.liquidView #bar > .spacer { min-width: 0; }
+  body.liquidView #nav { inset-inline: 10px; }
+  body.liquidView #nav button { font-size: 13px; padding-inline: 5px; }
+  body.liquidView #nav button::before { inset-inline: 0; }
+  body.liquidView #listenTools { gap: 3px; }
+}
+@media (height < 530px) and (aspect-ratio >= 1/1) {
+  .liquidLyrics #sleeve p, .liquidLyrics #sleeve h1 { -webkit-line-clamp: 1; max-height: 1.45em; }
+}

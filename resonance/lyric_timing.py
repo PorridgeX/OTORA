@@ -11,7 +11,7 @@ from time import monotonic
 
 from . import development_timing_cache
 from .english_pack import EnglishPack
-from .gpu_pack import DirectMLPack, GpuPack
+from .gpu_pack import DirectMLPack, GpuPack, MandarinGpuPack
 from .japanese_pack import JapanesePack
 from .japanese_text import is_japanese
 from .lyric_cache import read_timings, write_timings
@@ -20,6 +20,7 @@ from .lyric_language import english_rows
 from .lyrics import load_lyrics
 from .mandarin import is_mandarin
 from .mandarin_pack import MandarinPack
+from .mandarin_session import MandarinSessions
 from .online_lyrics import automatic_version
 from .reading_store import ReadingStore
 
@@ -164,6 +165,8 @@ class LyricTiming:
         self.japanese_pack = JapanesePack(home)
         self.english_pack = EnglishPack(home)
         runtime = DirectMLPack(home)
+        self.mandarin_sessions = MandarinSessions()
+        self.mandarin_gpu = MandarinGpuPack(self.pack, runtime, self.mandarin_sessions)
         self.japanese_gpu = GpuPack(home, "ja", runtime)
         self.english_gpu = GpuPack(home, "en", runtime)
         cache = development_timing_cache(home) or Path(home) / "cache"
@@ -303,7 +306,7 @@ class LyricTiming:
     def _accelerator(self, language, settings):
         if settings.get("pureListening") or not settings.get(language + "Gpu"):
             return None
-        pack = self.japanese_gpu if language == "japanese" else self.english_gpu
+        pack = getattr(self, language + "_gpu")
         state = pack.status()
         return pack if state["installed"] and not state.get("fallback") else None
 
@@ -318,7 +321,7 @@ class LyricTiming:
         # Pure mode can still read existing phrase starts. Never initialize
         # a provider or hash a checkpoint just to look up an overlay.
         pure = settings.get("pureListening")
-        accelerated = [lang for lang in ("japanese", "english")
+        accelerated = [lang for lang in ("mandarin", "japanese", "english")
                        if lang in model and settings.get(lang + "Gpu") and (pure or self._accelerator(lang, settings))]
         if not accelerated:
             return key
@@ -351,7 +354,7 @@ class LyricTiming:
                 guides = (self.reading_store, self._reading_key(track, doc, offset)) if japanese else None
                 base = recognize(folder, key, pack, track, rows, offset, active, progress,
                                  session=session, japanese=japanese, exclude=mixed, guides=guides,
-                                 gpu=self._accelerator("japanese", settings) if japanese else None)
+                                 gpu=self._accelerator(primary, settings), sessions=self.mandarin_sessions)
             if use_english and active():
                 from .english_ctc import recognize as recognize_english
 
@@ -406,6 +409,8 @@ class LyricTiming:
         return corrected
 
     def sync_listening_mode(self, settings):
+        if settings.get("pureListening"):
+            self.mandarin_sessions.clear()
         with self.writing:
             # Read the live preference here in case two bridge calls overlapped.
             self._pure = bool(settings.get("pureListening"))
@@ -708,8 +713,15 @@ class LyricTiming:
         return bool(matched)
 
     def _overlay(self, track, rows, traces, fallback, bands, offset, model, settings, active):
-        from .mandarin_ctc import overlay
+        from .mandarin_ctc import overlay, recheck
 
+        if model in ("mandarin", "mandarin+english") and active():
+            gpu = self._accelerator("mandarin", settings)
+            if gpu:
+                try:
+                    traces.update(recheck(gpu, self.pack, track, rows, traces, offset, active))
+                except (ValueError, RuntimeError, OSError, ImportError):
+                    logger.warning("Mandarin GPU recheck unavailable", exc_info=True)
         words, matched = overlay(rows, traces, fallback, track["duration"], offset, bands=bands)
         if model in ("japanese", "japanese+english") and active() and self._accelerator("japanese", settings):
             from .japanese_ctc import recover_missing
