@@ -17,7 +17,7 @@ _WINDOW = np.hanning(_N + 1)[:-1].astype(np.float32)
 _RATE = 16000
 
 
-def _extract(session, stereo, isolate=None):
+def _vocal_spectrum(session, stereo, isolate=None, *, playback=False):
     padded = np.pad(stereo, ((0, 0), (_N // 2, _N // 2)), mode="reflect")
     frames = sliding_window_view(padded, _N, axis=1)[:, ::_H]
     spectra = np.fft.rfft(frames * _WINDOW, axis=-1)[:, :, :_BINS]
@@ -25,17 +25,68 @@ def _extract(session, stereo, isolate=None):
     inputs[0, ::2] = spectra.real.swapaxes(1, 2)
     inputs[0, 1::2] = spectra.imag.swapaxes(1, 2)
     del spectra
-    y = isolate(inputs)[0] if isolate else session.run(None, {"input": inputs})[0][0]
-    # The output is a complex vocal spectrum. Downmix before inverse STFT.
-    mono = ((y[0] + y[2]) + 1j * (y[1] + y[3])) * (0.5 * 1.03)
-    blocks = np.fft.irfft(mono.T, n=_N, axis=-1) * _WINDOW
+    estimate = isolate(inputs)[0] if isolate else session.run(None, {"input": inputs})[0][0]
+    return (inputs[0], estimate) if playback else estimate
+
+
+def _synthesis(spectrum, context=0):
+    blocks = np.fft.irfft(spectrum.T, n=_N, axis=-1) * _WINDOW
     wave = np.zeros(_SIZE + _N, np.float32)
     for i, block in enumerate(blocks):
         wave[i * _H:i * _H + _N] += block
     # Six overlapping periodic Hann windows squared sum to 6 * 3 / 8
     # everywhere inside the retained middle five seconds.
     pos = _EDGE + _N // 2
-    return wave[pos:pos + _CORE] / 2.25
+    return wave[pos - context:pos + _CORE + context] / 2.25
+
+
+def _clean_attacks(mix, voice):
+    """Refine the common (mid) component only, leaving side and bass intact."""
+    mid = (voice[0] + voice[1]) * .5
+    residual = mix - voice
+    centre = (residual[0] + residual[1]) * .5
+    side = np.abs(residual[0] - centre)
+    amplitude = np.abs(mid)
+    remaining = np.abs(centre)
+    total = amplitude + remaining
+    confidence = amplitude / (total + 1e-6)
+
+    # The model sometimes leaves a consonant just before it recognises the
+    # vowel. Look ahead 3-4 hops (70-93 ms), in the same frequency bin.
+    # No lyric timestamps are needed. Never wrap a new onset around an edge.
+    power = np.mean(amplitude[26:1200] ** 2, axis=0)
+    upcoming = power.copy()
+    nearby = confidence.copy()
+    for step in range(1, 5):
+        np.maximum(upcoming[:-step], power[step:], out=upcoming[:-step])
+        if step < 4:
+            np.maximum(nearby[:, :-step], confidence[:, step:], out=nearby[:, :-step])
+    attack = np.clip((upcoming - 1.3 * power) / (upcoming + .05), 0, 1)
+    hint = .55 * attack * np.maximum(nearby - .15, 0)
+    weight = np.clip((confidence + hint - .31) * 2.15, 0, 1)
+    weight *= np.clip(2 * total / (total + side + 1e-6) - .89, 0, 1)
+    # A wide residual often belongs to the backing even in a bin dominated
+    # by singing. Protect it, especially if the voice estimate is weak.
+    weight *= np.clip((remaining / (remaining + side + 1e-6) - .34) * 1.65, 0, 1)
+    weight *= 1 - .55 * np.clip((remaining / (amplitude + 1e-6) - .18) * 1.8, 0, 1)
+    # Leave <108 Hz alone, smoothly bring the correction in up to 200 Hz.
+    weight[:28] *= np.clip((np.arange(28, dtype="f") - 15) / 13, 0, 1)[:, None]
+    voice += centre * (.86 * weight)
+    return voice
+
+
+def stereo_vocals(session, stereo, isolate=None, *, context=0):
+    """Keep both channels and extra edge context for playback SRC, EQ and overlap."""
+    x, y = _vocal_spectrum(session, stereo, isolate, playback=True)
+    voice = _clean_attacks(x[::2] + 1j * x[1::2], (y[::2] + 1j * y[1::2]) * 1.03)
+    return np.stack([_synthesis(channel, context) for channel in voice])
+
+
+def _extract(session, stereo, isolate=None):
+    y = _vocal_spectrum(session, stereo, isolate)
+    # The output is a complex vocal spectrum. Downmix before inverse STFT.
+    mono = ((y[0] + y[2]) + 1j * (y[1] + y[3])) * (0.5 * 1.03)
+    return _synthesis(mono)
 
 
 def _pieces(path, active):

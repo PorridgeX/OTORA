@@ -47,7 +47,45 @@ function startLyricCalibration() {
   show('#lyricCue');
   el.focus({preventScroll:true});
 }
+// Follow the sleeve edge with horizontal offsets only. Read
+// layout in one pass, including one viewport of overscan for rolling cues.
+// The word playback clock never needs to measure or reposition the column.
+function projectLyrics(el) {
+  if (!el?.isConnected || el.classList.contains('emptyLyrics')) return;
+  if (listening.classList.contains('ambientLyrics') || innerWidth < innerHeight) {
+    el.rowSlope = 0;
+    return;
+  }
+  const height = el.clientHeight;
+  if (!height) return;
+  const rows = el.children, top = el.scrollTop;
+  el.projectedTop = top;
+  const origin = el.offsetTop - top;
+  const slope = el.rowSlope = .098 * innerWidth / el.parentElement.clientHeight;
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const i = (lo + hi) >>> 1;
+    if (rows[i].offsetTop + rows[i].offsetHeight < top - height) lo = i + 1;
+    else hi = i;
+  }
+  const insets = [];
+  for (let i = lo; i < rows.length && rows[i].offsetTop < top + 2 * height; i++) {
+    insets.push(slope * (origin + rows[i].offsetTop + rows[i].offsetHeight / 2));
+  }
+  insets.forEach((x, i) => rows[lo + i].style.setProperty('--row-inset', x + 'px'));
+}
+const lyricColumnSize = new ResizeObserver(([entry]) => projectLyrics(entry.target));
+function reflowLyrics() {
+  prepareCueRail();
+  if (lyrics?.synced && !browsingLyrics) scrollLine(true);
+  else projectLyrics($('#verses'));
+}
 function bindLyricScroll(el) {
+  lyricColumnSize.observe(el);
+  // Programmatic rolls already projected their destination before paint.
+  el.onscroll = () => {
+    if (el.projectedTop !== el.scrollTop) projectLyrics(el);
+  };
   el.onwheel = el.ontouchmove = browseLyrics;
   // Native touch panning remains available. Capture a mouse drag on the
   // container only after the threshold so a normal row click still seeks.
@@ -81,6 +119,7 @@ function bindLyricScroll(el) {
   };
 }
 function disposeLines() {
+  lyricColumnSize.disconnect();
   releaseLyrics();
   stopRoll();
   scheduleLyricRetirement();
@@ -531,6 +570,73 @@ function syncLyricActivity() {
   hint.classList.toggle('timingWarning', !!advice);
   hint.classList.toggle('matched', !!lyrics.offerVersions);
 }
+// A compact index of the score. The gaps are the rests between phrases.
+// Work in the original cue times so that a global offset never moves the marks.
+function prepareCueRail() {
+  const rail = $('.cueRail', listening);
+  if (!rail) return;
+  const rows = renderedLyrics?.synced && renderedLyrics.lines;
+  if (!rows?.length || !widePoster.matches || cfg.lyricStyle !== 'classic' ||
+      rows.at(-1).start <= rows[0].start) {
+    rail.hidden = true;
+    return;
+  }
+  if (!rail.hidden && rail.rows === rows) return;
+  rail.rows = rows;
+  rail.hidden = false;
+  const origin = rows[0].start, span = rows.at(-1).start - origin;
+  const fraction = index => (rows[index].start - origin) / span;
+  const ticks = [];
+  const stride = Math.ceil(rows.length / 240);
+  for (let i = 0; i < rows.length; i += stride) {
+    const length = clamp(rows[i].text.trim().length, 3, 26);
+    ticks.push(`M32 ${(1000 * fraction(i)).toFixed(2)}h-${5 + length * .84}`);
+  }
+  $('path', rail).setAttribute('d', ticks.join(''));
+  rail.follow = row => {
+    const index = row?.beat ? row.index : cueIndex(rows, row?.start ?? origin);
+    $('i', rail).style.top = 100 * fraction(Math.max(0, index)) + '%';
+  };
+  rail.follow(scoreRows[lineIndex]);
+  let preview;
+  function show(index) {
+    preview = index;
+    const time = clock(Math.max(0, rows[index].start - (lyrics.offset || 0)));
+    $('time', rail).textContent = time;
+    $('b', rail).textContent = rows[index].text;
+    $('span', rail).style.top = 100 * fraction(index) + '%';
+    rail.setAttribute('aria-description', time + ' ' + rows[index].text);
+  }
+  function nearest(e) {
+    const rect = rail.getBoundingClientRect();
+    const t = origin + span * clamp((e.clientY - rect.top) / rect.height);
+    const i = Math.max(0, cueIndex(rows, t));
+    return rows[i + 1] && rows[i + 1].start - t < t - rows[i].start ? i + 1 : i;
+  }
+  rail.onpointermove = e => {
+    const index = nearest(e);
+    if (preview !== index) show(index);
+  };
+  const current = () => Math.max(0, cueIndex(rows, currentTime() + (lyrics.offset || 0)));
+  rail.onfocus = () => show(current());
+  if (document.activeElement === rail) rail.onfocus();
+  rail.onkeydown = e => {
+    if (e.code === 'Space') e.stopPropagation();
+    if (!['ArrowUp','ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    show(clamp(preview + (e.key === 'ArrowDown' ? 1 : -1), 0, rows.length - 1));
+  };
+  rail.onclick = e => {
+    const el = $('#verses.timed:not(.calibrating)');
+    const index = e.detail ? nearest(e) : preview ?? current();
+    // Reuse the real lyric button. Count-in rows are not song lines.
+    if (el && view === 'immersive' && !rail.hidden) {
+      show(index);
+      $(`[data-act="line.${index}"]`, el)?.click();
+    }
+  };
+}
+
 function writeLines(changingTrack = false) {
   const el = $('#verses');
   if (!el) return;
@@ -542,6 +648,7 @@ function writeLines(changingTrack = false) {
   // rows still in the scroller must not receive its annotation updates.
   requestLocalTranslations();
   renderedLyrics = lyrics;
+  prepareCueRail();
   const prepared = prepareLyricRows(lyrics);
   rowTimings = prepared.timings;
   el.setAttribute('aria-description', prepared.mode);
@@ -594,6 +701,7 @@ function writeLines(changingTrack = false) {
   };
   restore?.();
   syncLines(currentTime());
+  if (!lyrics.synced) projectLyrics(el);
   if (reveal && canMove()) el.animate([
     {opacity: 0, translate: '0 10px'}, {opacity: 1, translate: '0 0'},
   ], {duration: 320, easing: 'cubic-bezier(.19,.8,.25,1)'});
@@ -622,7 +730,8 @@ function visibleRowPositions(el) {
 }
 function rollRow(row, shift, duration, delay) {
   if (Math.abs(shift) < .5) return;
-  const anim = row.animate([{translate: '0 ' + shift + 'px'}, {translate: '0 0'}], {
+  const slope = listening.classList.contains('diagonalLyrics') ? row.parentElement.rowSlope : 0;
+  const anim = row.animate([{translate: `${-shift * (slope || 0)}px ${shift}px`}, {translate: '0 0'}], {
     duration, delay, fill:'backwards', easing:'cubic-bezier(.21,.76,.19,1)',
   });
   scrollingRows.set(row, anim);
@@ -657,6 +766,7 @@ function scrollLine(force = false, before = null) {
   stopRoll();
   el.scrollTop = target;
   const landed = el.scrollTop;
+  projectLyrics(el);
   const delta = landed - from;
   if (immediate || !height) return;
   if (before) {
@@ -789,20 +899,23 @@ function wordCells(line, index) {
   if (line.kana && cells.length) cells.at(-1).tail = $('.kanaTail', line);
   return cells;
 }
+function cueIndex(rows, time) {
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    // A saved correction rounds to the nearest millisecond, even on pause.
+    if (rows[mid].start <= time + .0005) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
 function syncLines(position, refreshWords = false, resume = false) {
   if (!lyrics?.synced || !lyrics.lines?.length || !rowTimings.length || !beatPlan) return;
   const el = $('#verses');
   if (!el || listening.dataset.track !== String(track?.id)) return;
   const time = position + (lyrics.offset || 0);
   const layout = arrangeScore(el, time);
-  let lo = 0, hi = scoreRows.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    // A saved correction rounds to the nearest millisecond, even on pause.
-    if (scoreRows[mid].start <= time + .0005) lo = mid + 1;
-    else hi = mid;
-  }
-  const i = Math.max(0, lo - 1);
+  const i = Math.max(0, cueIndex(scoreRows, time));
   if (!el.children[i]) return;
   if (scrub && browsingLyrics) {
     releaseLyrics();
@@ -811,6 +924,8 @@ function syncLines(position, refreshWords = false, resume = false) {
   if (scrub && scrollingRows.size) scrollLine(true);
   const changed = lineIndex !== i, first = lineIndex < 0;
   if (changed) {
+    const rail = $('.cueRail', listening);
+    if (rail && !rail.hidden) rail.follow(scoreRows[i]);
     const previous = el.children[lineIndex];
     previous?.classList.remove('at');
     previous?.removeAttribute('aria-current');
@@ -858,4 +973,5 @@ function syncLines(position, refreshWords = false, resume = false) {
   // including when revisiting a row that still has its old completed cells.
   if (!browsingLyrics && (changed || layout || resume))
     scrollLine((first && !layout?.before) || listening.inert, layout?.before);
+  else if (layout) projectLyrics(el);
 }

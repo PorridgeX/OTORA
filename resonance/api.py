@@ -338,6 +338,8 @@ class DesktopAPI:
         cloud = op != "localTranslations"
         with player.lock:
             options = {} if review else {k: player.settings[k] for k in _TRANSLATION_FIELDS}
+            if cloud and not review:
+                options["deepseekEffort"] = player.settings["deepseekEffort"]
             source = dict(player.notes.get(str(id), {}))
             if cloud:
                 revision = self._cloud.revision
@@ -615,7 +617,7 @@ class DesktopAPI:
             if "pureListening" in p or p.get("translations") is False:
                 self._cloud.revision += 1
             if {"pureListening", *TIMING_OPTIONS, "hideLyricCredits", "deepseekCredits",
-                    "translations", *_TRANSLATION_FIELDS} & p.keys():
+                    "translations", "deepseekEffort", *_TRANSLATION_FIELDS} & p.keys():
                 self._lyric_revision += 1
             settings = effective(player.settings)
         if "pureListening" in p:
@@ -737,9 +739,15 @@ class DesktopAPI:
             size = p.get("size", 760 if p.get("big") else 128)
             if type(size) is not int or size not in (128, 320, 480, 760):
                 raise ValueError("不支持的封面尺寸")
-            # Only the Liquid Glass backdrop needs a single full-window cover.
-            poster = (p.get("liquid") is True and len(p["ids"]) == 1
-                      and self._player.settings.get("labLiquid") and not self._pure)
+            # Large print is only for the playing track. Grid requests always
+            # use the thumbnail budget, even with a poster flag or a stale ID.
+            poster = False
+            if len(p["ids"]) == 1 and not self._pure:
+                if p.get("poster") is True:
+                    current = self._player.cur
+                    poster = bool(current and current["id"] == p["ids"][0])
+                elif p.get("liquid") is True:
+                    poster = self._player.settings.get("labLiquid")
             res = {}
             for i in p["ids"][:60]:
                 path = lib.cover(i, poster=True) if poster else lib.cover(i, size)
@@ -749,6 +757,29 @@ class DesktopAPI:
     def _call(self, op, p):
         lib, player = self._lib, self._player
         id = p.get("id")
+        if op == "vocalPack":
+            pack = self._timing.english_pack.vocals
+            if p.get("action") == "install":
+                if self._pure:
+                    raise ValueError(LOCK_MESSAGE)
+                return pack.install()
+            return pack.status()
+        if op == "vocals":
+            with player.lock:
+                player._sync()
+                track = player.cur
+                if not track or type(id) is not int or id != track["id"]:
+                    raise ValueError("歌曲已切换，请重新选择")
+                if self._pure:
+                    raise ValueError(LOCK_MESSAGE)
+                if track.get("online") and is_buffering(Path(track["path"])):
+                    raise ValueError("音频还在缓冲，完成后就能使用伴奏跟唱")
+                pack = self._timing.english_pack.vocals
+                level = p.get("level")
+                if level != 100 and not pack.status()["installed"]:
+                    raise ValueError("请先下载人声分离模型")
+                runtime = self._timing.english_gpu.runtime if player.settings.get("englishGpu") else None
+                return player.engine.set_vocals(track["path"], level, pack, runtime)
         if op == "bili":
             return self._online_audio(p)
         if op == "backup":

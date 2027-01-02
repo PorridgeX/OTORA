@@ -15,6 +15,7 @@
 }
 @media (width < 520px) {
   #listenTools:has([data-act="lyricStyle.liquid"]) .ib { min-width: 27px; padding-inline: 3px; }
+  #listenTools:has([data-act="lyricStyle.liquid"]) .lyricActions { gap: 0; }
   #listenTools:has([data-act="lyricStyle.liquid"]) { left: 9px; }
   .lyricModes:has([data-act="lyricStyle.liquid"]) button { padding-inline: 3px; }
 }
@@ -435,6 +436,13 @@ body.lyricsIdle #listening.liquidLyrics #sleeve .liquidTrackTools button { point
   body.liquidView #nav button { font-size: 13px; padding-inline: 5px; }
   body.liquidView #nav button::before { inset-inline: 0; }
   body.liquidView #listenTools { gap: 3px; }
+}
+@media (width < 480px) {
+  #listening.liquidLyrics { --head: 82px; }
+}
+@media (width < 480px) and (height >= 680px) {
+  body:not(:has(#deckTrack)) #listening.liquidLyrics { --head: 154px; }
+  body:not(:has(#deckTrack)) #listening.liquidLyrics #sleeve { top: calc(87px + var(--glass-y)); }
 }
 @media (height < 530px) and (aspect-ratio >= 1/1) {
   .liquidLyrics #sleeve p, .liquidLyrics #sleeve h1 { -webkit-line-clamp: 1; max-height: 1.45em; }

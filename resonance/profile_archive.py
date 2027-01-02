@@ -38,13 +38,13 @@ _LIMITS = {"preferences.json": 8 * _BLOCK, "listening.json": 64 * _BLOCK, WAITIN
 
 
 def _model_packs(base):
-    from .english_pack import EnglishPack
+    from .english_pack import EnglishPack, VocalPack
     from .gpu_pack import DirectMLPack, GpuPack
     from .japanese_pack import JapanesePack
     from .mandarin_pack import MandarinPack
     from .translation_pack import TranslationPack
     runtime = DirectMLPack(base)
-    return [MandarinPack(base), EnglishPack(base), JapanesePack(base), runtime,
+    return [MandarinPack(base), EnglishPack(base), VocalPack(base), JapanesePack(base), runtime,
             *(TranslationPack(base, lang) for lang in ("ja", "en")),
             *(GpuPack(base, lang, runtime) for lang in ("ja", "en"))]
 

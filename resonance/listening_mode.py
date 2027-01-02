@@ -11,7 +11,7 @@ _OVERRIDES = dict(
     deepseekTranslation=False, deepseekCredits=False,
     japaneseTranslation=False, englishTranslation=False,
 )
-LOCKED = frozenset(_OVERRIDES) | {"adaptiveFps", "ambientRichness", "pulseKick", "pulseSnare"}
+LOCKED = frozenset(_OVERRIDES) | {"adaptiveFps", "ambientRichness", "pulseKick", "pulseSnare", "deepseekEffort"}
 LOCK_MESSAGE = "纯净听歌模式已开启，当前设置无法修改。"
 
 

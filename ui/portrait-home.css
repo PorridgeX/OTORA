@@ -100,13 +100,6 @@
   .stage #press { left: 0; width: 100%; height: var(--art-end); }
   .stage .albumHero { width: min(65cqw, 84cqh); }
   .stage .albumHero::before, .stage .albumHero::after { inset: max(-10px, -4cqh); }
-  .stage .frameTag {
-    display: flex;
-    top: 0;
-    height: calc(var(--art-end) - 48px);
-    left: var(--edge);
-    justify-content: center;
-  }
   .stage #meter {
     width: 17%;
     right: calc(var(--edge) - 12px);
@@ -141,7 +134,6 @@
 }
 
 @media (aspect-ratio < 1/1) and (height < 710px) {
-  .stage .frameTag { display: none; }
 }
 
 @media (aspect-ratio < 1/1) and (height < 640px) {

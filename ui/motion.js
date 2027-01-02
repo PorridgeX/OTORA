@@ -8,16 +8,20 @@ const canMove = () => !!cfg.motion && !document.hidden && window.getActivityLeve
 const portraitWindow = matchMedia('(aspect-ratio < 1/1)');
 const coverTiming = { duration: 595, easing: 'cubic-bezier(.24,.73,.19,1)' };
 document.body.style.setProperty('--chrome-time', coverTiming.duration + 'ms ' + coverTiming.easing);
-let pageMotions = [], flight, transition, skinChange;
+let pageMotions = [], flight, transition, skinChange, titleFlight;
 let coldCover = true, releaseIntro;
 
 // WebView2 may spend several frame intervals rasterizing the first score.
 // Keep the first part of the reveal on one clock until those layers are live.
 // Playback and word highlighting stay on the audio clock throughout.
 function startCoverIntro() {
-  const layers = [flight, transition];
-  for (const node of $$('.stage, .slope, .scorePaper, .shelf, #focus, #listening, #listenTools, #sleeve > :not(.seat), #verses', main)) {
-    for (const effect of node.getAnimations()) {
+  const layers = [flight, transition, ...(titleFlight?.motions || [])];
+  for (const node of $$('.stage, .scorePaper, .shelf, #focus, #listening, #listenTools, #sleeve > :not(.seat), #verses', main)) {
+    // The jacket edge lives on ::before and ::after. getAnimations() alone
+    // skips both, so they would run ahead of the cover during a cold open.
+    const jacket = node.matches('.stage, .scorePaper');
+    for (const effect of node.getAnimations({subtree:jacket})) {
+      if (jacket && effect.effect.target !== node && !effect.effect.target.matches('.slope, #meter, #press, .cueLink')) continue;
       if (effect instanceof CSSTransition) layers.push(effect);
     }
   }
@@ -57,7 +61,7 @@ function hideLyricControls() {
   // Wait until a drag, keyboard interaction or popover has finished.
   if (scrub || browsingLyrics ||
       $('#search:focus, #mask:not([hidden]), #menu:not([hidden]), #drawer:not([hidden]), #dropping:not([hidden])') ||
-      $('#lyricToolZone:hover, #volumeControl.open, :is(#bar, #deck, #listenTools, .liquidLyrics #sleeve) :active') ||
+      $('#lyricToolZone:hover, #karaokePanel, #volumeControl.open, :is(#bar, #deck, #listenTools, .liquidLyrics #sleeve) :active') ||
       (keyboardNavigation && $(':is(#bar, #deck, #listenTools, .liquidLyrics #sleeve) :focus-visible'))) {
     lyricIdleTimer = setTimeout(hideLyricControls, 500);
     return;
@@ -284,6 +288,73 @@ function placeCover(art, seat) {
   art.style.removeProperty('top');
   seat.prepend(art);
 }
+
+// A single line travels as one piece of type, measured from its actual ink.
+// When the line breaks differ, only crossfade the two layouts mid-flight.
+function stopTitleFlight() {
+  if (!titleFlight) return;
+  for (const motion of titleFlight.motions) motion.cancel();
+  titleFlight.layer.remove();
+  titleFlight = null;
+}
+function moveTitle(open) {
+  const nodes = [$('#focus h1 b'), $('#sleeve h1')];
+  if (!nodes.every(n => n?.offsetWidth) || nodes[0].textContent !== nodes[1].textContent)
+    return stopTitleFlight();
+  const root = main.getBoundingClientRect();
+  const frames = nodes.map(node => {
+    const {left, top, width} = node.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const ink = range.getBoundingClientRect();
+    return {x:left - root.left, y:top - root.top, size:parseFloat(style.fontSize), width, style,
+      inkWidth:ink.width, inset:ink.top - top, single:ink.width && node.clientHeight < parseFloat(style.lineHeight) * 1.5};
+  });
+  const single = frames.every(f => f.single) && !$('.edition', nodes[0]);
+  const destination = open ? 1 : 0;
+  const layer = document.createElement('div');
+  layer.className = 'titleTransfer';
+  layer.setAttribute('aria-hidden', 'true');
+  const motions = [];
+  for (const [i, node] of nodes.entries()) {
+    if (single && i) break;
+    const {width, size, style, inkWidth, inset} = frames[i];
+    const copy = node.cloneNode(true);
+    copy.className = '';
+    copy.removeAttribute('title');
+    for (const prop of ['fontSize','letterSpacing','fontWeight','textShadow','padding',
+        'display','whiteSpace','overflowWrap','wordBreak','textWrap','webkitLineClamp'])
+      copy.style[prop] = style[prop];
+    copy.style.lineHeight = parseFloat(style.lineHeight) / size;
+    if (style.webkitLineClamp !== 'none') copy.style.display = '-webkit-box';
+    copy.style.width = width + 'px';
+    if (!i) copy.append(document.createElement('i'));
+    layer.append(copy);
+    const pose = index => {
+      const target = frames[index], scale = target.size / size;
+      const sx = single ? target.inkWidth / inkWidth : scale;
+      const y = single ? target.y + target.inset - inset * scale : target.y;
+      return {transform:`translate3d(${target.x}px,${y}px,0) scale(${sx},${scale})`};
+    };
+    // Read the current pose before cancelling a mid-click reversal.
+    const previous = titleFlight?.layer.children[i];
+    const start = previous ? {transform:getComputedStyle(previous).transform} : pose(1 - destination);
+    const timing = {...coverTiming, fill:'both'};
+    motions.push(copy.animate([start, pose(destination)], timing));
+    const fade = single ? copy.lastElementChild : copy;
+    const prior = single ? previous?.lastElementChild : previous;
+    const opacity = prior ? +getComputedStyle(prior).opacity : Number(i !== destination);
+    motions.push(fade.animate([{opacity}, {opacity:Number(i === destination)}],
+      {...timing, easing:single ? coverTiming.easing : 'cubic-bezier(.32,0,.1,1)'}));
+  }
+  stopTitleFlight();
+  main.append(layer);
+  titleFlight = {layer, motions};
+  motions[0].onfinish = () => {
+    if (titleFlight?.layer === layer) stopTitleFlight();
+  };
+}
 function moveCover(art, from, seat, thumb) {
   flight?.cancel();
   const to = seat === thumb ? thumbnailLanding(thumb) : coverFrame(seat);
@@ -324,6 +395,7 @@ function moveCover(art, from, seat, thumb) {
 }
 function stopFlight() {
   releaseIntro?.();
+  stopTitleFlight();
   flight?.effect.target.remove();
   flight?.cancel();
   flight = null;
@@ -364,10 +436,10 @@ function skinFrames() {
   return frames;
 }
 // Retarget from the actual on-screen boxes, including unfinished motions.
-// The native scroll, word clock and toolbar stay live throughout. Appending
-// a transform after the counter-skew gives us level screen coordinates,
-// independent of the per-line translate used by automatic scrolling.
+// The native scroll, word clock and toolbar stay live throughout. Use a
+// transform independent of the per-line translate used by automatic scrolling.
 function changeSkin(apply) {
+  stopTitleFlight();
   if (!canMove()) {
     flight?.finish();
     return apply();
@@ -423,6 +495,7 @@ function changeSkin(apply) {
 }
 
 function toggleLyrics(open, returnCover = true) {
+  if (!open) Karaoke.dismiss();
   releaseIntro?.();
   stopPageMotion();
   if (!open) restoringHome = null;
@@ -433,13 +506,6 @@ function toggleLyrics(open, returnCover = true) {
   // Only the classic score shares the desk's diagonal. A clipped ambient
   // canvas would expose a dark rectangle above and beside the cover.
   const joined = shared && cfg.lyricStyle === 'classic' && !portraitWindow.matches;
-  if (joined) {
-    // Project the same seam onto two differently sized clipping rectangles.
-    // CSS retargets both polygons together if the user reverses halfway.
-    const height = $('.stage').getBoundingClientRect().height - 1;
-    main.style.setProperty('--stage-height', height + 'px');
-    main.style.setProperty('--seam-drop', 9.8 * height / main.clientHeight + '%');
-  }
   main.toggleAttribute('data-joined', joined);
   if (open) {
     scoreOpened = true;
@@ -457,6 +523,8 @@ function toggleLyrics(open, returnCover = true) {
     if (shared && art !== $('#sleeve .large')) $('#sleeve .large')?.remove();
   }
   if (!open) releaseLyrics();
+  if (joined && widePoster.matches && canMove()) moveTitle(open);
+  else stopTitleFlight();
   const cover = shared || flight ? art : $('#sleeve .large');
   const moving = shared || (thumb && cover?.dataset.art === track?.id + 'L');
   // Measure before switching glass styles so the first frame starts square.

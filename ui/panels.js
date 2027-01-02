@@ -482,6 +482,7 @@ function lyricBrightnessLevel() {
   return Math.round(pale ? 75 + 10 * luma : 50 - 19 * luma);
 }
 function syncLyricTone() {
+  Artwork.syncPrint();
   scheduleLyricPrep();
   if (track && listening.dataset.track === String(track.id)) {
     const holder = $('.lightLayer .printSource:first-child', listening);
@@ -617,8 +618,8 @@ function changeLyricStyle(style, automatic = false) {
     cfg.lyricStyle = style;
     syncLyricStyle();
     syncLyricControls(automatic);
-    if (restore) restore();
-    else if (!browsingLyrics) scrollLine(true);
+    restore?.();
+    reflowLyrics();
     syncSpectrum(true);
     return saved;
   });
@@ -662,6 +663,7 @@ function immersive(shared, changingTrack = false) {
       <div class="lyricActions" role="group" aria-label="歌词工具">
         ${btn('spectrum', 'audio-lines', '切换音乐可视化')}
         ${pulseTools()}
+        ${btn('karaoke', 'mic-vocal', '伴奏跟唱 · 切换原唱与伴奏')}
         <button data-act="translate" class="ib translationSwitch" title="显示或隐藏译文" hidden>译</button>
         <button data-act="readingMenu" class="ib" title="日语读音" aria-label="日语读音" aria-haspopup="true" hidden>音</button>
         ${btn('audioInfo', 'info', '音频信息') + btn('alignLyrics', 'wand-sparkles', '歌词调整') + btn('lyricOptions', 'settings-2', '歌词设置')}
@@ -671,19 +673,27 @@ function immersive(shared, changingTrack = false) {
   <div class="listenBody">
     <article id="sleeve">
       <button class="seat" data-act="back" title="收起歌词 · L / F" aria-label="收起歌词"></button>
-      <h1 title="${esc(track.title)}">${sleeveTitle(track.title)}</h1>
+      <h1 title="${esc(track.title)}">${printTitle(track.title, sleeveTitle)}</h1>
       <p>${artists.map(name =>
         `<button data-act="lyricArtist" title="查看艺术家 · ${esc(name)}"><span>${esc(name)}</span></button>`
       ).join('')}</p>
+      ${track.album ? `<button class="recordLabel" data-act="thisAlbum" title="查看专辑 · ${esc(track.album)}">${icon('disc-3',16)}<span>${esc(track.album)}</span></button>` : ''}
       ${cfg.labLiquid ? LiquidGlass.trackTools(track) : ''}
     </article>
     <div id="verses" aria-label="歌词" tabindex="0"></div>
+    <button type="button" class="cueRail" hidden aria-label="歌词索引，使用上下键预览，回车跳转">
+      <svg viewBox="0 0 32 1000" preserveAspectRatio="none" aria-hidden="true">
+        <path stroke="currentColor" vector-effect="non-scaling-stroke" />
+      </svg>
+      <i></i><span><time></time><b></b></span>
+    </button>
     <div id="lyricCue" role="group" aria-label="按句校准歌词" hidden>
       ${icon('scan-line',17)}<span id="cueText">唱到哪句，就点哪句同步</span>
       <button data-act="cancelCue" title="恢复跟唱，不调整时间 · Esc">${icon('x',16)}取消校准</button>
     </div>
   </div>`;
   syncLyricStyle();
+  Karaoke.mount();
   $('.lightLayer', listening).append(lightCanvas);
   if (LiquidGlass.active) LiquidGlass.mount(changingTrack);
   if (Pulse.active) Pulse.mount();

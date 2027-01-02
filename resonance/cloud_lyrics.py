@@ -18,9 +18,12 @@ _FOREIGN = re.compile(r"[a-zA-ZＡ-Ｚａ-ｚぁ-ヿｦ-ﾟ가-힣\u00c0-\u02af\
 _VERSION = 2
 
 
-def _digest(metadata, rows, version=_VERSION):
+def _digest(metadata, rows, version=_VERSION, *, effort="off"):
     # Timing, credentials and user feedback are never part of the cache identity.
-    source = json.dumps([version, client.MODEL, metadata, rows], ensure_ascii=False)
+    identity = [version, client.MODEL, metadata, rows]
+    if effort != "off":  # Keep the original key for existing instant translations.
+        identity.append(effort)
+    source = json.dumps(identity, ensure_ascii=False)
     return sha256(source.encode()).digest()
 
 
@@ -103,14 +106,20 @@ class CloudLyrics:
                 return {"enabled": enabled, "hasKey": self.secret.exists(),
                         "translations": player.settings["translations"]}
 
-    def _translate(self, rows, metadata, active, refresh, feedback, line):
-        digest = _digest(metadata, rows)
+    def _translate(self, rows, metadata, active, refresh, feedback, line, effort):
+        digest = _digest(metadata, rows, effort=effort)
         try:
             previous, warning = _cached(self._responses, digest, rows)
             if previous and not refresh:
                 return previous, warning
-            # Keep the older generation for offline listening, but do not send its
-            # wording as a reference for the automatic first pass with a new style.
+            # Another level can fill gaps on failure, but never count as a hit
+            # or bias the automatic first pass for the selected level.
+            for alternative in ("high", "max", "low", "off"):
+                if previous:
+                    break
+                if alternative != effort:
+                    other = _digest(metadata, rows, effort=alternative)
+                    previous, _ = _cached(self._responses, other, rows)
             if not previous:
                 previous, _ = _cached(self._responses, _digest(metadata, rows, version=1), rows)
         except CacheUnavailable:
@@ -135,17 +144,18 @@ class CloudLyrics:
             if refresh and line is not None:
                 if type(line) is not int or line not in rows:
                     raise ValueError("请重新选择要翻译的歌词。")
-                update = client.translate(key, rows, metadata, feedback=feedback, previous=previous, line=line)
+                update = client.translate(key, rows, metadata, effort=effort, feedback=feedback,
+                                          previous=previous, line=line)
                 if not update.get(line):
                     raise ValueError("未返回所选句子的译文，已保留原译文。")
                 # Enforce the selection even if the model rewrote other lines.
                 values = {**previous, line: update[line]}
             elif refresh:
-                values = client.translate(key, rows, metadata, feedback=feedback, previous=previous)
+                values = client.translate(key, rows, metadata, effort=effort, feedback=feedback, previous=previous)
                 if values.keys() != rows.keys():
                     raise ValueError("重译结果不完整，已保留原译文。")
             else:
-                values = client.translate(key, rows, metadata)
+                values = client.translate(key, rows, metadata, effort=effort)
                 if previous:
                     # Preserve usable lines if a reply omitted a cue.
                     values = {**previous, **values}
@@ -181,7 +191,9 @@ class CloudLyrics:
         else:
             return None
         try:
-            values, warning = self._translate(rows, client.clean_metadata(metadata), active, refresh, feedback, line)
+            effort = options.get("deepseekEffort", client.DEFAULT_EFFORT)
+            values, warning = self._translate(rows, client.clean_metadata(metadata), active, refresh, feedback, line,
+                                              effort)
         finally:
             self._worker.release()
         if not active():

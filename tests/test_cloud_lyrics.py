@@ -97,6 +97,44 @@ class CloudLyricsTests(unittest.TestCase):
         self.assertEqual(_load(path, [digest]), {digest: value})
         return path, digest, value
 
+    def test_efforts_keep_separate_paid_results_and_reuse_existing_instant_cache(self):
+        self.action("save")
+        self.assertEqual(self.api._call("init", {})["settings"]["deepseekEffort"], "high")
+        source = json.dumps([2, MODEL, METADATA, ROWS], ensure_ascii=False)
+        _store(self.api._cloud._cache, {sha256(source.encode()).digest(): json.dumps({0: "即时译文"})})
+        for effort in ("off", "high", "max", "low", "high", "off", "max"):
+            self.api._call("config", {"deepseekEffort": effort})
+            self.translate.return_value = {0: effort + "译文", 2: "末句"}
+            result = self.api._call("translateLyrics", self.request)
+            self.assertEqual(result["translations"][0], ("即时" if effort == "off" else effort) + "译文")
+        self.assertEqual(self.restart()["settings"]["deepseekEffort"], "max")
+        self.assertEqual(self.api._call("translateLyrics", self.request)["translations"][0], "max译文")
+        self.assertEqual([call.kwargs for call in self.translate.call_args_list],
+                         [{"effort": v} for v in ("high", "max", "low")])
+        self.api._call("translateLyrics", dict(self.request, refresh=True, line=0))
+        self.assertEqual(self.translate.call_args.kwargs["effort"], "max")
+        with self.assertRaisesRegex(ValueError, "思考强度"):
+            self.api._call("config", {"deepseekEffort": "bogus"})
+        self.api._call("config", {"pureListening": True})
+        with self.assertRaisesRegex(ValueError, "纯净听歌"):
+            self.api._call("config", {"deepseekEffort": "off"})
+
+    def test_switching_effort_during_request_never_displays_stale_result(self):
+        self.action("save")
+
+        def change(*args, **kwargs):
+            self.api._call("config", {"deepseekEffort": "low"})
+            return TRANSLATED
+
+        self.translate.side_effect = change
+        self.assertIsNone(self.api._call("translateLyrics", self.request))
+        self.translate.side_effect = None
+        self.translate.return_value = {0: "轻量译文"}
+        self.assertEqual(self.api._call("translateLyrics", self.request)["translations"][0], "轻量译文")
+        self.api._call("config", {"deepseekEffort": "high"})
+        self.assertEqual(self.api._call("translateLyrics", self.request)["translations"][0], TRANSLATED[0])
+        self.assertEqual(self.translate.call_count, 2)
+
     def test_upgrade_retranslates_old_revisions_from_original_once_and_preserves_native_lines(self):
         self.action("save")
         self.lrc.write_text("[00:01]小さな駅で\n[00:02]風が吹く\n[00:02]起风了\n[00:03]また会えたね", encoding="utf-8")
@@ -107,7 +145,7 @@ class CloudLyricsTests(unittest.TestCase):
         self.assertEqual(self.api._call("translateLyrics", self.query(self.track))["translations"], expected)
         self.restart()
         self.assertEqual(self.api._call("translateLyrics", self.query(self.track))["translations"], expected)
-        self.translate.assert_called_once_with(KEY, rows, METADATA)
+        self.translate.assert_called_once_with(KEY, rows, METADATA, effort="high")
         doc = self.api._call("lyrics", {"id": self.track})
         self.assertEqual(doc["lines"][1]["translations"], ["起风了"])
 
@@ -120,7 +158,7 @@ class CloudLyricsTests(unittest.TestCase):
             result = self.api._call("translateLyrics", self.request)
             self.assertEqual(result["translations"], [old[0], "", old[2]])
             self.assertTrue(result["warning"])
-        self.translate.assert_called_once_with(KEY, ROWS, METADATA)
+        self.translate.assert_called_once_with(KEY, ROWS, METADATA, effort="high")
         self.assertEqual(_load(path, [digest]), {digest: value})
         self.restart()
         self.translate.side_effect = None
@@ -134,7 +172,7 @@ class CloudLyricsTests(unittest.TestCase):
         self.translate.return_value = {0: "新译首句"}
         result = self.api._call("translateLyrics", self.request)
         self.assertEqual(result["translations"], ["新译首句", "", "旧版末句"])
-        self.translate.assert_called_once_with(KEY, ROWS, METADATA)
+        self.translate.assert_called_once_with(KEY, ROWS, METADATA, effort="high")
 
     def test_locked_cache_never_triggers_an_extra_billable_request(self):
         self.action("save")
@@ -223,7 +261,7 @@ class CloudLyricsTests(unittest.TestCase):
             self.assertIs(init["deepseekKeySet"], previous)
             self.assertIs(init["settings"]["deepseekTranslation"], previous)
         self.api._call("translateLyrics", self.request)
-        self.translate.assert_called_once_with(KEY, ROWS, METADATA)
+        self.translate.assert_called_once_with(KEY, ROWS, METADATA, effort="high")
 
     def test_enable_without_key_and_malformed_input_stay_offline(self):
         with self.assertRaises(ValueError):
@@ -269,7 +307,7 @@ class CloudLyricsTests(unittest.TestCase):
                       title="Ignored", metadata={"artist": "Ignored"}, select=True)
         response = self.api.invoke("translateLyrics", params)
         self.assertNotIn(KEY, repr(response))
-        self.translate.assert_called_once_with(KEY, ROWS, METADATA)
+        self.translate.assert_called_once_with(KEY, ROWS, METADATA, effort="high")
         expected = [TRANSLATED[0], "", TRANSLATED[2]]
         self.assertEqual(response["data"]["translations"], expected)
         self.assertEqual(self.lrc.read_text(encoding="utf-8"), LRC)
@@ -283,7 +321,7 @@ class CloudLyricsTests(unittest.TestCase):
         # Identical lyrics can describe another recording when the tags change.
         self.api._call("edit", {"id": self.track, "fields": {"artist": "Another singer"}})
         self.api._call("translateLyrics", self.query(self.track))
-        self.translate.assert_called_with(KEY, ROWS, dict(METADATA, artist="Another singer"))
+        self.translate.assert_called_with(KEY, ROWS, dict(METADATA, artist="Another singer"), effort="high")
 
     def test_track_change_discards_display_but_reuses_paid_result_on_return(self):
         self.action("save")
@@ -306,7 +344,7 @@ class CloudLyricsTests(unittest.TestCase):
     def test_disable_during_translation_does_not_apply_or_cache_result(self):
         self.action("save")
 
-        def disable(*args):
+        def disable(*args, **kwargs):
             self.action("disable")
             return TRANSLATED
 
@@ -355,7 +393,7 @@ class CloudLyricsTests(unittest.TestCase):
                 self.assertNotIn(KEY, repr(result))
                 self.assertEqual(result["data"]["translations"], local)
                 self.assertIn("离线", result["data"]["warning"])
-        self.translate.assert_called_once_with(KEY, ROWS, METADATA)
+        self.translate.assert_called_once_with(KEY, ROWS, METADATA, effort="high")
 
     def test_client_error_and_cached_warning_do_not_expose_the_secret(self):
         self.action("save")
@@ -387,7 +425,7 @@ class CloudLyricsTests(unittest.TestCase):
         self.translate.return_value = {0: "不完整的结果"}
         response = self.api.invoke("translateLyrics", refresh)
         self.assertIn("不完整", response["error"])
-        self.translate.assert_called_once_with(KEY, ROWS, METADATA, feedback=feedback, previous=TRANSLATED)
+        self.translate.assert_called_once_with(KEY, ROWS, METADATA, feedback=feedback, previous=TRANSLATED, effort="high")
         self.assertEqual(self.api._call("translateLyrics", self.request)["translations"], original)
         self.translate.return_value = {0: "车来了", 2: "树梢亮起一盏灯"}
         revised = self.api._call("translateLyrics", refresh)
@@ -407,7 +445,7 @@ class CloudLyricsTests(unittest.TestCase):
         self.translate.assert_called_once()
         self.translate.return_value = {0: "车来了", 2: "不应该修改的译文"}
         result = self.api._call("translateLyrics", dict(refresh, line=0))
-        self.translate.assert_called_with(KEY, ROWS, METADATA, feedback="简洁些", previous=TRANSLATED, line=0)
+        self.translate.assert_called_with(KEY, ROWS, METADATA, feedback="简洁些", previous=TRANSLATED, line=0, effort="high")
         self.assertEqual(result["translations"], ["车来了", "", original[2]])
         self.restart()
         self.assertEqual(self.api._call("translateLyrics", self.query(self.track)), result)
@@ -417,7 +455,7 @@ class CloudLyricsTests(unittest.TestCase):
         self.action("save")
         started, release = Event(), Event()
 
-        def slow_translation(*args):
+        def slow_translation(*args, **kwargs):
             started.set()
             self.assertTrue(release.wait(5))
             return TRANSLATED
@@ -432,7 +470,7 @@ class CloudLyricsTests(unittest.TestCase):
         self.translate.assert_called_once()
         self.api._call("edit", {"id": self.track, "fields": {"title": "Midnight train"}})
         self.api._call("translateLyrics", self.query(self.track))
-        self.translate.assert_called_with(KEY, ROWS, dict(METADATA, title="Midnight train"))
+        self.translate.assert_called_with(KEY, ROWS, dict(METADATA, title="Midnight train"), effort="high")
         self.assertEqual(self.translate.call_count, 2)
 
     def test_review_requires_separate_consent_and_only_sends_ambiguous_credits(self):

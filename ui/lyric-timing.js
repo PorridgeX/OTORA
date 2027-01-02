@@ -150,7 +150,7 @@ function lyricPack(language, size, detail, type = 'speech') {
 const recognitionPacks = [
   lyricPack('mandarin', '60 MiB', '按普通话发音估算每句、每个字的时间。'),
   lyricPack('japanese', '130 MiB', '对照人声逐行逐字对齐，并判断多音词的读法。关闭识别后仍可用词典显示平假名和罗马音。'),
-  lyricPack('english', '139 MiB', '分离人声后对齐英文歌词。中文和日语歌中的英文句子也会自动使用英语包。未安装或关闭时使用基础对齐。'),
+  lyricPack('english', '139 MiB', '分离人声后对齐英文歌词，含中日歌曲中的英文句子。内含「伴奏跟唱」共用的人声分离模型，关闭英文识别不影响跟唱。'),
 ];
 const mandarinGpuPack = lyricPack('mandarin', '24 MiB', '复用普通话歌声识别包，在显卡上对齐中文歌词。只需安装共享运行库。', 'gpu');
 const gpuPacks = [
@@ -179,6 +179,16 @@ function translationSettings() {
           <label class="switch"><input type="checkbox" id="deepseekEnabled" aria-label="启用 DeepSeek 翻译"><i></i></label>
         </div>
         <p class="cuePackNote" id="deepseekNotice">使用 DeepSeek V4.1 Flash，按 API 用量计费。发送歌名、歌手、专辑和待译歌词。音频留在本机，译文自动缓存。</p>
+        ${cfg.deepseekEffort ? `
+        <label class="field" for="deepseekEffort">翻译思考强度
+          <select id="deepseekEffort" form="" aria-describedby="deepseekEffortHint">
+            <option value="off">即时 · 不思考</option>
+            <option value="low">低</option>
+            <option value="high">高 · 推荐</option>
+            <option value="max">最高</option>
+          </select>
+        </label>
+        <p class="cuePackNote" id="deepseekEffortHint">强度越高，等待时间和费用可能越多。各档译文单独缓存。开启翻译后，当前歌曲缺少该档译文时会自动请求翻译。</p>` : ''}
         <p class="cuePackNote" id="deepseekHint">保存密钥后会开启译文显示，并自动补译当前歌曲中缺少译文的部分。</p>
         <div id="deepseekAdvice">
           <p class="cuePackNote" id="deepseekRetryNote">重译时还会向 DeepSeek 发送你的建议和已有的 AI 译文。失败时保留原译文。</p>
@@ -223,6 +233,7 @@ function bindDeepseek() {
   const root = $('#cueDeepseek');
   if (!root) return;
   const key = $('#deepseekKey'), enabled = $('#deepseekEnabled'), status = $('#deepseekStatus');
+  const effort = $('#deepseekEffort', root);
   const line = $('#deepseekLine'), feedback = $('#deepseekFeedback'), count = $('#deepseekCount');
   const button = name => $(`[data-deepseek="${name}"]`, root);
   let mode = '', target;
@@ -264,6 +275,10 @@ function bindDeepseek() {
   };
   root.refresh = (error = '', success = '') => {
     const busy = !!deepseekPending, editing = !deepseekKeySet || mode === 'replace';
+    if (effort) {
+      effort.value = cfg.deepseekEffort;
+      effort.disabled = busy || !!mode;
+    }
     root.setAttribute('aria-busy', String(busy));
     enabled.parentElement.hidden = !deepseekKeySet;
     enabled.checked = cfg.deepseekTranslation;
@@ -340,6 +355,19 @@ function bindDeepseek() {
   };
   root.onchange = event => {
     event.stopPropagation();
+    if (event.target === effort && !deepseekPending && effort.value !== cfg.deepseekEffort) {
+      const value = effort.value;
+      deepseekPending = 'effort';
+      root.refresh();
+      effort.value = value;
+      updateDeepseekEffort(value).then(() => finish(), error => finish(error.message));
+      function finish(error) {
+        deepseekPending = '';
+        $('#mask:not([hidden]) #cueDeepseek')?.refresh(error);
+        if (root.isConnected && !$('#mask').hidden && document.activeElement === document.body)
+          effort.focus({preventScroll:true});
+      }
+    }
     if (event.target === line) line.title = line.selectedOptions[0]?.textContent || '';
     if (event.target === enabled) submit(enabled.checked ? 'enable' : 'disable');
   };

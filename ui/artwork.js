@@ -29,6 +29,61 @@ const Artwork = (() => {
   function mount(element) {
     target = element;
     present();
+    syncPrint();
+  }
+
+  // Keep the palette sampler and the flying square small. Upgrade only the
+  // large, visible print, after the user has settled on a song. An old host
+  // may just return the original thumbnail, which is already on screen.
+  function syncPrint() {
+    const entry = current;
+    if (!cfg || !entry) return;
+    const needsPoster = () => widePoster.matches && !artHidden && !cfg.pureListening &&
+      (view === 'home' || (view === 'immersive' && cfg.lyricStyle === 'classic')) &&
+      Math.max(innerWidth * .66, innerHeight * .82) * devicePixelRatio > 760;
+    if (!needsPoster()) {
+      const release = () => {
+        entry.print = null;
+        for (const layer of $$('.printHD', main)) layer.remove();
+      };
+      clearTimeout(timers.printCover);
+      // Keep the outgoing print intact through the page or mode dissolve.
+      if (!artHidden && widePoster.matches && !cfg.pureListening) later('printCover', release, 620);
+      else release();
+      return;
+    }
+    clearTimeout(timers.printCover);
+    if (!(entry.id > 0) || !(entry.source instanceof HTMLImageElement) ||
+        Math.max(entry.source.naturalWidth, entry.source.naturalHeight) < 760) return;
+    const active = () => current === entry && entry.id === track?.id && needsPoster();
+    const show = request => request.then(poster => {
+      if (!poster || entry.print !== request || !active()) return;
+      const holders = [target, $('.scorePaper .printSource', listening)];
+      for (const holder of holders) {
+        if (!holder?.isConnected || holder.querySelector('.printHD') ||
+            (holder === target ? holder.dataset.id !== String(entry.id) :
+              listening.dataset.track !== String(entry.id))) continue;
+        const layer = poster.cloneNode();
+        layer.className = 'printHD';
+        holder.insertBefore(layer, holder.querySelector(':scope > :is(.departingArt,.mixIncoming)'));
+      }
+    });
+    if (entry.print) {
+      show(entry.print);
+      return;
+    }
+    later('printCover', () => {
+      if (!active() || reduceGraphics() || visualsPaused()) return;
+      entry.print = (async () => {
+        const data = await api('covers', {ids:[entry.id], big:true, poster:true});
+        const url = data[entry.id];
+        if (!url || url === entry.source.src || current !== entry) return;
+        const poster = await decode(url);
+        if (poster.naturalWidth > entry.source.naturalWidth || poster.naturalHeight > entry.source.naturalHeight)
+          return poster;
+      })().catch(() => null);
+      show(entry.print);
+    }, 430);
   }
 
   // A blurred backdrop carries far less detail than a cover. Filter the
@@ -74,7 +129,7 @@ const Artwork = (() => {
     return entry.ready;
   }
   return {
-    select, mount, backdrop, decode,
+    select, mount, syncPrint, backdrop, decode,
     async readColors(url, scene = -1) {
       const image = await decode(url, scene);
       return window.OtoraPalette.analyze(image)?.colors ?? [];

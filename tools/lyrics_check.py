@@ -820,6 +820,20 @@ def verify(page):
         }""")
         translated = anchored(page, 12)
         expect_words(page, 12, 0.75)
+        if style == "classic":
+            # Opposite skews cancel geometrically but force WebView2 to
+            # resample the glyphs. Check each layer, not their product.
+            assert page.evaluate("""() => {
+              const column = $('#verses'), line = $('.at', column);
+              const upright = node => {
+                const t = getComputedStyle(node).transform;
+                const m = new DOMMatrix(t === 'none' ? '' : t);
+                return !m.b && !m.c;
+              };
+              const x = row => row.getBoundingClientRect().left;
+              return listening.classList.contains('diagonalLyrics') &&
+                upright(column) && upright(line) && x(line) > x(line.nextElementSibling);
+            }""")
         verify_word_underline(page, style)
         # A short untranslated line has an unambiguous anchor in both styles.
         page.evaluate("t=>lyricTest.set(t)", point(13, 0.75))

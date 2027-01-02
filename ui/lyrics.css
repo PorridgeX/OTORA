@@ -51,13 +51,13 @@
   transition: clip-path .445s cubic-bezier(.24,.73,.19,1);
 }
 [data-joined] #listening[inert] .scorePaper::before {
-  clip-path: polygon(0 0, 32% 0, 26% var(--stage-height), 0 var(--stage-height));
+  clip-path: polygon(0 0, 32% 0, calc(32% - var(--seam-drop)) var(--stage-height), 0 var(--stage-height));
 }
 [data-joined] #listening[inert] .scorePaper::after {
-  clip-path: polygon(32.2% 0, calc(32.2% + 1px) 0, calc(26.2% + 1px) var(--stage-height), 26.2% var(--stage-height));
+  clip-path: polygon(32.2% 0, calc(32.2% + 1px) 0, calc(32.2% + 1px - var(--seam-drop)) var(--stage-height), calc(32.2% - var(--seam-drop)) var(--stage-height));
 }
 [data-joined] #listening[inert] .slope {
-  clip-path: polygon(0 0, 31% 0, 25% var(--stage-height), 0 var(--stage-height));
+  clip-path: polygon(0 0, 31% 0, calc(31% - var(--seam-drop)) var(--stage-height), 0 var(--stage-height));
 }
 [data-joined] #surface[inert] .stage::before {
   clip-path: polygon(0 0, 41.7% 0, calc(41.7% - var(--seam-drop)) 100%, 0 100%);
@@ -879,9 +879,13 @@ body[data-view='immersive'] #modal.lyricSettings {
 #listenTools, #sleeve > :not(.seat), #verses {
   transition: translate .52s var(--ease), opacity .23s .14s ease-out;
 }
-/* Project each row centre onto the 41.7% → 31.9% seam. The native
-   scroll and the individual row slides both follow the same projection.
-   One shared angle keeps glyphs and hit boxes level throughout the switch. */
+/* Position the rows along the seam without shearing the masked text layer.
+   A skew and its inverse still resample the glyphs twice in WebView2. */
+@property --row-inset {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
 @property --score-tilt {
   syntax: '<number>';
   inherits: true;
@@ -896,19 +900,15 @@ body[data-view='immersive'] #modal.lyricSettings {
   #listening:not(.ambientLyrics) #verses.timed { padding-bottom: 0; }
   #listening:not(.ambientLyrics) #verses.timed::after { height: calc(50cqh + 35vh); }
   #listening:not(.ambientLyrics) #verses:is(.timed, .plain) {
-    --slope-angle: atan2(calc(9.8vw * var(--score-tilt)), 100cqh);
     --rail-gap: max(1.8vw, calc(.59 * var(--rail) + 8px - .5vw));
-    /* Bleed past both edges of the text box so counter-skewed corners
-       (including the cue and wrapped translations) stay inside the mask. */
-    inset-inline: calc(var(--page-x) - var(--rail) - 4.9vw) calc(var(--gutter) - 4.9vw);
-    padding-inline: 4.9vw;
+    /* Reserve the full travel on the left without changing line wraps. */
+    inset-inline: calc(var(--page-x) - var(--rail) - 9.8vw) calc(var(--gutter) - 4.9vw);
+    padding-inline: 9.8vw 4.9vw;
     overflow-x: hidden;
-    transform-origin: left calc(-1 * var(--head));
-    transform: translateX(calc(var(--rail-gap) * var(--score-tilt))) skewX(calc(-1 * var(--slope-angle)));
     transition: translate .52s var(--ease), opacity .23s .14s ease-out, --score-tilt .4s var(--ease);
   }
   #listening:not(.ambientLyrics) #verses:is(.timed, .plain) > :is(button, p) {
-    transform: skewX(var(--slope-angle));
+    left: calc((var(--rail-gap) - var(--row-inset)) * var(--score-tilt));
   }
 }
 #listening[inert] :is(#listenTools, #sleeve > :not(.seat), #verses) {
@@ -1352,7 +1352,7 @@ body.ambientView.fullscreen #bar {
    available even when the pointer is in the lyrics or the player below. */
 body[data-view='immersive'] #listenTools { transition: opacity .18s ease; }
 body:not(:has(#mask:not([hidden]) #modal.fromLyrics))
-  .hoverTools #lyricToolZone:not(:hover):not(:has(:focus-visible)) #listenTools:not(:has(.timingHint)) {
+  .hoverTools #lyricToolZone:not(:hover):not(:has(:focus-visible, #karaokePanel)) #listenTools:not(:has(.timingHint)) {
   opacity: 0;
   pointer-events: none;
 }
@@ -1427,6 +1427,19 @@ body.ambientView.lyricsIdle, body.lyricsIdle #listening * { cursor: none; }
 @media (width < 430px) {
   #listenTools .lyricModes button svg { display:none; }
   #listenTools .ib { min-width: 27px; padding-inline: 3px; }
+}
+/* Keep all actions reachable when the mic, readings and both labs are present. */
+@media (width < 480px) {
+  #listening { --head: 82px; }
+  #listening #lyricToolZone { height: 82px; }
+  #listening #lyricToolZone #listenTools {
+    inset-inline: 0;
+    display: grid;
+    grid-template-columns: repeat(3, max-content);
+    place-content: center;
+    gap: 4px;
+  }
+  #listenTools .lyricActions { grid-column: 1 / -1; justify-self: center; }
 }
 
 /* A tall snapped window has room for a single reading column. Keep the

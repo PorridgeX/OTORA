@@ -45,6 +45,11 @@ def launch(page):
         }
         if (op === 'translateLyrics') {
           test.requests.push(p);
+          if (test.holdNext) {
+            test.holdNext = false;
+            await new Promise(resolve => test.finishOld = resolve);
+            return {data:{translations:['过期译文', '', '', '', '过期译文']}};
+          }
           if (p.refresh && test.fail) return {error:'重译失败，已保留原译文'};
           if (p.refresh && !test.finished) await new Promise(resolve => test.finished = resolve);
           return {data:{translations:[p.refresh ? '故乡的窗' : '家里的窗', '不应覆盖', '', '', '微风']}};
@@ -54,7 +59,7 @@ def launch(page):
         const reply = await invoke(op,p);
         if (op === 'init') {
           Object.assign(reply.data.settings, {translations:false, deepseekTranslation:false, hideLyricCredits:true,
-            deepseekCredits:false,
+            deepseekCredits:false, deepseekEffort:'high',
             japaneseTranslation:true, englishTranslation:true, motion:false});
           reply.data.deepseekKeySet = false;
         }
@@ -85,6 +90,11 @@ def verify_key(page):
     field = page.locator('#deepseekKey')
     assert field.evaluate("el => el.type === 'password' && !el.name && !el.form && el.autocomplete === 'off'")
     assert page.locator('#cueTranslations .cueRecognition').count() == 2
+    effort = page.locator('#deepseekEffort')
+    assert effort.input_value() == 'high'
+    effort.select_option('off')
+    page.wait_for_function("cfg.deepseekEffort==='off' && !deepseekPending")
+    assert not page.evaluate("lyricTest.requests.length")
     assert action(page, 'retranslate').is_hidden()
     review = page.locator('#modal [name=deepseekCredits]')
     assert review.is_disabled() or review.locator('..').is_hidden()
@@ -110,6 +120,21 @@ def verify_key(page):
     assert page.locator('#verses small').all_text_contents() == ['家里的窗', '自带译文', '微风']
     assert page.evaluate("lyricTest.requests") == [{"id": 1, "key": "morning"}]
     assert page.evaluate("cfg.translations && cfg.deepseekTranslation && deepseekKeySet")
+    # Switching from a slow thinking request must not clear the last good
+    # translation or let its late reply replace the newly selected level.
+    page.evaluate("lyricTest.holdNext = true")
+    effort.select_option('low')
+    page.wait_for_function("!!lyricTest.finishOld && !deepseekPending && localRequest.message?.includes('思考')")
+    assert '思考' in page.locator('#deepseekStatus').text_content()
+    assert page.locator('#verses small').first.text_content() == '家里的窗'
+    page.evaluate("() => { lyricTest.old = localRequest.pending; }")
+    for level, count in [('max', 3), ('high', 4)]:
+        effort.select_option(level)
+        page.wait_for_function("""([level, count]) => cfg.deepseekEffort === level &&
+            !deepseekPending && lyricTest.requests.length === count && !localRequest.loading""", arg=[level, count])
+        assert not page.evaluate('lyricTest.reviews.length')
+    page.evaluate("() => { lyricTest.finishOld(); return lyricTest.old; }")
+    assert page.locator('#verses small').all_text_contents() == ['家里的窗', '自带译文', '微风']
     assert field.is_hidden() and not field.input_value()
     page.locator('#deepseekEnabled').locator('..').click()
     page.wait_for_function("!cfg.deepseekTranslation && $$('#verses small').length === 1")
@@ -214,6 +239,9 @@ def verify_retry(page):
     display.click()
     shortcut.wait_for()
     page.set_viewport_size({"width": 320, "height": 440})
+    assert page.locator('#listenTools [data-act=lyricOptions]').evaluate(
+        "el => el.getBoundingClientRect().right <= innerWidth"
+    )
     shortcut.click()
     line = page.locator('#deepseekLine')
     feedback = page.locator('#deepseekFeedback')

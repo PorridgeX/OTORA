@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import time
 
+from .deepseek_translation import DEFAULT_EFFORT, EFFORTS
 from .engine import FADE_FIELDS, normalize_audio_option, validate_fades
 
 
@@ -66,6 +67,7 @@ DEFAULTS = dict(
     japaneseTranslation=True,
     englishTranslation=True,
     deepseekTranslation=False,
+    deepseekEffort=DEFAULT_EFFORT,
     hideLyricCredits=True,
     deepseekCredits=False,
     translations=True,
@@ -99,6 +101,7 @@ _LAYOUT_PAGES = frozenset((
 
 
 _CHOICES = {
+    "deepseekEffort": (EFFORTS, "DeepSeek 翻译思考强度"),
     "lyricInk": (("auto", "white", "black"), "歌词颜色"),
     "lyricStyle": (("classic", "ambient"), "歌词样式"),
     "japaneseReading": (("off", "romaji", "hiragana"), "日语读音样式"),

@@ -10,6 +10,8 @@ from .japanese_text import _KANA
 
 # DeepSeek's stable API name for V4.1 Flash.
 MODEL = "deepseek-flash"
+EFFORTS = ("off", "low", "high", "max")
+DEFAULT_EFFORT = "high"
 _MAX_REQUEST = 96 * 1024
 _MAX_RESPONSE = 256 * 1024
 _INVALID_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
@@ -89,7 +91,7 @@ def _parse(data):
     raise ValueError("DeepSeek 返回格式异常或内容不完整，请稍后再试。")
 
 
-def _request(key, body=None):
+def _request(key, body=None, *, thinking=False):
     if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,512}", key):
         raise ValueError("请填写有效的 DeepSeek API Key。")
     headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
@@ -98,7 +100,7 @@ def _request(key, body=None):
         if len(body) > _MAX_REQUEST:
             raise ValueError("本次歌词过长，无法发送到 DeepSeek。")
         headers["Content-Type"] = "application/json"
-        method, path, timeout = "POST", "/chat/completions", 60
+        method, path, timeout = "POST", "/chat/completions", 180 if thinking else 60
 
     # HTTPSConnection never follows redirects. Do not retry a billable request.
     try:
@@ -149,7 +151,8 @@ def clean_metadata(metadata: dict) -> dict:
     return result
 
 
-def _body(rows, metadata, *, feedback: str = "", previous: dict[int, str] | None = None, line=None):
+def _body(rows, metadata, *, feedback: str = "", previous: dict[int, str] | None = None, line=None,
+          effort=DEFAULT_EFFORT):
     source = {"metadata": clean_metadata(metadata), "lines": rows}
     if not isinstance(feedback, str) or _INVALID_LINE.search(re.sub(r"[\n\r\t]", "", feedback)):
         raise ValueError("重译建议包含无效字符。")
@@ -185,14 +188,17 @@ def _body(rows, metadata, *, feedback: str = "", previous: dict[int, str] | None
             "只返回 target 这一项及单行译文，不加注释、原文或 Markdown。")
     else:
         prompt += _ALL_LINES + (_REVISION if feedback or previous else "")
-    return _chat_body(prompt, source, 8192)
+    # The completion limit includes thinking. Reserve space for the actual JSON.
+    return _chat_body(prompt, source, 8192 if effort == "off" else 32768, effort=effort)
 
 
-def _chat_body(prompt, source, max_tokens):
+def _chat_body(prompt, source, max_tokens, *, effort="off"):
+    if effort not in EFFORTS:
+        raise ValueError("未知的 DeepSeek 翻译思考强度。")
     try:
         payload = {
             "model": MODEL,
-            "thinking": {"type": "disabled"},
+            "thinking": {"type": "disabled" if effort == "off" else "enabled"},
             "response_format": {"type": "json_object"},
             "max_tokens": max_tokens,
             "messages": [
@@ -200,14 +206,16 @@ def _chat_body(prompt, source, max_tokens):
                 {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
             ],
         }
+        if effort != "off":
+            payload["reasoning_effort"] = effort
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except ValueError:
         pass
     raise ValueError("歌词包含无效字符。")
 
 
-def _completion(key, body, *, result="译文", task="翻译"):
-    choices = _request(key, body).get("choices")
+def _completion(key, body, *, result="译文", task="翻译", thinking=False):
+    choices = _request(key, body, thinking=thinking).get("choices")
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
         raise ValueError(f"DeepSeek 没有返回有效{result}。")
     choice = choices[0]
@@ -238,14 +246,15 @@ def classify_credits(key: str, rows: dict[int, str], metadata: dict) -> list[int
 
 
 def translate(key: str, rows: dict[int, str], metadata: dict[str, str], *,
-              feedback: str = "", previous: dict[int, str] | None = None, line=None) -> dict[int, str]:
+              feedback: str = "", previous: dict[int, str] | None = None, line=None,
+              effort: str = DEFAULT_EFFORT) -> dict[int, str]:
     """Keep source order and sparse cue indices even if the model reorders its JSON."""
     if not rows:
         return {}
     if any(type(i) is not int or i < 0 or not sendable(text) for i, text in rows.items()):
         raise ValueError("歌词行号无效或包含不宜发送的内容。")
-    body = _body(rows, metadata, feedback=feedback, previous=previous, line=line)
-    values = _completion(key, body)
+    body = _body(rows, metadata, feedback=feedback, previous=previous, line=line, effort=effort)
+    values = _completion(key, body, thinking=effort != "off")
     if values.keys() - {str(i) for i in rows} or any(not isinstance(v, str) for v in values.values()):
         raise ValueError("DeepSeek 译文与歌词行不匹配。")
     result = {}

@@ -124,7 +124,7 @@ function syncSmartMix() {
   const smooth = t => t * t * (3 - 2 * t);
   mix.amount = smooth(clamp(incoming.progress));
   const ink = 1 - .94 * smooth(clamp((incoming.progress - .36) / .64));
-  for (const el of $$('#focus h1, #focus .credit, #focus .format, #sleeve h1, #sleeve p, #deckTrack > span:last-child, #verses')) {
+  for (const el of $$('#focus h1, #focus .credit, #focus .format, .cueLink, #sleeve h1, #sleeve p, #sleeve .recordLabel, #deckTrack > span:last-child, #verses, .cueRail')) {
     el.classList.add('mixOutgoing');
     el.style.setProperty('--mix-opacity', ink);
   }
@@ -192,6 +192,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
   playingTime = s.position;
   stamp = now;
   track = remember(s.track);
+  Karaoke.sync(s, sameTrack);
   const handoff = syncSmartMix();
   if (s.lyricJob && !changed) showLyricProgress(s.lyricJob);
   if (heartChanged) showFavorite(track);
@@ -232,7 +233,7 @@ function applyStatus(s, revision = windowRevision, replaceQueue = false, activit
     updateButtons();
     canvasDirty = true;
     visual.settled = false;
-    $$('.indexRead').forEach((el) => (el.textContent = digits(s.index + 1) + ' / ' + digits(s.count)));
+    $$('.indexRead').forEach((el) => (el.textContent = track ? digits(s.index + 1) + ' / ' + digits(s.count) : ''));
     if (changed || orderChanged || prev?.count !== s.count || prev?.index !== s.index) {
       renderDeskQueue();
     }

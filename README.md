@@ -9,14 +9,22 @@
 <p align="center">
   <strong><a href="https://github.com/PorridgeX/OTORA/releases/latest/download/OTORA.exe">下载 Windows x64 单文件版</a></strong>
   &nbsp;·&nbsp; <a href="docs/models.md">离线模型包</a>
-  &nbsp;·&nbsp; <a href="CHANGELOG.md">v0.7.0 更新说明</a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md">v0.8.0 更新说明</a>
   &nbsp;·&nbsp; <a href="docs/guide.md">使用指南</a>
   &nbsp;·&nbsp; <a href="docs/story.md">从 SONORA 到 OTORA</a>
 </p>
 
-[![OTORA 深色播放台，正在播放《月に吠える》，下方是随心听、播放队列和整首歌的响度波形](docs/screenshots/player.jpg)](docs/screenshots/player.jpg)
+[![新版播放台正在播放《月に吠える》。左侧为曲绘、歌名和当前歌词，右侧为队列和随心听](docs/screenshots/player.jpg)](docs/screenshots/player.jpg)
 
-把音乐文件夹拖进 **OTORA**，就能离线听歌，无需注册。在「随心听」里挑一张熟悉的封面，右侧的点阵随音乐跳动，底部的波形显示整首歌的起伏。想重听那段安静的间奏？试着把进度拖到波形变细的地方。
+把音乐文件夹拖进 **OTORA**，就能离线听歌，无需注册。在宽屏播放台上，左侧曲绘下方会跟着唱到的那一句更新，右边能看到接下来要放的歌。点一下整片曲绘就能展开歌词。想回来时，点左上角的 **OTORA**。
+
+## 想自己唱这一段
+
+点歌词页上方的麦克风，切到[伴奏跟唱](docs/lyrics.md#伴奏跟唱)。拿不准第一句从哪儿进？把人声音量留在 **20%**，让原唱带着你唱。再点一次麦克风就能听回原曲，换歌也会恢复原唱。
+
+[![《春日影》的经典歌词页，伴奏跟唱面板保留 20% 原唱](docs/screenshots/karaoke.jpg)](docs/screenshots/karaoke.jpg)
+
+人声分离在本机完成，无需录音。装过英语识别包就能直接用，也可以只下载约 **23 MiB** 的分离模型。没有歌词的歌也能唱。
 
 ## 把鼓点放到整块屏幕上
 
@@ -47,6 +55,8 @@
 ## 只想改这一句
 
 歌里的 *home* 指的是故乡？在「歌词设置 → 重新翻译」里选中那一句，把这句话告诉 [DeepSeek](docs/lyrics.md#deepseek-翻译)。其他满意的译文原样保留，下次再听，直接读本机缓存。想给整首歌换种语气也可以。
+
+在「歌词设置 → 歌词翻译」里，可为 DeepSeek 选择即时、低、高或最高思考强度。各档单独缓存，切换后首次翻译可能产生新的 API 费用。
 
 ## 跟唱日语和英语歌曲
 
@@ -181,7 +191,7 @@
 
 最早的 SONORA 装在另一台电脑上。后来，一个源码压缩包把它带了过来。一首《世末歌者》、一份不会滚动的歌词，又让我们开始研究歌手究竟在哪儿换气。
 
-**[从头读《等下一句滚上来》](docs/story.md)**　·　**[接着读 0.7.0 的故事](docs/story.md#下一首还是原来的那首)**　·　[副屏上的那首歌](docs/story.md#副屏上的那首歌)
+**[从头读《等下一句滚上来》](docs/story.md)**　·　**[接着读 0.8.0 的故事](docs/story.md#留一点原唱)**　·　[副屏上的那首歌](docs/story.md#副屏上的那首歌)
 
 ## 开始使用
 

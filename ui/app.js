@@ -186,6 +186,7 @@ function setArtActivityLevel(level) {
   artHidden = hidden;
   if (hidden) artWatch.disconnect();
   else mountArts();
+  Artwork.syncPrint();
 }
 function mountArts(scope = document) {
   if (artHidden) return;
@@ -202,8 +203,8 @@ function applyArt(k, el) {
   el.artGeneration = artGeneration;
   const u = cachedArt(k);
   if (u) {
-    const current = el.querySelector(':scope > img');
-    if (!current) el.insertAdjacentHTML('beforeend', `<img src="${esc(u)}" draggable="false">`);
+    const current = el.querySelector(':scope > img:not(.printHD,.mixIncoming)');
+    if (!current) el.insertAdjacentHTML('afterbegin', `<img src="${esc(u)}" draggable="false">`);
     else if (current.getAttribute('src') !== u) current.src = u;
   }
   const scene = summary.scenes.indexOf(parseInt(k));
@@ -411,7 +412,8 @@ async function changeTrack(id, ready, localLyrics) {
   if (!full) matchLyricStyle();
   if (!full && view !== 'home') return;
   const mixed = !!$('#focus .mixOutgoing');
-  const previous = $('#backprint > .mixIncoming') || $('#backprint > :first-child');
+  const previous = $('#backprint > .mixIncoming') || $('#backprint > .printHD') || $('#backprint > :first-child');
+  previous?.classList.remove('printHD');
   const prints = full && $$('.listenPrint > .printSource:first-child', listening);
   const photo = flight?.effect.target || (full ? $('#sleeve .large') : $('.albumHero .large'));
   stopFlight();
@@ -429,8 +431,8 @@ async function changeTrack(id, ready, localLyrics) {
     dissolve(previous, $('#backprint'), 680);
     if (full) $$('.listenPrint', listening).forEach((holder, i) => dissolve(prints[i], holder, 680));
     dissolve(photo, cover, 460);
-    if (full) revealTrackInfo($('#sleeve h1'), $('#sleeve p'));
-    else if (mixed) revealTrackInfo($('#focus h1'), $('#focus .credit'), $('#focus .format'));
+    if (full) revealTrackInfo($('#sleeve h1'), $('#sleeve p'), $('#sleeve .recordLabel'));
+    else if (mixed) revealTrackInfo($('#focus h1'), $('#focus .credit'), $('#focus .format'), $('.cueLink'));
   }
 }
 const quality = (t) =>
@@ -763,9 +765,12 @@ function go(v, p = {}, push = true) {
     if (view !== v && track) toggleLyrics(true);
     return;
   }
-  // The lyrics overlay can also be opened on a library or playlist. Only
-  // remember it as the deck's subview when leaving the deck itself.
-  if (surface.className === 'home') {
+  // The logo always lands on the desk. The navigation tab can still
+  // restore a score the user left open when visiting the library.
+  if (v === 'desk') {
+    v = 'home';
+    homeLyrics = false;
+  } else if (surface.className === 'home') {
     homeLyrics = view === 'immersive' && !!track;
     if (v === 'home' && homeLyrics) return;
   }
@@ -785,7 +790,7 @@ function go(v, p = {}, push = true) {
     // The home player has no thumbnail. Mount the destination before measuring
     // the flight so a tab click can also shrink the sleeve into the footer.
     if (v !== 'home' && surface.className === 'home') deckTrack(false);
-    toggleLyrics(false, v !== 'home');
+    toggleLyrics(false, v !== 'home' || surface.className === 'home');
   }
   const previous = view, previousPage = page;
   const unchanged = v === view && JSON.stringify(p) === JSON.stringify(page);
@@ -910,17 +915,40 @@ let shelfJob = 0, deskQueueJob = 0,
   shelfTab = 'discover',
   shelfOpts = {},
   shelfData = [];
+const widePoster = matchMedia('(min-width: 940px) and (min-height: 620px) and (aspect-ratio >= 1/1)');
+function printTitle(title, format = esc) {
+  // Keep a trailing edition or credit readable, but give the song top billing.
+  const match = /^(.+?)(\s*(?:\([^()]+\)|（[^（）]+）|\[[^\[\]]+\]|【[^【】]+】))$/u.exec(title);
+  return match ? format(match[1]) + '<span class="edition">' + format(match[2]) + '</span>' : format(title);
+}
+// Follow the same clock as the lyric sheet without mounting its word renderer.
+function syncDeskCue(position) {
+  if (!widePoster.matches || !track) return;
+  const label = $('.cueLink strong', surface);
+  if (!label) return;
+  const time = position + (lyrics.offset || 0);
+  const row = lyrics.synced && lyrics.lines?.[cueIndex(lyrics.lines, time)];
+  const text = row?.text?.trim() || '展开歌词';
+  if (label.textContent === text) return;
+  if (label.textContent && canMove() && !scrub && !cfg.pureListening)
+    label.animate([{opacity:.12, translate:'0 5px'}, {opacity:1, translate:'0 0'}],
+      {duration:260, easing:'cubic-bezier(.2,.75,.2,1)'});
+  label.textContent = text;
+}
 function home(seq, keepShelf = false) {
   const t = track,
     empty = !t,
     hasMusic = summary.stats.tracks > 0;
-  const stage = `<div class="stage">
+  const stage = `<div class="stage"${t ? ' data-act="immersive"' : ''}>
   <div class="slope" aria-hidden="true"><div id="backprint" data-id="${t?.id || ''}"></div></div>
   <div id="press"><button class="albumHero" data-act="${t ? 'immersive' : 'import'}" aria-label="${t ? '展开歌词' : '导入音乐'}" title="${t ? '展开歌词 · L / F' : '导入音乐'}">${t ? img(t.id, 'large', true) : '<span class="art large emptyMark">' + icon('audio-lines', 96) + '</span>'}<i>${icon(t ? 'captions' : 'folder-open', 18)}</i></button></div>
+  ${t ? `<button class="cueLink" data-act="immersive" title="展开歌词 · L / F" aria-label="展开歌词">
+    <span>${icon('captions', 16)}歌词</span><strong></strong>${icon('arrow-right', 18)}
+  </button>` : ''}
   <canvas id="meter"></canvas>
   <section id="focus">
-    <div class="eyebrow"><i class="slashes"></i>NOW PLAYING<span></span><strong class="indexRead">${digits(state.index + 1)} / ${digits(state.count)}</strong></div>
-    <h1 title="${esc(t?.title)}"><b>${esc(t?.title || 'OTORA')}</b></h1>
+    <div class="eyebrow"><i class="slashes"></i>${t ? 'NOW PLAYING' : 'LOCAL MUSIC'}<span></span><strong class="indexRead">${t ? digits(state.index + 1) + ' / ' + digits(state.count) : ''}</strong></div>
+    <h1 title="${esc(t?.title || 'OTORA')}"><b>${printTitle(t?.title || 'OTORA')}</b></h1>
     ${
       empty
         ? '<div class="credit">' +
@@ -931,7 +959,6 @@ function home(seq, keepShelf = false) {
     }
     <div class="heroButtons">${empty ? (hasMusic ? label('library', 'library-big', '进入曲库', 'solid cut') + label('toggle', 'play', '播放全部') : label('import', 'folder-plus', '导入音乐', 'solid cut') + label('scenes', 'headphones', '声场测试')) : `<button class="heroPlay cut" data-act="toggle"></button>${btn('heart', 'heart', '我喜欢', 'nowlike boxed', 20)}${btn('trackMenu', 'ellipsis', '曲目选项', 'boxed', 22)}`}</div>
   </section>
-  <div class="frameTag">${icon('audio-lines', 17)}<span>${t ? esc(t.format) + ' &nbsp; ' + (t.channels === 2 ? 'STEREO' : t.channels === 1 ? 'MONO' : t.channels + ' CH') : 'LOCAL AUDIO'}</span></div>
  </div>
  `;
   const replace = keepShelf && $('.stage', surface);
@@ -959,6 +986,7 @@ function home(seq, keepShelf = false) {
     hero.style.setProperty('--el', (0.5 - y) * 8 + 'deg');
   };
   fitTitle();
+  syncDeskCue(currentTime());
   if (!replace) renderDeskQueue();
   if (!replace || shelfTab === 'recent') return renderShelf(seq);
 }
@@ -969,7 +997,9 @@ async function renderDeskQueue() {
   if (!box) return;
   const job = ++deskQueueJob;
   const { index, count } = state;
-  const rows = clamp(Math.round(box.clientHeight / 62), 3, 9);
+  const rows = widePoster.matches
+    ? clamp(Math.round(box.clientHeight / clamp(innerHeight * .084, 54, 106)), 3, 10)
+    : clamp(Math.round(box.clientHeight / 62), 3, 9);
   const offset = Math.max(0, Math.min(index, count - rows));
   const items = count > 1 ? (await api('queue', { offset, limit: rows })).items : track ? [track] : [];
   if (job !== deskQueueJob || !box.isConnected) return;
@@ -1006,7 +1036,8 @@ async function renderShelf(seq = viewSeq) {
   const grid = $('#picks');
   const gap = parseFloat(getComputedStyle(grid).columnGap);
   // Reserve the two lines under each square and fit whole covers at any aspect ratio.
-  const side = clamp(grid.clientHeight - 56, 112, 320);
+  const side = widePoster.matches ? Math.max(82, grid.clientHeight - clamp(innerWidth * .025, 47, 56))
+    : clamp(grid.clientHeight - 56, 112, 320);
   const n = Math.max(2, Math.ceil((grid.clientWidth + gap) / (side + gap)));
   const coverWidth = (grid.clientWidth + gap) / n - gap;
   const off = shelfPage * n;
@@ -1379,7 +1410,7 @@ function useAction(el, e) {
   const id = +el.closest('[data-id]')?.dataset.id;
   const t = tracks.get(id) || track;
   if (act === 'win') return windowAction(key);
-  if (['library', 'home', 'online', 'playlists', 'history', 'favorites', 'stats'].includes(act)) return go(act);
+  if (['library', 'home', 'desk', 'online', 'playlists', 'history', 'favorites', 'stats'].includes(act)) return go(act);
   if (track?.online && ['alignLyrics', 'heart', 'loadLrc'].includes(act))
     return notify('请先在「在线」页保存到音乐库');
   if (['next', 'previous', 'toggle'].includes(act)) return control(act);
@@ -1476,6 +1507,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape') {
     if (scrub) return cancelScrub();
+    if (Karaoke.dismiss(true)) return;
     if (!$('#menu').hidden) hide('#menu');
     else if (!$('#mask').hidden) {
       const back = $('#modal :is(#cueBack,#backToCues)');
@@ -1510,7 +1542,7 @@ document.addEventListener('keydown', (e) => {
     if (e.target === searchInput && e.key === 'Enter') applySearch();
     return;
   }
-  if (e.code === 'Space' && e.target.matches('[data-act="lyricArtist"]')) return;
+  if (e.code === 'Space' && e.target.closest('#karaokePanel button, [data-act=karaoke], [data-act=lyricArtist]')) return;
   if (e.code === 'Space' && e.target.closest('.online button')) return;
   if (
     e.target.matches('input:not([type=range]),textarea,select') ||
@@ -1561,6 +1593,7 @@ addEventListener('drop', (e) => {
 });
 addEventListener('resize', () => {
   releaseIntro?.();
+  stopTitleFlight();
   stopDeckShift();
   flight?.finish();
   indicate();
@@ -1570,11 +1603,12 @@ addEventListener('resize', () => {
     'resize',
     () => {
       fitTitle();
+      Artwork.syncPrint();
       if (surface.className === 'home') {
         renderShelf();
         renderDeskQueue();
       }
-      if (view === 'immersive') scrollLine(true);
+      if (view === 'immersive') reflowLyrics();
     },
     120,
   );
@@ -2037,6 +2071,8 @@ function frame(now) {
   )
     return;
   if (view === 'immersive' && $('#verses')) syncLines(position);
+  else if (view === 'home' && (canvasDirty || Math.floor(position * 12) !== Math.floor(prevTime * 12)))
+    syncDeskCue(position);
   if (!cfg.pureListening && (view === 'home' || view === 'immersive') &&
       (canvasDirty || clockRunning(state) || !visual.settled)) {
     audioPaint(now, position);
@@ -2140,7 +2176,7 @@ async function boot() {
   window.otoraDev = !!init.development;
   let restoreLyrics = false;
   if (window.otoraDev) {
-    $('.brand').title = 'OTORA 开发版 · F5 刷新界面';
+    $('.brand').title = '返回播放台 · 开发版 F5 刷新界面';
     try {
       const saved = JSON.parse(sessionStorage.getItem('dev-view'));
       sessionStorage.removeItem('dev-view');
@@ -2196,6 +2232,7 @@ async function boot() {
   document.fonts.ready.then(() => {
     indicate();
     fitTitle();
+    if (view === 'immersive') reflowLyrics();
     canvasDirty = true;
   });
   requestPaint(true);
@@ -2340,7 +2377,7 @@ function audioPaint(now, position) {
   ctx.setTransform(d, 0, 0, d, 0, 0);
   const levels = (visual.levels ??= new Float32Array(64));
   const live = clockRunning(state) && cfg.motion,
-    color = full || cfg.theme === 'dark' ? '#ffffff' : '#13191d';
+    color = full || widePoster.matches || cfg.theme === 'dark' ? '#ffffff' : '#13191d';
   const dt = clamp((now - (visual.last || now - 16)) * 0.001, 0.001, 0.12);
   const rise = cfg.motion ? 1 - Math.exp(-19 * dt) : 1,
     fall = cfg.motion ? 1 - Math.exp(-6 * dt) : 1;

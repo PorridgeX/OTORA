@@ -300,6 +300,14 @@ def _clean_float_input(frame):
             np.nan_to_num(pcm, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def _resampler(source_rate, rate, layout):
+    # Both stems must use the same filter phase and channel mapping.
+    options = None
+    if source_rate != rate:
+        options = {"filter_size": 192, "cutoff": 0.956, "kaiser_beta": 14, "tsf": "dblp"}
+    return av.AudioResampler(format="flt", layout=layout, rate=rate, threads=1, options=options)
+
+
 def _resample(frames, stream, start, session, layout):
     """Keep the filter phase and output frame clock anchored to media time."""
     rate = session.rate
@@ -327,12 +335,7 @@ def _resample(frames, stream, start, session, layout):
                     continue
             # Wide Kaiser FIR only when changing rate. Leave same-rate PCM
             # untouched and round to Float32 only at the output of the SRC.
-            options = None
-            if source_rate != rate:
-                options = {"filter_size": 192, "cutoff": 0.956, "kaiser_beta": 14, "tsf": "dblp"}
-            converter = av.AudioResampler(
-                format="flt", layout=layout, rate=rate, threads=1, options=options
-            )
+            converter = _resampler(source_rate, rate, layout)
             # An arbitrary packet boundary is rarely an integer output sample.
             # Start at the preceding common sample, e.g. 147:160 at 44.1→48k.
             prefix = cursor % (source_rate // math.gcd(source_rate, rate))
@@ -494,6 +497,8 @@ class _Track:
         self.intro = self.outro = None
         self.mix_plan = self.mix = None
         self.mixed_from = None
+        self.karaoke = None
+        self.vocal_cut = 0.
 
     @property
     def request(self):
@@ -582,6 +587,7 @@ class _Session:
         self.ended = self.cancelled = self.draining = False
         self.loading = True
         self.output_issue = ""
+        self.vocal_issue = ""
         self.wait_position = None
         self.refresh_output = False
         self.retry_delay = 0.0
@@ -649,6 +655,7 @@ class _Session:
         self.paused = True
 
     def resume(self):
+        self.vocal_issue = ""
         self.resuming = True
         n = self._transport_frames(self.settings.fadeInMs)
         # A pause release may have landed on the final mixed sample.
@@ -702,6 +709,56 @@ class _Session:
             if track.outro:
                 self._fade(out[::-1], max(0, total - end), track.outro)
 
+    def _sing(self, track, block, cfg):
+        """Subtract the matching stereo vocal stem before fades, mix and master gain."""
+        singing = track.karaoke
+        if singing is None:
+            return
+        target = 1. - singing.level / 100
+        if not target and not track.vocal_cut:
+            return
+        output, chunks = singing.cache
+        if output != (self.rate, self.channels, cfg.eq):
+            track.vocal_cut = 0.
+            return
+        cursor = round(track.start * self.rate) + track.consumed - len(block)
+        ramp = max(1, self.rate // 32)
+        for index, (second, voice) in enumerate(chunks):
+            offset = second * self.rate - cursor
+            # Include the extra tail only if the next chunk hasn't arrived.
+            end = offset + len(voice)
+            following = index + 1 < len(chunks)
+            if following:
+                end = min(end, chunks[index + 1][0] * self.rate - cursor)
+            stop = min(end, len(block))
+            for i in range(max(0, offset), stop, len(self.curve)):
+                out = block[i:min(stop, i + len(self.curve))]
+                count = len(out)
+                gain = self.curve[:count, 0]
+                start = track.vocal_cut
+                # The same slope also makes mid-ramp reversals continuous.
+                if abs(start - target) < 1e-7:
+                    gain.fill(target)
+                else:
+                    np.add(_FRAME_INDEX[:count, 0], 1., out=gain)
+                    gain *= (1 if target > start else -1) / ramp
+                    gain += start
+                    if target > start:
+                        np.minimum(gain, target, out=gain)
+                    else:
+                        np.maximum(gain, target, out=gain)
+                if not following and end - i - count < ramp:
+                    # A slow model must fade back to the untouched source, never stall playback.
+                    remaining = self.weights[:count, 0]
+                    np.subtract(end - i - 1, _FRAME_INDEX[:count, 0], out=remaining)
+                    remaining /= ramp
+                    np.minimum(gain, remaining, out=gain)
+                track.vocal_cut = float(gain[-1])
+                for ch in range(self.channels):
+                    cut = self.incoming[:count, ch]
+                    np.multiply(voice[i - offset:i - offset + count, ch], gain, out=cut)
+                    out[:, ch] -= cut
+
     def _scale(self, track, out, cfg):
         # Both settings and per-track ReplayGain are immutable. A change may
         # coincide with a tiny host packet or a split at a splice boundary.
@@ -731,8 +788,11 @@ class _Session:
             out *= self.last_gain
         return start
 
-    def _protect_solo(self, out, start):
-        if self.knee_change and start < len(_RAMP):
+    def _protect_solo(self, out, start, vocal_cut=0.):
+        # Removing a stem can expose peaks that cancelled in the original mix.
+        if vocal_cut:
+            self._protect(out)
+        elif self.knee_change and start < len(_RAMP):
             # When the gain ramp crosses unity, also ease the protection.
             if self.boosted:
                 self._protect(out, lead=start)
@@ -785,7 +845,7 @@ class _Session:
         self._scale(track, out, cfg)
 
     def _protect(self, out, lead=None, tail=None):
-        # Only boosted audio or overlapping songs need the soft knee.
+        # Only boosted, remixed or overlapping audio needs the soft knee.
         # Leave quieter samples alone and preserve stereo balance on peaks.
         for i in range(0, len(out), len(self.curve)):
             block = out[i:i + len(self.curve)]
@@ -896,6 +956,8 @@ class _Session:
             count = track.copy_into(piece)
             if count:
                 block = piece if count == len(piece) else piece[:count]
+                if track.karaoke is not None:
+                    self._sing(track, block, cfg)
                 if mix:
                     before = min(count, max(0, -offset))
                     if before:
@@ -904,7 +966,7 @@ class _Session:
                         self._blend(track, mix, offset + before, block[before:], cfg)
                     self._song_fade(track, block, cfg, mixing=True)
                     if before:
-                        self._protect_solo(block[:before], start)
+                        self._protect_solo(block[:before], start, track.vocal_cut)
                     if before < count:
                         remaining = mix.limit(self.rate) - offset - count
                         boosted = self.boosted
@@ -915,7 +977,7 @@ class _Session:
                 else:
                     start = self._scale(track, block, cfg)
                     self._song_fade(track, block, cfg)
-                    self._protect_solo(block, start)
+                    self._protect_solo(block, start, track.vocal_cut)
                 filled += count
             if releasing or self.paused or self.cancelled:
                 # Do not commit a prepared successor while pausing/skipping.
@@ -1206,6 +1268,8 @@ class Engine:
             if self._retiring is not old:
                 old.cancelled = True
         self._session = session
+        if old and old.current.karaoke and (not session or old.current.karaoke is not session.current.karaoke):
+            old.current.karaoke.disable()
         self._wake.set()
 
     def load(self, path: str, paused: bool = False, position: float = 0, gain_db: float = 0):
@@ -1259,6 +1323,8 @@ class Engine:
         if at is None:
             at = position
         new = _Track(track.path, track.gain_db, at, track.transitions)
+        if not (old.ended or old.error):
+            new.karaoke = track.karaoke
         new.next_request = track.next_request
         new.mix_plan = track.mix_plan
         new.slot = track.slot
@@ -1269,6 +1335,8 @@ class Engine:
         if paused is None:
             paused = old.paused
         self._publish(_Session(new, paused, self._settings))
+        if new.karaoke:
+            new.karaoke.reposition()
 
     def pause(self, paused: bool):
         with self._lock:
@@ -1305,6 +1373,26 @@ class Engine:
             self._publish(None)
         self._worker.join(timeout=2)
 
+    def set_vocals(self, path, level, pack, runtime=None):
+        """Follow the current occurrence through seeks without replacing the output stream."""
+        from .karaoke import Karaoke
+
+        if type(level) is not int or not 0 <= level <= 100:
+            raise ValueError("人声音量应在 0% 到 100% 之间")
+        with self._lock:
+            session = self._session
+            if not session or session.current.path != os.fsdecode(path):
+                raise ValueError("歌曲已切换，请重新选择")
+            if session.error or session.ended or session.draining:
+                raise ValueError("请重新播放歌曲后再开启伴奏跟唱")
+            track = session.current
+            if not track.karaoke:
+                if level == 100:
+                    return None
+                track.karaoke = Karaoke(lambda: self._session, pack, runtime)
+            track.karaoke.change(level)
+            return track.karaoke.status(session, track.position(session.rate))
+
     def configure(self, options: dict):
         with self._lock:
             before = self._settings
@@ -1312,6 +1400,10 @@ class Engine:
             if self._retiring:
                 self._retiring.settings = after
             if self._session:
+                if options.get("pureListening") and self._session.current.karaoke:
+                    self._session.current.karaoke.disable()
+                    self._session.current.karaoke = None
+                    self._session.current.vocal_cut = 0.
                 if before.device != after.device and not self._session.ended:
                     self._restart()
                 else:
@@ -1349,7 +1441,7 @@ class Engine:
                 fadingOut=fading,
                 loading=bool(session and session.loading),
                 ended=bool(session and session.ended),
-                error=(session.error or session.output_issue) if session else "",
+                error=(session.error or session.output_issue or session.vocal_issue) if session else "",
                 outputWaiting=bool(session and session.output_issue and not session.error),
                 sampleRate=session.rate if session else 0,
                 sourceRate=track.source_rate if track else 0,
@@ -1362,6 +1454,8 @@ class Engine:
                 underruns=session.underruns if session else 0,
             )
             mix = track.mix if track else None
+            if track and track.karaoke:
+                result["karaoke"] = track.karaoke.status(session, position)
             if mix and mix.valid(track) and position >= mix.plan.start:
                 result.update(_mixSlot=mix.request[1],
                               mixProgress=min(1., (position - mix.plan.start) * session.rate / len(mix.head)))
@@ -1518,6 +1612,11 @@ class Engine:
                             if (not initial.mix_plan and initial.produced - initial.consumed >= prime
                                     and initial.duration - initial.position(session.rate) > .35):
                                 break
+                        singing = initial.karaoke
+                        if singing and singing.level < 100:
+                            singing.prime(session)
+                            if initial.vocal_cut and not session.transport and not initial.consumed:
+                                session.recovery = 0
                         if session.cancelled or session.paused:
                             sink.close()
                             continue

@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "OTORA"
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 # Compatibility with the original Sonora profile and lock.
 LEGACY_NAME = "Sonora"
 

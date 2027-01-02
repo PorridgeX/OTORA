@@ -26,6 +26,7 @@ function syncRenderBudget() {
   const reduced = reduceGraphics();
   resetFrameClock();
   syncListeningMode();
+  Artwork.syncPrint();
   requestPaint(true);
   document.documentElement.classList.toggle('gpuLimited', reduced);
   if (titlePan) {

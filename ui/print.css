@@ -1,0 +1,508 @@
+/* The desk is the front of a record sleeve. Opening it leaves the print on
+   the left and reveals the lyric sheet. Compact windows keep the small jacket. */
+.cueLink, .recordLabel, .cueRail { display: none; }
+
+@media (min-width: 940px) and (min-height: 620px) and (aspect-ratio >= 1/1) {
+  #screen {
+    --tray: clamp(348px, 34vw, 74vh);
+    --trim: 45.6vw;
+    --lean: 9.8vw;
+    --cut: polygon(0 0, 100% 0, calc(100% - var(--lean)) 100%, 0 100%);
+  }
+  #surface.home {
+    --inset: clamp(32px, 3.6vw, 90px);
+    --bottom: clamp(50px, 8.4vh, 90px);
+    --disc: clamp(78px, min(9.2vw, 17vh), 200px);
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr) var(--tray);
+  }
+  #surface.home .stage {
+    border: 0;
+    color: white;
+  }
+  /* Park the entire diagonal beyond the right edge of the closed sleeve.
+     Both ends travel the same distance, even during a reversal. */
+  #surface.home .stage .slope {
+    width: calc(100% + var(--lean));
+    clip-path: var(--cut);
+  }
+  /* The two copies have the same crop at every point in the dissolve.
+     Never transform the text or the actual cover-flight destination. */
+  #screen[data-joined] #surface.home .stage .slope,
+  #screen[data-joined] #listening .scorePaper .slope,
+  #screen[data-joined] #listening .scorePaper::before,
+  #screen[data-joined] #listening .scorePaper::after {
+    transition: width .445s cubic-bezier(.24,.73,.19,1);
+  }
+  #screen[data-joined] #surface.home[inert] .stage .slope {
+    width: var(--trim);
+  }
+  /* A preloaded score already has a computed width before the first click. */
+  #screen:is(.home,[data-joined]) #listening[inert]:not(.ambientLyrics) .scorePaper .slope,
+  #screen:is(.home,[data-joined]) #listening[inert] .scorePaper::before,
+  #screen:is(.home,[data-joined]) #listening[inert] .scorePaper::after {
+    width: calc(100% - var(--tray) + var(--lean));
+  }
+  #screen[data-joined] #surface.home .stage :is(#meter, #press, .cueLink) {
+    transition: opacity .21s .12s;
+  }
+  #screen[data-joined] #surface.home[inert] .stage :is(#meter, #press, .cueLink) {
+    opacity: 0;
+    transition: opacity .12s;
+  }
+  /* Keep the queue edge stationary. Only the ink and artwork are clipped,
+     so the lyric paper can still fade across the whole window. */
+  #screen[data-joined] #surface.home .shelf { translate: none; }
+  #screen[data-joined] #listening:not(.ambientLyrics) .scorePaper {
+    clip-path: inset(0 var(--tray) 0 0);
+    background: transparent;
+  }
+  /* Follow the diagonal all the way behind the queue. Let the outer clips
+     hide the overhang instead of stopping the photograph at the queue edge. */
+  #backprint, #listening .scorePaper .listenPrint { width: 100%; }
+  .stage #backprint > *, .scorePaper .listenPrint .printSource.art {
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-position: 50% 46%;
+    filter: none;
+  }
+  .scorePaper .printSource.art { background: transparent; }
+  .scorePaper .printSource.art img { object-position: 50% 46%; }
+  .stage .slope, .scorePaper .slope {
+    background:
+      radial-gradient(ellipse at 72% 35%, color-mix(in srgb, var(--signal) 40%, #191b1d), transparent 60%),
+      repeating-linear-gradient(110deg, #fff1 0 1px, transparent 1px 1vw), #151a20;
+  }
+  #screen :is(.stage, .scorePaper) .slope::before {
+    width: 100%;
+    background:
+      linear-gradient(91deg, #05080e73, transparent 75%),
+      linear-gradient(180deg, #090c1266, transparent 25%, #07091112 34%, #070910d9 87%, #07090efd);
+  }
+  #screen :is(.stage, .scorePaper) .slope::after {
+    width: 100%;
+    background: radial-gradient(circle, #070810c7 19%, transparent 26%) 0 0 / 4px 4px;
+    mask-image: linear-gradient(35deg, #000 4%, #0006 34%, transparent 52%);
+  }
+  #screen .stage::before, #screen .stage::after { content: none; }
+  #surface .stage #meter {
+    height: 47%;
+    width: 18%;
+    top: 22%;
+    right: 2%;
+    opacity: .85;
+    filter: drop-shadow(0 1px 2px #0005);
+  }
+
+  /* Masthead and colophon share a baseline with the record on the right. */
+  .stage #focus {
+    inset: 0;
+    width: auto;
+    transform: none;
+    padding: 0 var(--inset) calc(var(--bottom) + 3.7vh);
+    justify-content: flex-end;
+    pointer-events: none;
+  }
+  #focus > * { pointer-events: auto; }
+  #focus .eyebrow {
+    position: absolute;
+    top: 6.4%;
+    left: var(--inset);
+    line-height: 1;
+    font-size: clamp(11px, 1vw, 18px);
+    letter-spacing: .16em;
+    font-weight: 850;
+    gap: 1em;
+    color: white;
+    text-shadow: 0 1px 5px #000c;
+  }
+  #focus .eyebrow .slashes { width: 1.65em; height: 1.2em; background-size: 100%; color: var(--signal); }
+  #focus .eyebrow span { width: 4em; opacity: .8; }
+  #focus .indexRead { font-size: .96em; letter-spacing: .07em; color: #fff; }
+  .stage #focus h1 {
+    width: 98%;
+    margin: auto 0 0;
+    pointer-events: none;
+    line-height: 1.25;
+    filter: drop-shadow(0 .14em .15em #02040644);
+  }
+  .stage #focus h1 b {
+    padding: .02em .1em .09em 0;
+    font-weight: 900;
+    font-size: clamp(62px, min(7.85vw, 13.7vh), 210px);
+    letter-spacing: -.045em;
+    pointer-events: auto;
+    text-shadow: .027em .035em color-mix(in srgb, #060812 88%, var(--signal));
+  }
+  .stage #focus .edition, #listening:not(.ambientLyrics) #sleeve .edition, .titleTransfer .edition {
+    font-weight: 650;
+    letter-spacing: -.015em;
+    font-size: max(16px, .48em);
+    padding-left: .24em;
+  }
+  .stage #focus h1 b::after, .titleTransfer b > i {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    width: 73%;
+    right: 0;
+    bottom: .13em;
+    height: .27em;
+    opacity: 1;
+    background: linear-gradient(90deg, var(--signal) 91%, transparent 91% 92%, var(--signal) 92% 95%,
+      transparent 95% 96%, var(--signal) 96% 97%, transparent 97% 98%, var(--signal) 98%);
+    clip-path: polygon(.14em 0, 100% 0, calc(100% - .14em) 100%, 0 100%);
+  }
+  #screen[data-joined] #surface.home #focus,
+  #screen[data-joined] #listening:not(.ambientLyrics) #sleeve h1 { translate: none; }
+  #screen[data-joined] #listening:not(.ambientLyrics) #sleeve h1 { transition: none; }
+  .stage #focus .credit, .stage #focus .format {
+    max-width: calc(100% - var(--disc) * 1.55);
+    text-shadow: 0 1px 5px #0008;
+  }
+  #focus .credit {
+    width: 100%;
+    font-size: clamp(17px, min(1.72vw, 3.2vh), 38px);
+    line-height: 1.45;
+    letter-spacing: .01em;
+  }
+  #focus .credit button:first-child { font-weight: 800; }
+  #focus .credit em { color: var(--signal); font-weight: 800; opacity: 1; }
+  #focus .credit button:last-child { font-size: .74em; color: #ffffffe0; }
+  #focus .format { color: #ffffffd9; font-size: clamp(12px, .93vw, 17px); margin-top: .78em; }
+  #focus .format:hover { color: var(--signal); }
+  .stage .format span { background: white; color: #101214; font-size: .91em; }
+  .stage .heroButtons {
+    margin-top: 3.1vh;
+    --h: clamp(40px, 5.7vh, 68px);
+    gap: clamp(8px, .85vw, 16px);
+  }
+  .stage .heroPlay {
+    width: clamp(155px, 14vw, 250px);
+    font-size: clamp(14px, 1.1vw, 21px);
+    background: var(--signal);
+    color: #131619;
+  }
+  .stage .heroPlay svg:last-child { color: inherit; }
+  .stage .heroButtons .boxed { background: #0d101650; border: 1px solid #ffffff87; }
+  .stage .heroButtons > button:hover { color: #12151c; background: white; border-color: white; }
+  .stage .heroButtons .liked { color: #ff9387; }
+  .stage .cueLink {
+    position: absolute;
+    bottom: 0;
+    left: var(--inset);
+    right: var(--inset);
+    height: var(--bottom);
+    display: flex;
+    gap: 1.15em;
+    font-size: clamp(14px, 1.18vw, 22px);
+    justify-content: start;
+    border-top: 1px solid #ffffff52;
+    transition: color .22s, border-color .22s;
+  }
+  .cueLink span {
+    display: flex;
+    gap: .6em;
+    align-items: center;
+    flex-shrink: 0;
+    color: var(--signal);
+    font-size: .82em;
+    font-weight: 700;
+  }
+  .cueLink strong {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-weight: 600;
+    line-height: 1.6;
+  }
+  .cueLink > svg { margin-left: auto; flex-shrink: 0; transition: translate .3s var(--ease); }
+  .cueLink:hover { color: var(--signal); border-color: var(--signal); }
+  .cueLink:hover > svg { translate: 4px 0; }
+
+  /* The whole, uncropped jacket doubles as the cover-flight target. */
+  .stage #press {
+    top: auto;
+    left: auto;
+    right: calc(var(--inset) + .33 * var(--disc));
+    bottom: calc(var(--bottom) + 3.7vh);
+    width: var(--disc);
+    height: var(--disc);
+    isolation: isolate;
+  }
+  #press .albumHero { width: 100%; }
+  #press .albumHero::before, #press .albumHero::after,
+  #listening:not(.ambientLyrics) #sleeve .seat::before, #listening:not(.ambientLyrics) #sleeve .seat::after {
+    content: none;
+  }
+  .stage #press::before {
+    content: '';
+    position: absolute;
+    inset: 2% -33% 2% 37%;
+    background:
+      radial-gradient(circle, #0c0e13 3%, var(--signal) 3.5% 31%, transparent 31.5%),
+      repeating-radial-gradient(circle, #fff2 0 .6px, transparent .7px 3px),
+      conic-gradient(from 15deg, #101114, #46474a 11%, #0c0d0e 26% 48%, #4a4b4e 63%, #0c0d0e 75% 92%, #101114);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px #ffffff57, 0 6px 14px #0005;
+    transition: translate .44s var(--ease);
+  }
+  #press:has(.albumHero:hover)::before { translate: 10%; }
+
+  /* Right rail. Size the strip from the available width so that the
+     queue keeps a useful number of rows even on a short wide window. */
+  .home .shelf {
+    min-width: 0;
+    grid-template: minmax(0, 1fr) clamp(172px, min(16.8vw, 30vh), 350px) / minmax(0, 1fr);
+    padding: clamp(14px, 2.9vh, 46px) clamp(16px, 2vw, 54px);
+    gap: clamp(13px, 2.6vh, 48px);
+    position: relative;
+  }
+  .home .deskQueue {
+    grid-row: 1;
+    border: 0;
+    padding: 0;
+  }
+  .home .discovery { padding: 0; }
+  .home :is(.queueHeading,.shelfHeader) {
+    gap: clamp(5px, .55vw, 13px);
+    height: clamp(31px, 4vh, 56px);
+    margin-bottom: clamp(8px, 1.5vh, 25px);
+  }
+  .home .queueHeading h2 {
+    font-size: clamp(18px, 1.51vw, 32px);
+    font-weight: 840;
+    gap: .6em;
+  }
+  .home .queueHeading h2 svg { display: none; }
+  .home .queueHeading h2::before {
+    content: '';
+    width: .33em;
+    height: .95em;
+    background: var(--ink);
+    transform: skewX(-22deg);
+    box-shadow: .47em 0 var(--signal);
+    margin: 0 .32em 0 .22em;
+  }
+  .home .queueHeading .spacer { height: 1px; align-self: center; background: var(--border); margin-inline: .65em; }
+  .home .deskRow {
+    font-size: clamp(12px, .9vw, 17px);
+    gap: .9em;
+    padding: 0 1em 0 .6em;
+    border: 0;
+    transition: background-color .18s;
+  }
+  .home .deskRow:not(.current) + .deskRow:not(.current) { border-top: 1px solid var(--border); }
+  .home .deskRow .qinfo { font-size: clamp(13px, min(1.11vw, 2.1vh), 23px); line-height: 1.42; }
+  .home .deskRow small { font-size: max(12px, .82em); color: var(--sub); }
+  .home .deskRow .art { height: 72%; max-height: 90px; }
+  .home .deskRow.current {
+    color: #151719;
+    background: var(--signal);
+    box-shadow: none;
+    clip-path: polygon(0 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%);
+  }
+  .home .current :is(.qinfo, .levels, small) { color: inherit; }
+  .home .deskRow.current:hover { background: color-mix(in srgb, var(--signal) 75%, white); }
+  .home .shelfHeader { font-size: clamp(14px, 1.16vw, 24px); }
+  .home .shelfHeader button:not(.mini) { gap: .4em; margin-right: .48em; }
+  .home .shelfHeader .mini { border: 0; }
+  .home #picks { column-gap: clamp(10px, 1vw, 22px); container-type: size; align-content: start; }
+  .home .pick { min-width: 0; gap: .42em; }
+  .home .jacket { max-width: calc(100cqh - clamp(47px, 2.5vw, 56px)); }
+  .home .pick small { font-size: clamp(11px, .83vw, 15px); margin: 1px 0 0; }
+  .home .pick small b { display: none; }
+  .home .pick strong { font-size: clamp(13px, .99vw, 19px); }
+  .home .jacket time {
+    bottom: 0;
+    right: 0;
+    font-size: clamp(10px, .8vw, 14px);
+    padding: 3px 6px 3px 12px;
+    clip-path: polygon(7px 0,100% 0,100% 100%,0 100%);
+  }
+  @media (width < 1100px), (height < 700px) {
+    .home .shelf { padding: 13px 17px; }
+    .home .shelfHeader button:first-child svg { display: none; }
+    .home .deskRow { gap: .65em; padding-left: .25em; }
+    .home .shelfHeader .mini { min-width: 25px; width: 25px; }
+  }
+
+  /* An open jacket. The paper edge and the projected lyric lines have
+     exactly the same 9.8vw drop. Neither the column nor the ink is skewed. */
+  #listening:not(.ambientLyrics) {
+    --page-x: 49vw;
+    --rail: clamp(28px, 2.5vw, 60px);
+  }
+  #surface.home .stage, #listening .scorePaper, #screen[data-joined] #listening:not(.ambientLyrics) {
+    background:
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0/5vw 5vw,
+      linear-gradient(var(--grid) 1px, transparent 1px) 0 50%/5vw 5vw, var(--score-paper);
+  }
+  #screen #listening:is(:not(.ambientLyrics),.skinMotion) .scorePaper .slope {
+    width: var(--trim);
+    clip-path: var(--cut);
+  }
+  #screen #listening .scorePaper::before, #screen #listening .scorePaper::after {
+    width: var(--trim);
+    clip-path: var(--cut);
+    background: var(--signal);
+    left: .7vw;
+  }
+  #screen #listening .scorePaper::after {
+    z-index: -3;
+    left: calc(.7vw + 2px);
+    opacity: 1;
+    background: var(--ink);
+  }
+  #screen #listening .scorePaper .slope::before {
+    background: linear-gradient(180deg, #090a0d6b, transparent 23%, transparent 40%, #070a11dc 73%, #090b10 100%);
+  }
+  .scorePaper #field {
+    width: 80%;
+    height: 19%;
+    opacity: .9;
+  }
+  #listening:not(.ambientLyrics) #sleeve {
+    --sleeve-size: min(6.5vw, 13cqh);
+    left: 3.6vw;
+    width: 31.4vw;
+    transform: none;
+    top: auto;
+    bottom: 12%;
+  }
+  #listening:not(.ambientLyrics) #sleeve .seat {
+    position: absolute;
+    bottom: 0;
+    width: var(--sleeve-size);
+    background: #ffffff15;
+  }
+  #listening:not(.ambientLyrics) #sleeve .seat::after {
+    content: '';
+    inset: 0;
+    background: #fff2;
+    transform: none;
+    opacity: 0;
+    transition: opacity .25s;
+  }
+  #listening:not(.ambientLyrics) #sleeve .seat:hover::after { opacity: 1; }
+  #listening:not(.ambientLyrics) #sleeve h1 {
+    font-weight: 900;
+    font-size: clamp(27px, min(3.62vw, 7cqh), 94px);
+    letter-spacing: -.035em;
+    text-shadow: .025em .036em #090c13, 0 3px 8px #0c10163b;
+    margin: 0 0 .5em;
+    line-height: 1.28;
+  }
+  #listening:not(.ambientLyrics) #sleeve p {
+    --space: calc(var(--sleeve-size) + 1.45vw);
+    margin: 0 0 0 var(--space);
+    font-size: clamp(15px, min(1.45vw, 3cqh), 34px);
+    min-height: calc(.68 * var(--sleeve-size));
+    align-content: flex-end;
+    padding-bottom: .12em;
+    color: var(--signal);
+    font-weight: 790;
+  }
+  #listening:not(.ambientLyrics) #sleeve p:not(:has(+ .recordLabel)) {
+    min-height: var(--sleeve-size);
+    align-content: center;
+  }
+  #listening:not(.ambientLyrics) #sleeve .recordLabel {
+    height: calc(.32 * var(--sleeve-size));
+    margin-left: calc(var(--sleeve-size) + 1.45vw);
+    max-width: calc(100% - var(--sleeve-size) - 1.45vw);
+    display: flex;
+    justify-content: start;
+    font-size: clamp(12px, min(1.08vw, 2.5cqh), 24px);
+    font-weight: 600;
+    gap: .55em;
+    color: #ffffffe6;
+  }
+  #sleeve .recordLabel span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #sleeve .recordLabel:hover span { text-decoration: underline; text-underline-offset: .22em; }
+  #listening:not(.ambientLyrics) #verses.timed { padding-right: 5.9vw; }
+  #listening:not(.ambientLyrics) #verses.timed:not(.calibrating) ~ .cueRail:not([hidden]) {
+    display: block;
+    position: absolute;
+    top: calc(var(--head) + 4%);
+    bottom: 10%;
+    right: calc(var(--gutter) * .27);
+    width: calc(var(--gutter) * .62);
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .cueRail svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    opacity: .28;
+    transition: opacity .24s;
+  }
+  .cueRail i {
+    position: absolute;
+    right: 0;
+    width: 88%;
+    height: 3px;
+    margin-top: -1px;
+    transform: skew(-20deg);
+    background: var(--ink);
+    border-left: .55em solid var(--signal);
+    transition: top .36s var(--ease);
+  }
+  .cueRail span {
+    position: absolute;
+    right: 100%;
+    display: flex;
+    align-items: center;
+    gap: .8em;
+    font-size: clamp(12px, 1vw, 20px);
+    white-space: nowrap;
+    padding: .62em 1.1em;
+    background: #151719;
+    color: white;
+    clip-path: polygon(0 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%);
+    opacity: 0;
+    translate: 5px -50%;
+    transition: opacity .16s, translate .2s var(--ease);
+    pointer-events: none;
+  }
+  .cueRail b { max-width: 34vw; overflow: hidden; text-overflow: ellipsis; }
+  .cueRail time { color: var(--signal); font-weight: 700; }
+  .cueRail:is(:hover,:focus-visible) :is(svg,span) { opacity: 1; }
+  .cueRail:is(:hover,:focus-visible) span { translate: 0 -50%; }
+  #listening:not(.ambientLyrics) #listenTools { left: 3.6vw; }
+  #listening:not(.ambientLyrics) #listenTools :is(.lyricActions,.lyricModes, .collapse,.lyricLock) {
+    background: #11141ad9;
+    border-color: #ffffff4f;
+  }
+  #listening:not(.ambientLyrics) #listenTools .collapse:hover { background: var(--signal); }
+  #listening:not(.ambientLyrics) #verses .original::before {
+    width: .18em;
+    right: calc(100% + var(--rail) * .45);
+    box-shadow: -.14em 0 0 var(--ink);
+  }
+}
+
+/* The shared title lives above both fading pages, outside the lyric scroller. */
+#screen:has(> .titleTransfer) :is(#focus, #sleeve) h1 { visibility: hidden; }
+.titleTransfer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  isolation: isolate;
+}
+.titleTransfer > * {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  color: white;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  -webkit-box-orient: vertical;
+  mix-blend-mode: plus-lighter;
+}
+.titleTransfer > b { filter: drop-shadow(0 .14em .15em #02040644); }

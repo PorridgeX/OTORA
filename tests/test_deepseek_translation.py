@@ -26,7 +26,7 @@ class DeepSeekTests(unittest.TestCase):
     def request(self, method, path):
         self.https.assert_called_once()
         self.assertEqual(self.https.call_args.args, ("api.deepseek.com",))
-        self.assertTrue(0 < self.https.call_args.kwargs["timeout"] <= 60)
+        self.assertTrue(0 < self.https.call_args.kwargs["timeout"] <= 180)
         self.connection.request.assert_called_once()
         args, kwargs = self.connection.request.call_args
         self.assertEqual(args, (method, path))
@@ -54,7 +54,8 @@ class DeepSeekTests(unittest.TestCase):
         self.assertNotIn(_KEY.encode(), body)
         payload = json.loads(body)
         self.assertEqual(payload["model"], "deepseek-flash")
-        self.assertEqual(payload["thinking"], {"type": "disabled"})
+        self.assertEqual(payload["thinking"], {"type": "enabled"})
+        self.assertEqual(payload["reasoning_effort"], "high")
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         prompt, message = payload["messages"]
         self.assertEqual(prompt["role"], "system")
@@ -64,6 +65,28 @@ class DeepSeekTests(unittest.TestCase):
         data = json.loads(message["content"])
         self.assertEqual(data["metadata"], {"title": 'Song "A"', "artist": "夜", "album": "Blue"})
         self.assertEqual(list(data["lines"].items()), [(str(i), text) for i, text in rows.items()])
+
+    def test_efforts_affect_completion_budget_and_keep_only_final_content(self):
+        for effort in ("off", "low", "high", "max"):
+            with self.subTest(effort=effort):
+                self.https.reset_mock()
+                self.reply({"choices": [{"finish_reason": "stop", "message": {
+                    "reasoning_content": "discard", "content": '{"0":"早晨"}'}}]})
+                self.assertEqual(client.translate(_KEY, {0: "Morning"}, {}, line=0, effort=effort), {0: "早晨"})
+                payload = json.loads(self.request("POST", "/chat/completions"))
+                self.assertEqual(self.https.call_args.kwargs["timeout"], 60 if effort == "off" else 180)
+                if effort == "off":
+                    self.assertEqual(payload["thinking"], {"type": "disabled"})
+                    self.assertNotIn("reasoning_effort", payload)
+                    self.assertEqual(payload["max_tokens"], 8192)
+                else:
+                    self.assertEqual(payload["thinking"], {"type": "enabled"})
+                    self.assertEqual(payload["reasoning_effort"], effort)
+                    self.assertGreater(payload["max_tokens"], 8192)
+        self.https.reset_mock()
+        with self.assertRaisesRegex(ValueError, "思考强度"):
+            client.translate(_KEY, {0: "Morning"}, {}, effort="unknown")
+        self.https.assert_not_called()
 
     def test_targeted_revision_keeps_context_and_requests_the_original_row_number(self):
         rows = {0: "Evening light", 7: "Cool air"}

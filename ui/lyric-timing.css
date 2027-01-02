@@ -118,13 +118,14 @@ button.cueSetting:enabled:hover > svg:last-child { transform: translateX(3px); }
 #deepseekStatus.deepseekSong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #deepseekStatus.invalid { color: #b4332c; }
 [data-theme=dark] #deepseekStatus.invalid { color: #ff998f; }
-#deepseekAdvice label {
+#deepseekAdvice label, #cueDeepseek label[for=deepseekEffort] {
   display: flex;
   justify-content: space-between;
   align-items: center;
   margin: 12px 0 6px;
   font-size: 12px;
 }
+#deepseekEffort { width: 46%; height: 34px; padding-block: 0; }
 #deepseekLine { flex: 1; width: 0; height: 32px; padding-block: 0; text-overflow: ellipsis; }
 #deepseekCount { color: var(--sub); }
 #deepseekFeedback {

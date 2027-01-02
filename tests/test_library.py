@@ -507,6 +507,22 @@ class LibraryTests(unittest.TestCase):
         self.assertNotEqual(self.db.cover(2), second)
         self.assertIsNone(self.db.cover(99))
 
+    def test_desk_poster_only_upgrades_a_single_current_cover(self):
+        self.db.scan([self.music])
+        api = DesktopAPI.__new__(DesktopAPI)
+        api._lib = self.db
+        api._player = SimpleNamespace(settings={}, cur={"id": 1})
+        request = {"ids": [1], "big": True, "poster": True}
+        small = Path(self.db.cover(1, 760)).as_uri()
+        self.assertEqual(api._browse("covers", None, request)[1], Path(self.db.cover(1, poster=True)).as_uri())
+        self.assertEqual(api._browse("covers", None, dict(request, ids=[1, 2]))[1], small)
+        api._player.settings.update(pureListening=True)
+        self.assertEqual(api._browse("covers", None, request)[1], small)
+        api._player.settings.update(pureListening=False)
+        for current in (None, {"id": 2}):
+            api._player.cur = current
+            self.assertEqual(api._browse("covers", None, request)[1], small)
+
     def test_glass_poster_preserves_source_pixels_when_enabled(self):
         self.db.scan([self.music])
         # Thin colour transitions show JPEG chroma subsampling most clearly.

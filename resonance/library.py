@@ -1422,8 +1422,7 @@ class Library:
             with self._preview_lock:
                 preview = self._previews.get(int(id))
             return preview[1] if preview else None
-        # A square cover fills about 1.15 screen heights on the glass layer.
-        # Keep a separate, lossless rendition for that layer only.
+        # Full-bleed artwork shares one lossless cache across player styles.
         size = 3072 if poster else max(32, min(2048, int(size)))
         with self._db() as db:
             row = db.execute("SELECT path,mtime,size FROM tracks WHERE id=?", (int(id),)).fetchone()

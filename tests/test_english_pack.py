@@ -67,6 +67,30 @@ class EnglishPackTests(unittest.TestCase):
             call(en._VOCALS + "urktv-sep-fast-v2.onnx?download=true", timeout=25),
         ])
 
+    def test_karaoke_can_install_only_the_separator(self):
+        solo = self.pack.vocals
+        self.network.return_value.open.side_effect = lambda *a, **k: io.BytesIO(_VOCALS)
+        self.assertTrue(solo.install()["busy"])
+        deadline = time.monotonic() + 3
+        while solo.status()["busy"] and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertEqual(solo.files()[0].read_bytes(), _VOCALS)
+        self.assertFalse(self.pack.status()["installed"])
+        self.assertTrue(en.EnglishPack(self.home).vocals.status()["installed"])
+        self.network.return_value.open.assert_called_once_with(
+            en._VOCALS + "urktv-sep-fast-v2.onnx?download=true", timeout=25)
+
+    def test_karaoke_reuses_english_model_and_checks_its_digest(self):
+        self.install()
+        solo = self.pack.vocals
+        self.network.reset_mock()
+        self.assertTrue(solo.install()["installed"])
+        self.network.return_value.open.assert_not_called()
+        self.assertEqual(solo.files(), self.pack.files()[2:])
+        solo.files()[0].write_bytes(_VOCALS[::-1])
+        self.assertIsNone(solo.files())
+        self.assertFalse(solo.status()["installed"])
+
     def test_bad_files_and_local_repair(self):
         for change in ({"graph": _GRAPH[::-1]}, {"vocab": _VOCAB[:-1]}, {"vocab": _VOCAB[::-1]},
                        {"vocals": _VOCALS[::-1]}, {"vocals": _VOCALS + b"!"}):

@@ -397,10 +397,8 @@ function refreshAnnotations(forceTranslations = false) {
   el.readingMode = mode;
   el.readingData = data;
   el.translationMode = cfg.translations;
-  if (lyrics.synced) {
-    syncLines(currentTime(), true);
-    if (!browsingLyrics) scrollLine(true);
-  }
+  if (lyrics.synced) syncLines(currentTime(), true);
   restore?.();
+  reflowLyrics();
   if (before) moveAnnotations(before, annotationFrames(el));
 }

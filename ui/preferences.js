@@ -74,8 +74,10 @@ function bindLyricPreferences(panel) {
     const restore = reflow && rememberReadingPosition();
     Object.assign(cfg, values);
     syncLyricTypography();
-    if (restore) restore();
-    else if (reflow && !browsingLyrics) scrollLine(true);
+    if (reflow) {
+      restore?.();
+      reflowLyrics();
+    }
   };
   populate();
   appearance.oninput = ({target}) => {
@@ -172,7 +174,7 @@ function generalPreferences() {
   <small class="lyricPolicy">开发中 · GPU 占用较高。用高清曲绘、折射与动态高光呈现歌词。</small>
   ${toggle('labPulse', 'PULSE 脉冲')}
   <small class="lyricPolicy">开发中 · CPU 和 GPU 占用较高。离线分析鼓点，驱动实时光影。可在「外观设置」单独调节底鼓与军鼓。</small>
-  <small class="version">OTORA　/　0.7.0　 ·　 音乐播放器</small>`;
+  <small class="version">OTORA　/　0.8.0　 ·　 音乐播放器</small>`;
 }
 
 function playbackPreferences() {
@@ -410,7 +412,10 @@ function bindVisualPreferences(panel) {
     if (el.name === 'coverAccent')
       el.form.elements.accent.previousElementSibling.textContent = accentLabel(el.checked);
     if (el.name === 'density') draw();
-    if (el.name === 'font') fitTitle();
+    if (el.name === 'font') {
+      fitTitle();
+      if (view === 'immersive') reflowLyrics();
+    }
     if (el.name === 'spectrum') syncSpectrum();
     if (['motion', 'ambientDimming', 'spectrum'].includes(el.name)) {
       syncAmbientShade(lightCanvas, visual.light?.rest || 0);

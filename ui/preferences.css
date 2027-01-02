@@ -14,6 +14,8 @@
     --panel-width: min(100vw - 24px, clamp(375px, 42vw, 435px));
     position: fixed;
     position-anchor: --lyric-options;
+    /* The clamped panel must stay clickable if a resize clips its anchor. */
+    position-visibility: always;
     margin: 0;
     width: var(--panel-width);
     left: clamp(12px, anchor(right) - var(--panel-width), 100vw - var(--panel-width) - 12px);

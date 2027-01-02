@@ -35,6 +35,16 @@ async function translationAction(op, params) {
   if (response.error) throw Error(response.error);
   return response.data;
 }
+async function updateDeepseekEffort(effort) {
+  const result = await translationAction('config', {deepseekEffort:effort});
+  if (result?.deepseekEffort !== effort) throw Error('未能保存翻译思考强度，请重启播放器后重试。');
+  cfg.deepseekEffort = effort;
+  if (cloudEnabled()) {
+    // Keep the previous text legible until the new cache lookup or request finishes.
+    requestLocalTranslations();
+    syncTranslationProgress();
+  }
+}
 async function updateDeepseek(action, key) {
   const result = await translationAction('translationKey', action === 'save' ? {action,key} : {action});
   if (!result) throw Error('请重启播放器以更新翻译功能。');
@@ -77,7 +87,7 @@ async function retranslateLyrics(feedback, line) {
   }
 }
 function translationContext() {
-  return cloudEnabled() ? JSON.stringify([track?.title, track?.artist, track?.album]) : '';
+  return cloudEnabled() ? JSON.stringify([track?.title, track?.artist, track?.album, cfg.deepseekEffort]) : '';
 }
 function syncTranslationProgress() {
   $('#cueDeepseek')?.syncProgress?.();
@@ -122,7 +132,7 @@ function requestLocalTranslations() {
   // Cache hits should not flash a progress badge.
   const timer = cloud && setTimeout(() => {
     if (localRequest !== request) return;
-    request.message = 'DeepSeek 正在翻译…';
+    request.message = cfg.deepseekEffort && cfg.deepseekEffort !== 'off' ? 'DeepSeek 正在思考并翻译…' : 'DeepSeek 正在翻译…';
     syncTranslationProgress();
   }, 400);
   request.pending = api(cloud ? 'translateLyrics' : 'localTranslations', {id, key}).then(result => {

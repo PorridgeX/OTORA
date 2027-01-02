@@ -11,6 +11,16 @@ _FILES = (
 )
 
 
+class VocalPack(_ModelPack):
+    """The separator alone is language-independent and needs no ASR weights."""
+    _title = "人声分离模型"
+    _corrupt = "人声分离模型校验失败，请重新下载。"
+
+    def __init__(self, home):
+        spec = _FILES[2]
+        super().__init__(home, "vocals-fast-v2", (spec,), [(_VOCALS + spec[0] + "?download=true", spec)])
+
+
 class EnglishPack(_ModelPack):
     _title = "英语模型"
     _corrupt = "英语模型、词表或人声分离模型校验失败，请重新下载。"
@@ -19,3 +29,5 @@ class EnglishPack(_ModelPack):
         downloads = [(base + spec[0] + "?download=true", spec)
                      for base, spec in zip((_BASE, _BASE, _VOCALS), _FILES, strict=True)]
         super().__init__(home, "english-wav2vec2-v1", _FILES, downloads)
+        self.vocals = VocalPack(home)
+        self.vocals._sources.append(self._folder)
